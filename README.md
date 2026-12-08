@@ -41,7 +41,39 @@ let emails = rusma::query!(db.user.find_many {
 .await?;
 ```
 
-The macro reads `prisma/schema.prisma` at compile time and expands to the generated typed builders. The generated API is still available underneath:
+The macro reads `prisma/schema.prisma` at compile time and expands to the generated typed builders.
+
+## Drizzle-shaped Rust API
+
+The lower-level API is closer to Drizzle than to a struct literal DSL. Generated column modules remove `Some`, `..Default::default()`, and most of the ceremony.
+
+```rust
+use rusma::{and, not, or};
+
+let users = db.user()
+    .find_many()
+    .filter(user::email().contains("@example.com"))
+    .filter(user::posts().some(post::published().eq(true)))
+    .filter(not(user::name().eq("Banned")))
+    .order_by(user::created_at().desc())
+    .take(20)
+    .include(user::posts())
+    .exec()
+    .await?;
+
+let count = db.user()
+    .count()
+    .filter(and([
+        user::email().ends_with("@example.com"),
+        or([user::name().eq("Alice"), user::name().eq("Bob")]),
+    ]))
+    .exec()
+    .await?;
+```
+
+Column handles support `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in_`, `not_in`, `is_null`, `is_not_null`, `contains`, `starts_with`, `ends_with`, `contains_insensitive`, and `asc`/`desc`.
+
+The generated typed builders are still available underneath:
 
 ```rust
 let users = db.user()
@@ -65,6 +97,7 @@ Supported:
 
 - Prisma 7 schema syntax for models, enums, relations, indexes, native types, and defaults.
 - `rusma::query!` with Prisma-shaped `where`, `orderBy`, `include`, `select`, `omit`, `create`, `update`, `upsert`, and `createMany`.
+- Drizzle-shaped `user::email().contains(...)`, `user::posts().some(...)`, `and`, `or`, `not`, and `include(user::posts())`.
 - `AND`, `OR`, and `NOT` filters.
 - `select`/`omit` return a generated local struct with only the requested fields.
 - `rusma fmt`, `rusma check`, and byte-for-byte formatter parity fixtures against `prisma format` 7.10.1.

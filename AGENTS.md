@@ -209,6 +209,27 @@ Not supported by the macro yet: `distinct`, `cursor`, `groupBy`, `aggregate`, ne
 where: { createdAt: { gte: @cutoff } }
 ```
 
+### Drizzle-shaped lower layer
+
+Generated column modules remove most of the struct-literal ceremony. `query!` expands to the same builders, so both layers share one execution path.
+
+```rust
+use rusma::{and, not, or};
+
+let users = db.user()
+    .find_many()
+    .filter(user::email().contains("@example.com"))
+    .filter(user::posts().some(post::published().eq(true)))
+    .filter(not(user::name().eq("Banned")))
+    .order_by(user::created_at().desc())
+    .take(20)
+    .include(user::posts())
+    .exec()
+    .await?;
+```
+
+`filter` accepts `rusma::Condition`. `and`, `or`, and `not` compose conditions. `include` accepts either the generated `UserInclude` or a relation handle such as `user::posts()`.
+
 The generated typed builders remain available:
 
 ```rust
@@ -293,6 +314,9 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - `cargo test --workspace`.
 - SQLite integration: CRUD, filters, sorting, pagination, include, relation filters, `AND`/`OR`/`NOT`, composite unique, mapped columns, cascade delete, transactions, upsert, identifier quoting, held connections.
 - `rusma::query!`: Prisma-shaped reads, writes, and `select`/`omit` through the macro.
+- Drizzle-shaped column filters, logical conditions, ordering, relation filters, and includes.
+- Behavior: missing rows, invalid inputs, empty batches, zero limits, pagination, nullable update semantics, defaults, typed FK/unique errors, raw queries, transaction read-your-writes, concurrent pool queries.
+- Unique constraints: single, composite, nullable, upsert conflict targets, atomic create_many, rollback, injection, delete by composite key.
 - Formatter: golden fixture produced by `prisma format` 7.10.1.
 - SQL injection: classic payloads, LIKE wildcards, update/delete scoping, unique inputs, raw query binding.
 - PostgreSQL: the same flows plus scalar arrays, UUID, and enum defaults, gated by `RUSMA_TEST_PG_URL`.
