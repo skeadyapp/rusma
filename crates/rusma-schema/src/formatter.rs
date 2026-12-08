@@ -54,7 +54,7 @@ fn format_generator(out: &mut String, generator: &Generator) {
 fn format_config_entries(out: &mut String, entries: &[ConfigEntry]) {
     let width = entries
         .iter()
-        .map(|entry| entry.key.len())
+        .map(|entry| entry.key.chars().count())
         .max()
         .unwrap_or(0);
     for entry in entries {
@@ -110,12 +110,12 @@ fn format_composite(out: &mut String, composite: &CompositeType) {
 fn format_fields(out: &mut String, fields: &[Field]) {
     let name_width = fields
         .iter()
-        .map(|field| field.name.len())
+        .map(|field| field.name.chars().count())
         .max()
         .unwrap_or(0);
     let type_width = fields
         .iter()
-        .map(|field| format_field_type(&field.ty).len())
+        .map(|field| format_field_type(&field.ty).chars().count())
         .max()
         .unwrap_or(0);
     for field in fields {
@@ -238,6 +238,7 @@ pub fn format_expr(expr: &Expr) -> String {
             let args: Vec<String> = args.iter().map(format_expr).collect();
             format!("{name}({})", args.join(", "))
         }
+        Expr::Named(name, value) => format!("{name}: {}", format_expr(value)),
         Expr::Array(items) => {
             let items: Vec<String> = items.iter().map(format_expr).collect();
             format!("[{}]", items.join(", "))

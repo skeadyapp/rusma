@@ -249,7 +249,7 @@ impl Table {
             if index.unique {
                 out.push_str("UNIQUE ");
             }
-            out.push_str("INDEX ");
+            out.push_str("INDEX IF NOT EXISTS ");
             out.push_str(&quote(&index.name));
             out.push_str(" ON ");
             out.push_str(&quote(&self.name));

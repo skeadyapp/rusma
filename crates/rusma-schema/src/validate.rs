@@ -398,7 +398,11 @@ fn check_default(
         match name.as_str() {
             "autoincrement" => matches!(field.ty.base.as_str(), "Int" | "BigInt"),
             "now" => field.ty.base == "DateTime",
-            "uuid" => field.ty.base == "String" || field.ty.base == "Uuid",
+            "uuid" => {
+                (field.ty.base == "String" || field.ty.base == "Uuid")
+                    && (args.is_empty()
+                        || matches!(args.as_slice(), [Expr::Number(value)] if value == "4" || value == "7"))
+            }
             "cuid" => {
                 (field.ty.base == "String" || field.ty.base == "Uuid")
                     && (args.is_empty()
@@ -524,6 +528,17 @@ fn check_relation(
                     "RUS0123",
                     format!("relation scalar `{left}` must be a scalar field"),
                     local.span,
+                );
+            }
+            if local.is_optional() != field.is_optional() {
+                push(
+                    diags,
+                    "RUS0129",
+                    format!(
+                        "relation `{}.{}` and scalar `{left}` must both be optional or both required",
+                        model.name, field.name
+                    ),
+                    attribute.span,
                 );
             }
             let Some(remote) = target.field(right) else {
@@ -682,23 +697,25 @@ fn check_unique_criterion(model: &Model, diags: &mut Vec<Diagnostic>) {
                 continue;
             };
             for item in items {
-                match item {
-                    Expr::Ident(name) => {
-                        if model.field(name).is_none() {
-                            push(
-                                diags,
-                                "RUS0133",
-                                format!("field `{name}` does not exist on `{}`", model.name),
-                                attribute.span,
-                            );
-                        }
+                let name = match item {
+                    Expr::Ident(name) | Expr::Func(name, _) => name,
+                    _ => {
+                        push(
+                            diags,
+                            "RUS0132",
+                            "`fields` must contain field names",
+                            attribute.span,
+                        );
+                        continue;
                     }
-                    _ => push(
+                };
+                if model.field(name).is_none() {
+                    push(
                         diags,
-                        "RUS0132",
-                        "`fields` must contain field names",
+                        "RUS0133",
+                        format!("field `{name}` does not exist on `{}`", model.name),
                         attribute.span,
-                    ),
+                    );
                 }
             }
         }

@@ -219,9 +219,6 @@ impl Lexer {
             }
         }
         if matches!(self.peek(), Some('e' | 'E')) {
-            let save_pos = self.pos;
-            let save_line = self.line;
-            let save_col = self.col;
             out.push('e');
             self.bump();
             if matches!(self.peek(), Some('+' | '-')) {
@@ -238,10 +235,12 @@ impl Lexer {
                 }
             }
             if exp_digits == 0 {
-                self.pos = save_pos;
-                self.line = save_line;
-                self.col = save_col;
-                out.pop();
+                return Err(Diagnostic::new(
+                    "RUS0002",
+                    "expected digits after the exponent",
+                    start_line,
+                    start_col,
+                ));
             }
         }
         Ok(out)
@@ -286,7 +285,14 @@ impl Lexer {
                             let code = self.lex_unicode_escape(start_line, start_col)?;
                             out.push(code);
                         }
-                        other => out.push(other),
+                        other => {
+                            return Err(Diagnostic::new(
+                                "RUS0003",
+                                format!("invalid escape sequence `\\{other}`"),
+                                start_line,
+                                start_col,
+                            ));
+                        }
                     }
                 }
                 other => out.push(other),

@@ -19,6 +19,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     last_line: usize,
+    expr_depth: usize,
 }
 
 impl Parser {
@@ -27,6 +28,7 @@ impl Parser {
             tokens,
             pos: 0,
             last_line: 1,
+            expr_depth: 0,
         }
     }
 
@@ -460,6 +462,17 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
+        self.expr_depth += 1;
+        if self.expr_depth > 64 {
+            self.expr_depth -= 1;
+            return Err(self.error_here("expression is nested too deeply"));
+        }
+        let result = self.parse_expr_inner();
+        self.expr_depth -= 1;
+        result
+    }
+
+    fn parse_expr_inner(&mut self) -> Result<Expr, Diagnostic> {
         match self.peek().clone() {
             TokenKind::String(value) => {
                 self.advance();
@@ -476,7 +489,16 @@ impl Parser {
                     let mut args = Vec::new();
                     if !matches!(self.peek(), TokenKind::RParen) {
                         loop {
-                            args.push(self.parse_expr()?);
+                            let arg = if let TokenKind::Ident(name) = self.peek().clone()
+                                && matches!(self.peek_at(1), TokenKind::Colon)
+                            {
+                                self.advance();
+                                self.advance();
+                                Expr::Named(name, Box::new(self.parse_expr()?))
+                            } else {
+                                self.parse_expr()?
+                            };
+                            args.push(arg);
                             if matches!(self.peek(), TokenKind::Comma) {
                                 self.advance();
                                 if matches!(self.peek(), TokenKind::RParen) {

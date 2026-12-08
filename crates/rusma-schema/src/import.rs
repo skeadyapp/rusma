@@ -169,6 +169,7 @@ fn parse_create_index(
     position += 1;
     let mut columns = Vec::new();
     let mut depth = 0usize;
+    let mut skip_next = false;
     while let Some(token) = tokens.get(position) {
         match token {
             Tok::Sym('(') => depth += 1,
@@ -178,8 +179,13 @@ fn parse_create_index(
             }
             Tok::Sym(')') => depth -= 1,
             Tok::Sym(',') if depth == 0 => {}
+            Tok::Word(value) if value.eq_ignore_ascii_case("COLLATE") => skip_next = true,
             Tok::Word(_) | Tok::QuotedIdent(_) if depth == 0 => {
-                if let Some(value) = token.ident() {
+                if skip_next {
+                    skip_next = false;
+                } else if let Some(value) = token.ident()
+                    && !is_index_modifier(value)
+                {
                     columns.push(value.to_string());
                 }
             }
@@ -201,11 +207,39 @@ fn parse_create_index(
     ))
 }
 
-fn skip_statement(tokens: &[Tok], mut position: usize) -> usize {
+fn is_index_modifier(value: &str) -> bool {
+    value.eq_ignore_ascii_case("ASC")
+        || value.eq_ignore_ascii_case("DESC")
+        || value.eq_ignore_ascii_case("NULLS")
+        || value.eq_ignore_ascii_case("FIRST")
+        || value.eq_ignore_ascii_case("LAST")
+        || value.ends_with("_ops")
+}
+
+fn skip_statement(tokens: &[Tok], start: usize) -> usize {
+    // A trigger body contains semicolons; only `END;` closes the statement.
+    let trigger = tokens
+        .get(start)
+        .and_then(Tok::ident)
+        .is_some_and(|value| value.eq_ignore_ascii_case("TRIGGER"))
+        || tokens
+            .get(start + 1)
+            .and_then(Tok::ident)
+            .is_some_and(|value| value.eq_ignore_ascii_case("TRIGGER"));
+    let mut position = start;
+    let mut last_word: Option<&str> = None;
     while let Some(token) = tokens.get(position) {
         position += 1;
-        if matches!(token, Tok::Sym(';')) {
-            break;
+        match token {
+            Tok::Sym(';') => {
+                let closed =
+                    !trigger || last_word.is_some_and(|value| value.eq_ignore_ascii_case("END"));
+                if closed {
+                    break;
+                }
+            }
+            Tok::Word(value) => last_word = Some(value),
+            _ => {}
         }
     }
     position
@@ -481,11 +515,29 @@ fn is_constraint_word(value: &str) -> bool {
 pub fn map_sql_type(value: &str) -> ColumnType {
     let lower = value.to_ascii_lowercase();
     let base = lower.split('(').next().unwrap_or(&lower).trim();
-    if base.contains("serial") || base.contains("int8") || base == "bigint" {
-        return ColumnType::BigInt;
-    }
-    if base.contains("int") {
-        return ColumnType::Integer;
+    match base {
+        "bigint" | "int8" | "bigserial" | "serial8" => return ColumnType::BigInt,
+        "int" | "int2" | "int4" | "integer" | "smallint" | "serial" | "serial4" | "smallserial" => {
+            return ColumnType::Integer;
+        }
+        "boolean" | "bool" => return ColumnType::Boolean,
+        "double precision" | "double" | "float8" => return ColumnType::Double,
+        "real" | "float4" => return ColumnType::Real,
+        "float" => return ColumnType::Double,
+        "numeric" | "decimal" | "money" => return ColumnType::Decimal,
+        "date" => return ColumnType::Date,
+        "time" | "timetz" | "time without time zone" | "time with time zone" => {
+            return ColumnType::Time;
+        }
+        "timestamp"
+        | "timestamptz"
+        | "timestamp without time zone"
+        | "timestamp with time zone"
+        | "datetime" => return ColumnType::DateTime,
+        "jsonb" => return ColumnType::Jsonb,
+        "json" => return ColumnType::Json,
+        "uuid" => return ColumnType::Uuid,
+        _ => {}
     }
     if base.contains("char")
         || base.contains("text")
@@ -494,38 +546,8 @@ pub fn map_sql_type(value: &str) -> ColumnType {
     {
         return ColumnType::Text;
     }
-    if base.contains("double") || base.contains("float8") {
-        return ColumnType::Double;
-    }
-    if base.contains("real") || base.contains("float4") || base.contains("float") {
-        return ColumnType::Real;
-    }
-    if base.contains("numeric") || base.contains("decimal") || base.contains("money") {
-        return ColumnType::Decimal;
-    }
-    if base.contains("bool") {
-        return ColumnType::Boolean;
-    }
-    if base.contains("timestamp") || base.contains("datetime") {
-        return ColumnType::DateTime;
-    }
-    if base == "date" {
-        return ColumnType::Date;
-    }
-    if base.starts_with("time") {
-        return ColumnType::Time;
-    }
-    if base.contains("jsonb") {
-        return ColumnType::Jsonb;
-    }
-    if base.contains("json") {
-        return ColumnType::Json;
-    }
     if base.contains("blob") || base.contains("bytea") || base.contains("binary") {
         return ColumnType::Bytes;
-    }
-    if base.contains("uuid") {
-        return ColumnType::Uuid;
     }
     ColumnType::Unsupported(value.to_string())
 }
@@ -543,7 +565,7 @@ fn format_default(tokens: &[Tok]) -> String {
                 out.push_str("CURRENT_TIMESTAMP");
             }
             Tok::Word(value) | Tok::Number(value) => {
-                if !out.is_empty() && !out.ends_with('(') {
+                if !out.is_empty() && !out.ends_with('(') && !out.ends_with(':') {
                     out.push(' ');
                 }
                 out.push_str(value);
@@ -551,6 +573,7 @@ fn format_default(tokens: &[Tok]) -> String {
             Tok::Sym('(') => out.push('('),
             Tok::Sym(')') => out.push(')'),
             Tok::Sym(',') => out.push(','),
+            Tok::Sym(':') => out.push(':'),
             _ => {}
         }
     }
@@ -616,6 +639,7 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
             '\'' => {
                 position += 1;
                 let mut value = String::new();
+                let mut closed = false;
                 while position < chars.len() {
                     if chars[position] == '\'' {
                         if chars.get(position + 1) == Some(&'\'') {
@@ -624,14 +648,18 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                             continue;
                         }
                         position += 1;
+                        closed = true;
                         break;
                     }
                     value.push(chars[position]);
                     position += 1;
                 }
+                if !closed {
+                    return Err("unterminated string literal".into());
+                }
                 tokens.push(Tok::Str(value));
             }
-            '(' | ')' | ',' | ';' | '.' | '=' => {
+            '(' | ')' | ',' | ';' | '.' | '=' | ':' => {
                 tokens.push(Tok::Sym(ch));
                 position += 1;
             }
@@ -684,6 +712,13 @@ struct RelationMeta {
     ref_columns: Vec<String>,
     on_delete: Option<String>,
     on_update: Option<String>,
+}
+
+fn relation_optional(table: &Table, columns: &[String]) -> bool {
+    !columns.is_empty()
+        && columns
+            .iter()
+            .all(|name| table.column(name).is_some_and(|column| column.nullable))
 }
 
 pub fn to_prisma_schema(tables: &[Table], provider: &str) -> String {
@@ -838,7 +873,12 @@ pub fn to_prisma_schema(tables: &[Table], provider: &str) -> String {
             }
             let _ = writeln!(
                 out,
-                "  {field} {target_model} @relation({name}fields: [{}], references: [{}]{action})",
+                "  {field} {target_model}{} @relation({name}fields: [{}], references: [{}]{action})",
+                if relation_optional(table, &relation.fk_columns) {
+                    "?"
+                } else {
+                    ""
+                },
                 fields.join(", "),
                 references.join(", ")
             );
@@ -969,7 +1009,8 @@ fn prisma_default(value: &str) -> Option<String> {
         return Some(trimmed.to_ascii_lowercase());
     }
     if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
-        return Some(trimmed.to_string());
+        let inner = &trimmed[1..trimmed.len() - 1];
+        return Some(quote_string(&inner.replace("''", "'")));
     }
     if trimmed
         .chars()
@@ -1027,9 +1068,9 @@ fn pluralize(value: &str) -> String {
     if lower.ends_with('s') || lower.ends_with("sh") || lower.ends_with("ch") {
         format!("{value}es")
     } else if lower.ends_with('y')
-        && value.len() > 1
+        && value.chars().count() > 1
         && !matches!(
-            value.chars().nth(value.len() - 2),
+            value.chars().rev().nth(1),
             Some('a' | 'e' | 'i' | 'o' | 'u')
         )
     {
@@ -1104,6 +1145,76 @@ mod tests {
         assert!(schema.contains("onDelete: SetNull"), "{schema}");
         assert!(schema.contains("onUpdate: Cascade"), "{schema}");
         assert!(crate::parse_and_validate(&schema).is_ok(), "{schema}");
+    }
+
+    #[test]
+    fn maps_common_sql_types_without_substring_collisions() {
+        assert_eq!(
+            map_sql_type("interval"),
+            ColumnType::Unsupported("interval".into())
+        );
+        assert_eq!(
+            map_sql_type("point"),
+            ColumnType::Unsupported("point".into())
+        );
+        assert_eq!(map_sql_type("serial"), ColumnType::Integer);
+        assert_eq!(map_sql_type("smallserial"), ColumnType::Integer);
+        assert_eq!(map_sql_type("bigserial"), ColumnType::BigInt);
+        assert_eq!(map_sql_type("character varying(255)"), ColumnType::Text);
+        assert_eq!(
+            map_sql_type("timestamp with time zone"),
+            ColumnType::DateTime
+        );
+    }
+
+    #[test]
+    fn quotes_string_defaults_as_prisma_strings() {
+        let sql = r#"
+            CREATE TABLE "Note" (
+                "id" INTEGER PRIMARY KEY,
+                "body" TEXT DEFAULT 'it''s'
+            );
+        "#;
+        let schema = to_prisma_schema(&parse_sql(sql).unwrap(), "sqlite");
+        assert!(schema.contains(r#"@default("it's")"#), "{schema}");
+        assert!(crate::parse_and_validate(&schema).is_ok(), "{schema}");
+    }
+
+    #[test]
+    fn ignores_index_sort_and_operator_tokens() {
+        let sql = r#"
+            CREATE TABLE "T" ("id" INTEGER PRIMARY KEY, "a" TEXT, "b" TEXT);
+            CREATE INDEX "T_a_idx" ON "T" ("a" DESC, b text_pattern_ops);
+        "#;
+        let tables = parse_sql(sql).unwrap();
+        assert_eq!(tables[0].indexes[0].columns, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn reads_postgres_casts_in_defaults() {
+        let sql = r#"
+            CREATE TABLE "J" (
+                "id" INTEGER PRIMARY KEY,
+                "doc" JSONB DEFAULT '{}'::jsonb
+            );
+        "#;
+        let tables = parse_sql(sql).unwrap();
+        assert_eq!(
+            tables[0].column("doc").unwrap().default.as_deref(),
+            Some("'{}'::jsonb")
+        );
+    }
+
+    #[test]
+    fn skips_trigger_bodies_without_treating_them_as_tables() {
+        let sql = r#"
+            CREATE TABLE "T" ("id" INTEGER PRIMARY KEY);
+            CREATE TRIGGER "t_ai" AFTER INSERT ON "T" BEGIN UPDATE "T" SET "id" = "id"; END;
+            CREATE TABLE "U" ("id" INTEGER PRIMARY KEY);
+        "#;
+        let tables = parse_sql(sql).unwrap();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[1].name, "U");
     }
 
     #[test]

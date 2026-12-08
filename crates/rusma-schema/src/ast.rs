@@ -372,6 +372,7 @@ pub enum Expr {
     Bool(bool),
     Ident(String),
     Func(String, Vec<Expr>),
+    Named(String, Box<Expr>),
     Array(Vec<Expr>),
 }
 

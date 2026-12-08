@@ -225,6 +225,63 @@ model A {
 }
 
 #[test]
+fn rejects_invalid_escapes_and_exponents() {
+    assert!(
+        crate::parse(
+            r#"generator g {
+  provider = "\q"
+}
+"#
+        )
+        .is_err()
+    );
+    assert!(crate::parse("generator g {\n  n = 1e\n}\n").is_err());
+}
+
+#[test]
+fn rejects_relation_optionality_mismatch() {
+    let input = r#"
+datasource db {
+  provider = "sqlite"
+}
+model User {
+  id    Int    @id
+  posts Post[]
+}
+model Post {
+  id       Int   @id
+  author   User? @relation(fields: [authorId], references: [id])
+  authorId Int
+}
+"#;
+    let diagnostics = parse_and_validate(input).unwrap_err();
+    assert!(
+        diagnostics.iter().any(|d| d.code == "RUS0129"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn parses_index_field_sort_arguments() {
+    let input = r#"
+datasource db {
+  provider = "postgresql"
+}
+model A {
+  id Int @id
+  createdAt DateTime
+  @@index([createdAt(sort: Desc)], ops: raw("gin_trgm_ops"))
+}
+"#;
+    let output = crate::format_str(input).unwrap();
+    assert!(
+        output.contains("@@index([createdAt(sort: Desc)], ops: raw(\"gin_trgm_ops\"))"),
+        "{output}"
+    );
+    assert_eq!(crate::format_str(&output).unwrap(), output);
+}
+
+#[test]
 fn keeps_comments_before_closing_braces_and_at_eof() {
     let input = r#"datasource db {
   provider = "sqlite"
