@@ -84,6 +84,8 @@ Pipelining batches work when multiple queries are in flight. It does not remove 
 
 SQLite is in-process, so these numbers show the query-building and decoding ceiling, not production throughput.
 
+The example also counts allocations through a global allocator: a filtered `find_many` takes about 60 allocations and `create_many` over 100 rows takes about 540, both including the async runtime's own bookkeeping.
+
 ## Published comparisons
 
 Different hardware, clients, and query shapes. Use these for direction, not for direct multiplication.
@@ -119,5 +121,6 @@ Links:
 - Docker Desktop on Windows adds network and virtualization overhead.
 - Single sequential client. Multi-client throughput and tail latency can rank libraries differently.
 - Node 26 is newer than Prisma 7.10.1's supported range and may affect its numbers.
+- TypeORM's filter case uses `createQueryBuilder` each iteration, which is idiomatic but may be slower than `find({ where })`. Treat that row as an upper bound.
 - Insert strategies differ: array `UNNEST`, multi-row `VALUES`, and ORM batch APIs.
 - No server-side timing or `EXPLAIN`; this measures the client's wall clock.

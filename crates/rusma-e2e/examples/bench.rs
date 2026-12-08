@@ -2,9 +2,33 @@
 //!
 //! Run with `cargo run --release -p rusma-e2e --example bench`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use rusma_e2e::generated::*;
+
+struct Counting;
+
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 #[tokio::main]
 async fn main() {
@@ -122,6 +146,37 @@ async fn main() {
         filter_elapsed,
         1_000.0 / filter_elapsed.as_secs_f64()
     );
+
+    let before = ALLOCS.load(Ordering::Relaxed);
+    let _ = db
+        .user()
+        .find_many()
+        .where_(UserWhereInput {
+            email: Some(rusma::StringFilter::contains("@example.com")),
+            ..Default::default()
+        })
+        .take(10)
+        .exec()
+        .await
+        .expect("allocation probe");
+    let find_allocs = ALLOCS.load(Ordering::Relaxed) - before;
+    println!("allocations per filtered find_many: {find_allocs}");
+
+    let bulk: Vec<UserCreateInput> = (0..100)
+        .map(|index| UserCreateInput {
+            email: format!("alloc{index}@example.com"),
+            name: Some("Alloc".into()),
+            ..Default::default()
+        })
+        .collect();
+    let before = ALLOCS.load(Ordering::Relaxed);
+    db.user()
+        .create_many(bulk)
+        .exec()
+        .await
+        .expect("allocation probe insert");
+    let insert_allocs = ALLOCS.load(Ordering::Relaxed) - before;
+    println!("allocations per create_many(100): {insert_allocs}");
 
     let start = Instant::now();
     for _ in 0..10_000 {
