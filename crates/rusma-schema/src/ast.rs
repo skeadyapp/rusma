@@ -32,6 +32,7 @@ impl Comment {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Schema {
     pub items: Vec<Item>,
+    pub trailing: Vec<Comment>,
 }
 
 impl Schema {
@@ -89,6 +90,7 @@ pub struct Datasource {
     pub name: String,
     pub entries: Vec<ConfigEntry>,
     pub leading: Vec<Comment>,
+    pub inner_trailing: Vec<Comment>,
     pub trailing: Option<Comment>,
     pub span: Span,
 }
@@ -104,6 +106,7 @@ pub struct Generator {
     pub name: String,
     pub entries: Vec<ConfigEntry>,
     pub leading: Vec<Comment>,
+    pub inner_trailing: Vec<Comment>,
     pub trailing: Option<Comment>,
     pub span: Span,
 }
@@ -123,6 +126,7 @@ pub struct Model {
     pub fields: Vec<Field>,
     pub attributes: Vec<Attribute>,
     pub leading: Vec<Comment>,
+    pub inner_trailing: Vec<Comment>,
     pub trailing: Option<Comment>,
     pub span: Span,
 }
@@ -275,6 +279,7 @@ pub struct EnumDef {
     pub variants: Vec<EnumVariant>,
     pub attributes: Vec<Attribute>,
     pub leading: Vec<Comment>,
+    pub inner_trailing: Vec<Comment>,
     pub trailing: Option<Comment>,
     pub span: Span,
 }
@@ -300,6 +305,7 @@ pub struct View {
     pub fields: Vec<Field>,
     pub attributes: Vec<Attribute>,
     pub leading: Vec<Comment>,
+    pub inner_trailing: Vec<Comment>,
     pub trailing: Option<Comment>,
     pub span: Span,
 }
@@ -310,6 +316,7 @@ pub struct CompositeType {
     pub fields: Vec<Field>,
     pub attributes: Vec<Attribute>,
     pub leading: Vec<Comment>,
+    pub inner_trailing: Vec<Comment>,
     pub trailing: Option<Comment>,
     pub span: Span,
 }

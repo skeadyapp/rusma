@@ -23,6 +23,7 @@ pub fn format(schema: &Schema) -> String {
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
+    emit_comments(&mut out, 0, &schema.trailing, false);
     out
 }
 
@@ -32,6 +33,7 @@ fn format_datasource(out: &mut String, datasource: &Datasource) {
     out.push_str(&datasource.name);
     out.push_str(" {\n");
     format_config_entries(out, &datasource.entries);
+    emit_comments(out, 2, &datasource.inner_trailing, false);
     out.push('}');
     emit_trailing(out, &datasource.trailing);
     out.push('\n');
@@ -43,6 +45,7 @@ fn format_generator(out: &mut String, generator: &Generator) {
     out.push_str(&generator.name);
     out.push_str(" {\n");
     format_config_entries(out, &generator.entries);
+    emit_comments(out, 2, &generator.inner_trailing, false);
     out.push('}');
     emit_trailing(out, &generator.trailing);
     out.push('\n');
@@ -72,6 +75,7 @@ fn format_model(out: &mut String, model: &Model) {
     out.push_str(" {\n");
     format_fields(out, &model.fields);
     format_block_attributes(out, &model.attributes, !model.fields.is_empty());
+    emit_comments(out, 2, &model.inner_trailing, false);
     out.push('}');
     emit_trailing(out, &model.trailing);
     out.push('\n');
@@ -84,6 +88,7 @@ fn format_view(out: &mut String, view: &View) {
     out.push_str(" {\n");
     format_fields(out, &view.fields);
     format_block_attributes(out, &view.attributes, !view.fields.is_empty());
+    emit_comments(out, 2, &view.inner_trailing, false);
     out.push('}');
     emit_trailing(out, &view.trailing);
     out.push('\n');
@@ -96,6 +101,7 @@ fn format_composite(out: &mut String, composite: &CompositeType) {
     out.push_str(" {\n");
     format_fields(out, &composite.fields);
     format_block_attributes(out, &composite.attributes, !composite.fields.is_empty());
+    emit_comments(out, 2, &composite.inner_trailing, false);
     out.push('}');
     emit_trailing(out, &composite.trailing);
     out.push('\n');
@@ -114,6 +120,9 @@ fn format_fields(out: &mut String, fields: &[Field]) {
         .unwrap_or(0);
     for field in fields {
         emit_comments(out, 2, &field.leading, false);
+        for attribute in &field.attributes {
+            emit_comments(out, 2, &attribute.leading, false);
+        }
         out.push_str("  ");
         out.push_str(&format!("{:width$}", field.name, width = name_width));
         out.push(' ');
@@ -160,6 +169,7 @@ fn format_enum(out: &mut String, en: &EnumDef) {
         format_enum_variant(out, variant);
     }
     format_block_attributes(out, &en.attributes, !en.variants.is_empty());
+    emit_comments(out, 2, &en.inner_trailing, false);
     out.push('}');
     emit_trailing(out, &en.trailing);
     out.push('\n');
@@ -167,6 +177,9 @@ fn format_enum(out: &mut String, en: &EnumDef) {
 
 fn format_enum_variant(out: &mut String, variant: &EnumVariant) {
     emit_comments(out, 2, &variant.leading, false);
+    for attribute in &variant.attributes {
+        emit_comments(out, 2, &attribute.leading, false);
+    }
     out.push_str("  ");
     out.push_str(&variant.name);
     if !variant.attributes.is_empty() {

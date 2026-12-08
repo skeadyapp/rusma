@@ -263,13 +263,26 @@ fn parse_foreign_key(tokens: &[Tok], position: usize, table: &mut Table) -> Resu
     cursor += 1;
     let ref_columns = parenthesized_idents(tokens, cursor).unwrap_or_default();
     let on_delete = find_action(tokens, cursor, "DELETE");
+    let on_update = find_action(tokens, cursor, "UPDATE");
     table.foreign_keys.push(ForeignKey {
         columns,
         ref_table,
         ref_columns,
         on_delete,
+        on_update,
     });
     Ok(())
+}
+
+/// Normalize a referential action from either Prisma or SQL to a Prisma name.
+fn prisma_action(action: &str) -> Option<&'static str> {
+    match action.to_ascii_lowercase().replace(' ', "").as_str() {
+        "cascade" => Some("Cascade"),
+        "restrict" => Some("Restrict"),
+        "setnull" => Some("SetNull"),
+        "setdefault" => Some("SetDefault"),
+        _ => None,
+    }
 }
 
 fn find_action(tokens: &[Tok], start: usize, action: &str) -> Option<String> {
@@ -404,6 +417,7 @@ fn parse_column(tokens: &[Tok], table: &mut Table) -> Result<(), String> {
                     ref_table,
                     ref_columns,
                     on_delete: find_action(tokens, position, "DELETE"),
+                    on_update: find_action(tokens, position, "UPDATE"),
                 });
                 continue;
             }
@@ -669,6 +683,7 @@ struct RelationMeta {
     fk_columns: Vec<String>,
     ref_columns: Vec<String>,
     on_delete: Option<String>,
+    on_update: Option<String>,
 }
 
 pub fn to_prisma_schema(tables: &[Table], provider: &str) -> String {
@@ -725,6 +740,7 @@ pub fn to_prisma_schema(tables: &[Table], provider: &str) -> String {
                 fk_columns: foreign_key.columns.clone(),
                 ref_columns: foreign_key.ref_columns.clone(),
                 on_delete: foreign_key.on_delete.clone(),
+                on_update: foreign_key.on_update.clone(),
             });
         }
     }
@@ -813,11 +829,13 @@ pub fn to_prisma_schema(tables: &[Table], provider: &str) -> String {
                 .as_ref()
                 .map(|name| format!("{name:?}, "))
                 .unwrap_or_default();
-            let action = relation
-                .on_delete
-                .as_ref()
-                .map(|action| format!(", onDelete: {action}"))
-                .unwrap_or_default();
+            let mut action = String::new();
+            if let Some(value) = relation.on_delete.as_deref().and_then(prisma_action) {
+                let _ = write!(action, ", onDelete: {value}");
+            }
+            if let Some(value) = relation.on_update.as_deref().and_then(prisma_action) {
+                let _ = write!(action, ", onUpdate: {value}");
+            }
             let _ = writeln!(
                 out,
                 "  {field} {target_model} @relation({name}fields: [{}], references: [{}]{action})",
@@ -1065,6 +1083,27 @@ mod tests {
         assert_eq!(tables[0].primary_key, vec!["id"]);
         assert_eq!(tables[1].foreign_keys.len(), 1);
         assert_eq!(tables[1].indexes.len(), 1);
+    }
+
+    #[test]
+    fn referential_actions_round_trip_through_prisma() {
+        let sql = r#"
+            CREATE TABLE "User" ("id" INTEGER PRIMARY KEY);
+            CREATE TABLE "Post" (
+                "id" INTEGER PRIMARY KEY,
+                "authorId" INTEGER,
+                FOREIGN KEY ("authorId") REFERENCES "User"("id") ON DELETE SET NULL ON UPDATE CASCADE
+            );
+        "#;
+        let tables = parse_sql(sql).unwrap();
+        let foreign_key = &tables[1].foreign_keys[0];
+        assert_eq!(foreign_key.on_delete.as_deref(), Some("SetNull"));
+        assert_eq!(foreign_key.on_update.as_deref(), Some("Cascade"));
+
+        let schema = to_prisma_schema(&tables, "sqlite");
+        assert!(schema.contains("onDelete: SetNull"), "{schema}");
+        assert!(schema.contains("onUpdate: Cascade"), "{schema}");
+        assert!(crate::parse_and_validate(&schema).is_ok(), "{schema}");
     }
 
     #[test]

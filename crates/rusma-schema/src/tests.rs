@@ -223,3 +223,39 @@ model A {
     let diagnostics = parse_and_validate(input).unwrap_err();
     assert!(diagnostics.iter().any(|d| d.code == "RUS0109"));
 }
+
+#[test]
+fn keeps_comments_before_closing_braces_and_at_eof() {
+    let input = r#"datasource db {
+  provider = "sqlite"
+}
+
+model A {
+  id Int @id
+  // inside the block
+}
+// end of file
+"#;
+    let output = crate::format_str(input).unwrap();
+    assert!(output.contains("  // inside the block"), "{output}");
+    assert!(output.contains("// end of file"), "{output}");
+    assert_eq!(crate::format_str(&output).unwrap(), output);
+}
+
+#[test]
+fn keeps_comments_between_a_field_and_its_attribute() {
+    let input = r#"datasource db {
+  provider = "sqlite"
+}
+
+model A {
+  id Int
+  // attribute note
+  @id
+}
+"#;
+    let output = crate::format_str(input).unwrap();
+    assert!(output.contains("  // attribute note"), "{output}");
+    assert!(output.contains("id Int @id"), "{output}");
+    assert_eq!(crate::format_str(&output).unwrap(), output);
+}

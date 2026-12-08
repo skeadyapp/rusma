@@ -121,6 +121,7 @@ pub struct ForeignKey {
     pub ref_table: String,
     pub ref_columns: Vec<String>,
     pub on_delete: Option<String>,
+    pub on_update: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,11 +153,23 @@ impl Table {
         out.push_str(" ADD COLUMN ");
         out.push_str(&quote(&column.name));
         out.push(' ');
-        out.push_str(&column.ty.sql(dialect));
+        if column.auto_increment {
+            if dialect == "sqlite" {
+                out.push_str("INTEGER");
+            } else if column.ty == ColumnType::BigInt {
+                out.push_str("BIGSERIAL");
+            } else {
+                out.push_str("SERIAL");
+            }
+        } else {
+            out.push_str(&column.ty.sql(dialect));
+        }
         if !column.nullable {
             out.push_str(" NOT NULL");
         }
-        if let Some(default) = &column.default {
+        if !column.auto_increment
+            && let Some(default) = &column.default
+        {
             out.push_str(" DEFAULT ");
             out.push_str(default);
         }
@@ -222,7 +235,11 @@ impl Table {
             out.push(')');
             if let Some(action) = &foreign_key.on_delete {
                 out.push_str(" ON DELETE ");
-                out.push_str(action);
+                out.push_str(sql_action(action));
+            }
+            if let Some(action) = &foreign_key.on_update {
+                out.push_str(" ON UPDATE ");
+                out.push_str(sql_action(action));
             }
         }
         out.push_str("\n);");
@@ -241,6 +258,18 @@ impl Table {
             out.push_str(");");
         }
         out
+    }
+}
+
+/// Map a Prisma referential action to the SQL keyword.
+fn sql_action(action: &str) -> &'static str {
+    match action {
+        "Cascade" | "CASCADE" => "CASCADE",
+        "Restrict" | "RESTRICT" => "RESTRICT",
+        "NoAction" | "NO ACTION" => "NO ACTION",
+        "SetNull" | "SET NULL" => "SET NULL",
+        "SetDefault" | "SET DEFAULT" => "SET DEFAULT",
+        _ => "NO ACTION",
     }
 }
 
@@ -308,6 +337,22 @@ mod tests {
         let sql = users().render_create("postgresql");
         assert!(sql.contains("\"id\" SERIAL PRIMARY KEY"));
         assert!(sql.contains("\"email\" TEXT NOT NULL"));
+    }
+
+    #[test]
+    fn renders_referential_actions_as_sql_keywords() {
+        let mut table = users();
+        table.foreign_keys.push(ForeignKey {
+            columns: vec!["email".into()],
+            ref_table: "Team".into(),
+            ref_columns: vec!["email".into()],
+            on_delete: Some("SetNull".into()),
+            on_update: Some("Cascade".into()),
+        });
+        let sql = table.render_create("postgresql");
+        assert!(sql.contains("ON DELETE SET NULL"), "{sql}");
+        assert!(sql.contains("ON UPDATE CASCADE"), "{sql}");
+        assert!(!sql.contains("SetNull"), "{sql}");
     }
 
     #[test]

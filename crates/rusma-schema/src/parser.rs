@@ -7,6 +7,8 @@ use crate::ast::{
 use crate::diagnostic::Diagnostic;
 use crate::lexer::{Token, TokenKind, lex};
 
+type BlockBody = (Vec<Field>, Vec<Attribute>, Vec<Comment>);
+
 pub fn parse(input: &str) -> Result<Schema, Diagnostic> {
     let tokens = lex(input)?;
     let mut parser = Parser::new(tokens);
@@ -116,9 +118,11 @@ impl Parser {
 
     fn parse_schema(&mut self) -> Result<Schema, Diagnostic> {
         let mut items = Vec::new();
+        let trailing;
         loop {
             let leading = self.take_comments();
             if matches!(self.peek(), TokenKind::Eof) {
+                trailing = leading;
                 break;
             }
             let span = self.span();
@@ -139,7 +143,7 @@ impl Parser {
             };
             items.push(item);
         }
-        Ok(Schema { items })
+        Ok(Schema { items, trailing })
     }
 
     fn parse_datasource(
@@ -150,12 +154,13 @@ impl Parser {
         self.expect_ident("`datasource`")?;
         let name = self.expect_ident("datasource name")?;
         self.expect(TokenKind::LBrace, "`{`")?;
-        let entries = self.parse_config_entries()?;
+        let (entries, inner_trailing) = self.parse_config_entries()?;
         let trailing = self.take_trailing();
         Ok(Datasource {
             name,
             entries,
             leading,
+            inner_trailing,
             trailing,
             span,
         })
@@ -169,24 +174,25 @@ impl Parser {
         self.expect_ident("`generator`")?;
         let name = self.expect_ident("generator name")?;
         self.expect(TokenKind::LBrace, "`{`")?;
-        let entries = self.parse_config_entries()?;
+        let (entries, inner_trailing) = self.parse_config_entries()?;
         let trailing = self.take_trailing();
         Ok(Generator {
             name,
             entries,
             leading,
+            inner_trailing,
             trailing,
             span,
         })
     }
 
-    fn parse_config_entries(&mut self) -> Result<Vec<ConfigEntry>, Diagnostic> {
+    fn parse_config_entries(&mut self) -> Result<(Vec<ConfigEntry>, Vec<Comment>), Diagnostic> {
         let mut entries = Vec::new();
         loop {
             let leading = self.take_comments();
             if matches!(self.peek(), TokenKind::RBrace) {
                 self.advance();
-                break;
+                return Ok((entries, leading));
             }
             if matches!(self.peek(), TokenKind::Eof) {
                 return Err(self.error_here("unterminated block"));
@@ -204,20 +210,20 @@ impl Parser {
                 span,
             });
         }
-        Ok(entries)
     }
 
     fn parse_model(&mut self, leading: Vec<Comment>, span: Span) -> Result<Model, Diagnostic> {
         self.expect_ident("`model`")?;
         let name = self.expect_ident("model name")?;
         self.expect(TokenKind::LBrace, "`{`")?;
-        let (fields, attributes) = self.parse_fields_and_attributes()?;
+        let (fields, attributes, inner_trailing) = self.parse_fields_and_attributes()?;
         let trailing = self.take_trailing();
         Ok(Model {
             name,
             fields,
             attributes,
             leading,
+            inner_trailing,
             trailing,
             span,
         })
@@ -227,13 +233,14 @@ impl Parser {
         self.expect_ident("`view`")?;
         let name = self.expect_ident("view name")?;
         self.expect(TokenKind::LBrace, "`{`")?;
-        let (fields, attributes) = self.parse_fields_and_attributes()?;
+        let (fields, attributes, inner_trailing) = self.parse_fields_and_attributes()?;
         let trailing = self.take_trailing();
         Ok(View {
             name,
             fields,
             attributes,
             leading,
+            inner_trailing,
             trailing,
             span,
         })
@@ -247,19 +254,20 @@ impl Parser {
         self.expect_ident("`type`")?;
         let name = self.expect_ident("type name")?;
         self.expect(TokenKind::LBrace, "`{`")?;
-        let (fields, attributes) = self.parse_fields_and_attributes()?;
+        let (fields, attributes, inner_trailing) = self.parse_fields_and_attributes()?;
         let trailing = self.take_trailing();
         Ok(CompositeType {
             name,
             fields,
             attributes,
             leading,
+            inner_trailing,
             trailing,
             span,
         })
     }
 
-    fn parse_fields_and_attributes(&mut self) -> Result<(Vec<Field>, Vec<Attribute>), Diagnostic> {
+    fn parse_fields_and_attributes(&mut self) -> Result<BlockBody, Diagnostic> {
         let mut fields = Vec::new();
         let mut attributes = Vec::new();
         loop {
@@ -267,7 +275,7 @@ impl Parser {
             match self.peek() {
                 TokenKind::RBrace => {
                     self.advance();
-                    break;
+                    return Ok((fields, attributes, leading));
                 }
                 TokenKind::Eof => return Err(self.error_here("unterminated block")),
                 TokenKind::AtAt => {
@@ -278,7 +286,6 @@ impl Parser {
                 }
             }
         }
-        Ok((fields, attributes))
     }
 
     fn parse_field(&mut self, leading: Vec<Comment>) -> Result<Field, Diagnostic> {
@@ -347,11 +354,13 @@ impl Parser {
         self.expect(TokenKind::LBrace, "`{`")?;
         let mut variants = Vec::new();
         let mut attributes = Vec::new();
+        let inner_trailing;
         loop {
             let variant_leading = self.take_comments();
             match self.peek() {
                 TokenKind::RBrace => {
                     self.advance();
+                    inner_trailing = variant_leading;
                     break;
                 }
                 TokenKind::Eof => return Err(self.error_here("unterminated enum")),
@@ -382,6 +391,7 @@ impl Parser {
             variants,
             attributes,
             leading,
+            inner_trailing,
             trailing,
             span,
         })
