@@ -3,6 +3,7 @@
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -11,7 +12,7 @@ use sqlx::AssertSqlSafe;
 use sqlx::postgres::{PgArguments, PgPool, PgPoolOptions};
 use sqlx::query::Query;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
-use sqlx::{Postgres, Sqlite};
+use sqlx::{Connection as _, Postgres, Sqlite};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -26,6 +27,8 @@ pub(crate) enum Conn {
     Sqlite(SqlitePool),
     PostgresTx(Mutex<Option<sqlx::Transaction<'static, Postgres>>>),
     SqliteTx(Mutex<Option<sqlx::Transaction<'static, Sqlite>>>),
+    PostgresHeld(Mutex<Option<sqlx::pool::PoolConnection<Postgres>>>),
+    SqliteHeld(Mutex<Option<sqlx::pool::PoolConnection<Sqlite>>>),
 }
 
 #[derive(Clone)]
@@ -50,6 +53,18 @@ impl Client {
         if url.starts_with("postgres://") || url.starts_with("postgresql://") {
             let pool = PgPoolOptions::new()
                 .max_connections(10)
+                // sqlx pings a connection on every acquire by default. That
+                // adds a full round trip to every query. Check only after a
+                // long idle period instead.
+                .test_before_acquire(false)
+                .before_acquire(|connection, metadata| {
+                    Box::pin(async move {
+                        if metadata.idle_for > Duration::from_secs(60) {
+                            connection.ping().await?;
+                        }
+                        Ok(true)
+                    })
+                })
                 .connect(url)
                 .await
                 .map_err(Error::from_sqlx)?;
@@ -65,6 +80,7 @@ impl Client {
             let max_connections = if is_memory_sqlite(url) { 1 } else { 5 };
             let pool = SqlitePoolOptions::new()
                 .max_connections(max_connections)
+                .test_before_acquire(false)
                 .connect_with(options)
                 .await
                 .map_err(Error::from_sqlx)?;
@@ -79,13 +95,41 @@ impl Client {
 
     pub fn dialect(&self) -> Dialect {
         match &*self.conn {
-            Conn::Postgres(_) | Conn::PostgresTx(_) => Dialect::Postgres,
-            Conn::Sqlite(_) | Conn::SqliteTx(_) => Dialect::Sqlite,
+            Conn::Postgres(_) | Conn::PostgresTx(_) | Conn::PostgresHeld(_) => Dialect::Postgres,
+            Conn::Sqlite(_) | Conn::SqliteTx(_) | Conn::SqliteHeld(_) => Dialect::Sqlite,
+        }
+    }
+
+    /// Check out one connection and keep it for the lifetime of the returned
+    /// client. This avoids the pool checkout cost on every query for
+    /// sequential workloads. Concurrent uses of the returned client serialize
+    /// on the held connection.
+    pub async fn connection(&self) -> Result<Client, Error> {
+        match &*self.conn {
+            Conn::Postgres(pool) => {
+                let connection = pool.acquire().await.map_err(Error::from_sqlx)?;
+                Ok(Self {
+                    conn: Arc::new(Conn::PostgresHeld(Mutex::new(Some(connection)))),
+                })
+            }
+            Conn::Sqlite(pool) => {
+                let connection = pool.acquire().await.map_err(Error::from_sqlx)?;
+                Ok(Self {
+                    conn: Arc::new(Conn::SqliteHeld(Mutex::new(Some(connection)))),
+                })
+            }
+            _ => Err(Error::InvalidQuery(
+                "this client already owns a dedicated connection".into(),
+            )),
         }
     }
 
     pub fn is_transaction(&self) -> bool {
         matches!(&*self.conn, Conn::PostgresTx(_) | Conn::SqliteTx(_))
+    }
+
+    pub fn is_dedicated(&self) -> bool {
+        matches!(&*self.conn, Conn::PostgresHeld(_) | Conn::SqliteHeld(_))
     }
 
     pub async fn begin(&self) -> Result<Transaction, Error> {
@@ -126,6 +170,30 @@ impl Client {
                 let rows = query.fetch_all(pool).await.map_err(Error::from_sqlx)?;
                 Ok(rows.into_iter().map(Row::Sqlite).collect())
             }
+            Conn::PostgresHeld(connection) => {
+                let mut guard = connection.lock().await;
+                let connection = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("connection has already been released".into())
+                })?;
+                let query = bind_postgres(sql, params);
+                let rows = query
+                    .fetch_all(&mut **connection)
+                    .await
+                    .map_err(Error::from_sqlx)?;
+                Ok(rows.into_iter().map(Row::Postgres).collect())
+            }
+            Conn::SqliteHeld(connection) => {
+                let mut guard = connection.lock().await;
+                let connection = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("connection has already been released".into())
+                })?;
+                let query = bind_sqlite(sql, params);
+                let rows = query
+                    .fetch_all(&mut **connection)
+                    .await
+                    .map_err(Error::from_sqlx)?;
+                Ok(rows.into_iter().map(Row::Sqlite).collect())
+            }
             Conn::PostgresTx(tx) => {
                 let mut guard = tx.lock().await;
                 let tx = guard.as_mut().ok_or_else(|| {
@@ -157,6 +225,30 @@ impl Client {
             Conn::Sqlite(pool) => {
                 let query = bind_sqlite(sql, params);
                 let result = query.execute(pool).await.map_err(Error::from_sqlx)?;
+                Ok(result.rows_affected())
+            }
+            Conn::PostgresHeld(connection) => {
+                let mut guard = connection.lock().await;
+                let connection = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("connection has already been released".into())
+                })?;
+                let query = bind_postgres(sql, params);
+                let result = query
+                    .execute(&mut **connection)
+                    .await
+                    .map_err(Error::from_sqlx)?;
+                Ok(result.rows_affected())
+            }
+            Conn::SqliteHeld(connection) => {
+                let mut guard = connection.lock().await;
+                let connection = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("connection has already been released".into())
+                })?;
+                let query = bind_sqlite(sql, params);
+                let result = query
+                    .execute(&mut **connection)
+                    .await
+                    .map_err(Error::from_sqlx)?;
                 Ok(result.rows_affected())
             }
             Conn::PostgresTx(tx) => {
@@ -228,6 +320,30 @@ impl Client {
             Conn::Sqlite(pool) => {
                 let query = bind_sqlite_static(sql, params);
                 let rows = query.fetch_all(pool).await.map_err(Error::from_sqlx)?;
+                Ok(rows.into_iter().map(Row::Sqlite).collect())
+            }
+            Conn::PostgresHeld(connection) => {
+                let mut guard = connection.lock().await;
+                let connection = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("connection has already been released".into())
+                })?;
+                let query = bind_postgres_static(sql, params);
+                let rows = query
+                    .fetch_all(&mut **connection)
+                    .await
+                    .map_err(Error::from_sqlx)?;
+                Ok(rows.into_iter().map(Row::Postgres).collect())
+            }
+            Conn::SqliteHeld(connection) => {
+                let mut guard = connection.lock().await;
+                let connection = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("connection has already been released".into())
+                })?;
+                let query = bind_sqlite_static(sql, params);
+                let rows = query
+                    .fetch_all(&mut **connection)
+                    .await
+                    .map_err(Error::from_sqlx)?;
                 Ok(rows.into_iter().map(Row::Sqlite).collect())
             }
             Conn::PostgresTx(tx) => {

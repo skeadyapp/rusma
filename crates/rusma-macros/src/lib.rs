@@ -263,22 +263,36 @@ fn expand_operation(
     body: &Body,
 ) -> syn::Result<TokenStream2> {
     let delegate = format_ident!("{}", model_ident);
-    let include = match body.get(&["include"]) {
-        Some(value) => Some(include_expr(schema, model, value)?),
-        None => None,
-    };
-    let where_input = match body.get(&["where"]) {
-        Some(value) => Some(where_input_expr(schema, model, value)?),
-        None => None,
-    };
+    let where_input = body
+        .get(&["where"])
+        .map(|value| where_input_expr(schema, model, value))
+        .transpose()?;
+    let include = body
+        .get(&["include"])
+        .map(|value| include_expr(schema, model, value))
+        .transpose()?;
+    let orders = order_exprs(schema, model, body.get(&["orderBy"]))?;
+    let projection = projection_fields(schema, model, body.get(&["select"]), body.get(&["omit"]))?;
+    if projection.is_some() && include.is_some() {
+        return Err(syn::Error::new(
+            op_ident.span(),
+            "`select`/`omit` cannot be combined with `include` yet",
+        ));
+    }
     let op = normalize(&op_ident.to_string());
+    if projection.is_some() && !matches!(op.as_str(), "findmany" | "findfirst" | "findunique") {
+        return Err(syn::Error::new(
+            op_ident.span(),
+            "`select`/`omit` is only supported on find_many, find_first and find_unique",
+        ));
+    }
     match op.as_str() {
         "findmany" => {
             let mut call = quote!(#client.#delegate().find_many());
-            if let Some(where_input) = where_input {
+            if let Some(where_input) = &where_input {
                 call = quote!(#call.where_(#where_input));
             }
-            for order in order_exprs(schema, model, body.get(&["orderBy"]))? {
+            for order in &orders {
                 call = quote!(#call.order_by(#order));
             }
             if let Some(value) = body.get(&["take"]) {
@@ -289,20 +303,26 @@ fn expand_operation(
                 let value = number(value)?;
                 call = quote!(#call.skip(#value));
             }
-            if let Some(include) = include {
+            if let Some(fields) = &projection {
+                return projection_result(schema, fields, call, false);
+            }
+            if let Some(include) = &include {
                 call = quote!(#call.include(#include));
             }
             Ok(quote!(#call.exec()))
         }
         "findfirst" => {
             let mut call = quote!(#client.#delegate().find_first());
-            if let Some(where_input) = where_input {
+            if let Some(where_input) = &where_input {
                 call = quote!(#call.where_(#where_input));
             }
-            for order in order_exprs(schema, model, body.get(&["orderBy"]))? {
+            for order in &orders {
                 call = quote!(#call.order_by(#order));
             }
-            if let Some(include) = include {
+            if let Some(fields) = &projection {
+                return projection_result(schema, fields, call, true);
+            }
+            if let Some(include) = &include {
                 call = quote!(#call.include(#include));
             }
             Ok(quote!(#call.exec()))
@@ -310,14 +330,17 @@ fn expand_operation(
         "findunique" => {
             let unique = unique_expr(schema, model, body.require(&["where"], op_ident.span())?)?;
             let mut call = quote!(#client.#delegate().find_unique(#unique));
-            if let Some(include) = include {
+            if let Some(fields) = &projection {
+                return projection_result(schema, fields, call, true);
+            }
+            if let Some(include) = &include {
                 call = quote!(#call.include(#include));
             }
             Ok(quote!(#call.exec()))
         }
         "count" => {
             let mut call = quote!(#client.#delegate().count());
-            if let Some(where_input) = where_input {
+            if let Some(where_input) = &where_input {
                 call = quote!(#call.where_(#where_input));
             }
             Ok(quote!(#call.exec()))
@@ -325,14 +348,14 @@ fn expand_operation(
         "delete" => {
             let unique = unique_expr(schema, model, body.require(&["where"], op_ident.span())?)?;
             let mut call = quote!(#client.#delegate().delete(#unique));
-            if let Some(include) = include {
+            if let Some(include) = &include {
                 call = quote!(#call.include(#include));
             }
             Ok(quote!(#call.exec()))
         }
         "deletemany" => {
             let mut call = quote!(#client.#delegate().delete_many());
-            if let Some(where_input) = where_input {
+            if let Some(where_input) = &where_input {
                 call = quote!(#call.where_(#where_input));
             }
             Ok(quote!(#call.exec()))
@@ -344,7 +367,7 @@ fn expand_operation(
                 body.require(&["data", "create"], op_ident.span())?,
             )?;
             let mut call = quote!(#client.#delegate().create(#data));
-            if let Some(include) = include {
+            if let Some(include) = &include {
                 call = quote!(#call.include(#include));
             }
             Ok(quote!(#call.exec()))
@@ -367,14 +390,14 @@ fn expand_operation(
             let unique = unique_expr(schema, model, body.require(&["where"], op_ident.span())?)?;
             let data = update_expr(schema, model, body.require(&["data"], op_ident.span())?)?;
             let mut call = quote!(#client.#delegate().update(#unique).data(#data));
-            if let Some(include) = include {
+            if let Some(include) = &include {
                 call = quote!(#call.include(#include));
             }
             Ok(quote!(#call.exec()))
         }
         "updatemany" => {
             let mut call = quote!(#client.#delegate().update_many());
-            if let Some(where_input) = where_input {
+            if let Some(where_input) = &where_input {
                 call = quote!(#call.where_(#where_input));
             }
             let data = update_expr(schema, model, body.require(&["data"], op_ident.span())?)?;
@@ -386,7 +409,7 @@ fn expand_operation(
             let create = create_expr(schema, model, body.require(&["create"], op_ident.span())?)?;
             let update = update_expr(schema, model, body.require(&["update"], op_ident.span())?)?;
             let mut call = quote!(#client.#delegate().upsert(#unique, #create, #update));
-            if let Some(include) = include {
+            if let Some(include) = &include {
                 call = quote!(#call.include(#include));
             }
             Ok(quote!(#call.exec()))
@@ -398,6 +421,257 @@ fn expand_operation(
             ),
         )),
     }
+}
+
+fn projection_fields<'a>(
+    schema: &Schema,
+    model: &'a Model,
+    select: Option<&Value>,
+    omit: Option<&Value>,
+) -> syn::Result<Option<Vec<&'a Field>>> {
+    if select.is_some() && omit.is_some() {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "use either `select` or `omit`, not both",
+        ));
+    }
+    if let Some(value) = select {
+        let Value::Object(entries) = value else {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "`select` expects an object",
+            ));
+        };
+        let mut fields = Vec::new();
+        for (key, value) in entries {
+            let field = find_field(model, key).ok_or_else(|| {
+                syn::Error::new(
+                    Span::call_site(),
+                    format!("field `{key}` does not exist on `{}`", model.name),
+                )
+            })?;
+            if schema.model(&field.ty.base).is_some() {
+                return Err(syn::Error::new(
+                    Span::call_site(),
+                    format!("nested select for `{key}` is not supported yet"),
+                ));
+            }
+            match value {
+                Value::Bool(true) => fields.push(field),
+                Value::Bool(false) => {}
+                _ => {
+                    return Err(syn::Error::new(
+                        Span::call_site(),
+                        "`select` values must be true or false",
+                    ));
+                }
+            }
+        }
+        if fields.is_empty() {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "`select` needs at least one field",
+            ));
+        }
+        return Ok(Some(fields));
+    }
+    if let Some(value) = omit {
+        let Value::Object(entries) = value else {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "`omit` expects an object",
+            ));
+        };
+        let mut omitted = Vec::new();
+        for (key, value) in entries {
+            let field = find_field(model, key).ok_or_else(|| {
+                syn::Error::new(
+                    Span::call_site(),
+                    format!("field `{key}` does not exist on `{}`", model.name),
+                )
+            })?;
+            if schema.model(&field.ty.base).is_some() {
+                return Err(syn::Error::new(
+                    Span::call_site(),
+                    format!("`{key}` is a relation and cannot be omitted"),
+                ));
+            }
+            match value {
+                Value::Bool(true) => omitted.push(field.name.clone()),
+                Value::Bool(false) => {}
+                _ => {
+                    return Err(syn::Error::new(
+                        Span::call_site(),
+                        "`omit` values must be true or false",
+                    ));
+                }
+            }
+        }
+        let fields: Vec<&Field> = model
+            .fields
+            .iter()
+            .filter(|field| schema.model(&field.ty.base).is_none())
+            .filter(|field| !omitted.iter().any(|name| name == &field.name))
+            .collect();
+        if fields.is_empty() {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "`omit` removed every field",
+            ));
+        }
+        return Ok(Some(fields));
+    }
+    Ok(None)
+}
+
+fn projection_result(
+    schema: &Schema,
+    fields: &[&Field],
+    call: TokenStream2,
+    optional: bool,
+) -> syn::Result<TokenStream2> {
+    let struct_ident = format_ident!("__RusmaSelected");
+    let mut struct_fields = Vec::new();
+    let mut inits = Vec::new();
+    for (index, field) in fields.iter().enumerate() {
+        let ident = rust_field(field);
+        let ty = projection_type(field, schema);
+        let ty: syn::Type = syn::parse_str(&ty)
+            .map_err(|error| syn::Error::new(Span::call_site(), error.to_string()))?;
+        struct_fields.push(quote!(pub #ident: #ty));
+        let getter = projection_getter(field, schema, index);
+        inits.push(quote!(#ident: #getter));
+    }
+    let columns = fields.iter().map(|field| {
+        let literal = syn::LitStr::new(field.db_name(), Span::call_site());
+        quote!(#literal)
+    });
+    let decode = if optional {
+        quote! {
+            let __row = #call.exec_rows(&[#(#columns),*]).await?;
+            let __value = __row
+                .map(|row| #struct_ident::from_row(&row))
+                .transpose()?;
+            Ok::<_, rusma::Error>(__value)
+        }
+    } else {
+        quote! {
+            let __rows = #call.exec_rows(&[#(#columns),*]).await?;
+            let __value = __rows
+                .iter()
+                .map(#struct_ident::from_row)
+                .collect::<rusma::Result<Vec<_>>>()?;
+            Ok::<_, rusma::Error>(__value)
+        }
+    };
+    Ok(quote! {
+        async {
+            #[derive(Debug, Clone, PartialEq)]
+            struct #struct_ident {
+                #(#struct_fields,)*
+            }
+            impl #struct_ident {
+                fn from_row(row: &rusma::Row) -> rusma::Result<Self> {
+                    Ok(Self {
+                        #(#inits,)*
+                    })
+                }
+            }
+            #decode
+        }
+    })
+}
+
+fn projection_type(field: &Field, schema: &Schema) -> String {
+    let base = if let Some(enum_def) = schema.enum_def(&field.ty.base) {
+        enum_def.name.clone()
+    } else if (field.ty.base == "String" && is_uuid(field)) || field.ty.base == "Uuid" {
+        "rusma::Uuid".to_string()
+    } else {
+        match field.ty.base.as_str() {
+            "String" => "String".to_string(),
+            "Boolean" => "bool".to_string(),
+            "Int" => "i32".to_string(),
+            "BigInt" => "i64".to_string(),
+            "Float" => "f64".to_string(),
+            "Decimal" => "rusma::Decimal".to_string(),
+            "DateTime" => "rusma::DateTime<rusma::Utc>".to_string(),
+            "Json" => "rusma::Json".to_string(),
+            "Bytes" => "Vec<u8>".to_string(),
+            other => other.to_string(),
+        }
+    };
+    match field.ty.arity {
+        rusma_schema::Arity::Required => base,
+        rusma_schema::Arity::Optional => format!("Option<{base}>"),
+        rusma_schema::Arity::List => format!("Vec<{base}>"),
+        rusma_schema::Arity::OptionalList => format!("Option<Vec<{base}>>"),
+    }
+}
+
+fn projection_getter(field: &Field, schema: &Schema, index: usize) -> TokenStream2 {
+    let optional = field.is_optional();
+    if field.is_list() {
+        let method = if (field.ty.base == "String" && is_uuid(field)) || field.ty.base == "Uuid" {
+            "array_uuid"
+        } else {
+            match field.ty.base.as_str() {
+                "String" => "array_string",
+                "Boolean" => "array_bool",
+                "Int" => "array_i32",
+                "BigInt" => "array_i64",
+                "Float" => "array_f64",
+                "Decimal" => "array_decimal",
+                "DateTime" => "array_datetime",
+                "Json" => "array_json",
+                _ => "array_string",
+            }
+        };
+        let method = if optional {
+            format_ident!("get_opt_{method}")
+        } else {
+            format_ident!("get_{method}")
+        };
+        return quote!(row.#method(#index)?);
+    }
+    if let Some(enum_def) = schema.enum_def(&field.ty.base) {
+        let enum_type = format_ident!("{}", enum_def.name);
+        return if optional {
+            quote!(row.get_opt_string(#index)?.map(|value| value.parse::<#enum_type>()).transpose()?)
+        } else {
+            quote!(row.get_string(#index)?.parse::<#enum_type>()?)
+        };
+    }
+    let method = if (field.ty.base == "String" && is_uuid(field)) || field.ty.base == "Uuid" {
+        "uuid"
+    } else {
+        match field.ty.base.as_str() {
+            "String" => "string",
+            "Boolean" => "bool",
+            "Int" => "i32",
+            "BigInt" => "i64",
+            "Float" => "f64",
+            "Decimal" => "decimal",
+            "DateTime" => "datetime",
+            "Json" => "json",
+            "Bytes" => "bytes",
+            _ => "string",
+        }
+    };
+    let method = if optional {
+        format_ident!("get_opt_{method}")
+    } else {
+        format_ident!("get_{method}")
+    };
+    quote!(row.#method(#index)?)
+}
+
+fn is_uuid(field: &Field) -> bool {
+    field.ty.base == "Uuid"
+        || field
+            .attributes
+            .iter()
+            .any(|attribute| attribute.name == "db.Uuid")
 }
 
 fn where_input_expr(schema: &Schema, model: &Model, value: &Value) -> syn::Result<TokenStream2> {

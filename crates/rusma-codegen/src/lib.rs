@@ -1313,6 +1313,7 @@ fn gen_client(schema: &Schema, single_file: bool) -> Result<String, String> {
         "    pub fn from_rusma(inner: rusma::Client) -> Self {\n        Self { inner }\n    }\n\n",
     );
     out.push_str("    pub fn as_rusma(&self) -> &rusma::Client {\n        &self.inner\n    }\n\n");
+    out.push_str("    /// Hold one pool connection for sequential, latency-sensitive work.\n    pub async fn connection(&self) -> rusma::Result<Self> {\n        Ok(Self { inner: self.inner.connection().await? })\n    }\n\n");
     out.push_str("    pub fn query_raw(&self, sql: &str) -> rusma::RawQuery<'_> {\n        self.inner.query_raw(sql)\n    }\n\n");
     out.push_str("    pub async fn execute_raw(&self, sql: &str) -> rusma::Result<u64> {\n        self.inner.execute(sql).await\n    }\n\n");
     out.push_str(

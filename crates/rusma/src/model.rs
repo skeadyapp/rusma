@@ -320,6 +320,54 @@ impl<'a, M: Model> FindMany<'a, M> {
         }
         Ok(rows)
     }
+
+    /// Execute the same query but return raw rows for a custom projection.
+    pub async fn exec_rows(self, columns: &[&'static str]) -> Result<Vec<Row>, Error> {
+        if columns.is_empty() {
+            return Err(Error::InvalidQuery(
+                "select needs at least one field".into(),
+            ));
+        }
+        let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 128);
+        builder.push("SELECT ");
+        for (index, column) in columns.iter().enumerate() {
+            if index > 0 {
+                builder.push(", ");
+            }
+            builder.push_ident(column);
+        }
+        builder.push(" FROM ");
+        builder.push_ident(M::TABLE);
+        if let Some(input) = &self.where_input {
+            let mark = builder.checkpoint();
+            builder.push(" WHERE ");
+            if !input.push(&mut builder)? {
+                builder.restore(mark);
+            }
+        }
+        if !self.order_by.is_empty() {
+            builder.push(" ORDER BY ");
+            for (index, order) in self.order_by.iter().enumerate() {
+                if index > 0 {
+                    builder.push(", ");
+                }
+                order.push(&mut builder)?;
+            }
+        }
+        if let Some(take) = self.take {
+            builder.push(" LIMIT ");
+            builder.push_param(Param::I64(take));
+        }
+        if let Some(skip) = self.skip {
+            if self.take.is_none() && builder.dialect() == Dialect::Sqlite {
+                builder.push(" LIMIT -1");
+            }
+            builder.push(" OFFSET ");
+            builder.push_param(Param::I64(skip));
+        }
+        let (sql, params) = builder.finish();
+        self.client.fetch_rows(&sql, params).await
+    }
 }
 
 pub struct FindFirst<'a, M: Model> {
@@ -360,6 +408,12 @@ impl<'a, M: Model> FindFirst<'a, M> {
     pub async fn exec(mut self) -> Result<Option<M>, Error> {
         self.inner.take = Some(1);
         let mut rows = self.inner.exec().await?;
+        Ok(rows.pop())
+    }
+
+    pub async fn exec_rows(mut self, columns: &[&'static str]) -> Result<Option<Row>, Error> {
+        self.inner.take = Some(1);
+        let mut rows = self.inner.exec_rows(columns).await?;
         Ok(rows.pop())
     }
 }
@@ -411,6 +465,30 @@ impl<'a, M: Model> FindUnique<'a, M> {
             row = rows.pop();
         }
         Ok(row)
+    }
+
+    pub async fn exec_rows(self, columns: &[&'static str]) -> Result<Option<Row>, Error> {
+        if columns.is_empty() {
+            return Err(Error::InvalidQuery(
+                "select needs at least one field".into(),
+            ));
+        }
+        let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 96);
+        builder.push("SELECT ");
+        for (index, column) in columns.iter().enumerate() {
+            if index > 0 {
+                builder.push(", ");
+            }
+            builder.push_ident(column);
+        }
+        builder.push(" FROM ");
+        builder.push_ident(M::TABLE);
+        builder.push(" WHERE ");
+        self.where_input.push(&mut builder)?;
+        builder.push(" LIMIT 1");
+        let (sql, params) = builder.finish();
+        let mut rows = self.client.fetch_rows(&sql, params).await?;
+        Ok(rows.pop())
     }
 }
 
