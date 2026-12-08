@@ -6,254 +6,234 @@ This file is the design note and working agreement for anyone building Rusma, hu
 
 ## Decisions
 
-| Area | Decision | Notes |
-|---|---|---|
-| Schema | Use `schema.prisma` as-is | Prisma 7.10 grammar only. Prisma 6 syntax is rejected |
-| Databases (v1) | SQLite and PostgreSQL | MySQL and the rest come later |
-| Code generation | `rusma generate` writes `.rs` files into `src/rusma/` | No proc-macro code generation |
-| Runtime | sqlx 0.9 underneath | Wrapped in Rusma's own traits so it can be replaced |
-| Toolchain | One `rusma` binary | No Node, no Prisma CLI required |
-| License | MIT OR Apache-2.0 | Intended for crates.io |
-| Prior art | Do not adopt Prax ORM | Custom `.prax` format, macro DSL, proc-macro generation |
+| Area | Decision |
+|---|---|
+| Schema | Use `schema.prisma` as-is. Prisma 7 syntax only |
+| Databases | SQLite and PostgreSQL |
+| Code generation | `rusma generate` writes `.rs` files into `src/rusma/`. No proc macros |
+| Runtime | sqlx 0.9 underneath, wrapped by Rusma's own traits |
+| Toolchain | One `rusma` binary. No Node and no Prisma CLI |
+| License | MIT OR Apache-2.0 |
+| MSRV | Rust 1.94, required by sqlx 0.9 |
+| Prior art | Do not adopt Prax ORM |
 
 ### Why not Prax ORM
 
 Checked Prax 0.14.0 in December 2026.
 
-- The schema is a custom `prax/schema.prax` format. Prisma schemas go through a one-way `prax-import` conversion. `schema.prisma` cannot be used directly.
-- The query API is a macro DSL: `client.user().find_many().where_(user::email::contains("x"))`. It does not resemble Prisma's `where: { email: { contains: "x" } }`.
-- Code generation is proc-macro centered. The CLI also generates code, but the approach conflicts with the chosen direction.
-- The workspace spans 875 files and claims more than ten database backends, which is far broader than the v1 scope.
-- `cargo build -p prax-orm-cli` fails at commit `e9fd7c9` with `E0599: no variant named Unix for tokio_postgres::config::Host`. Building the CLI also pulls DuckDB, actix, and aws-lc into the dependency graph.
+- Its schema is a custom `prax/schema.prax` format. Prisma schemas go through a one-way `prax-import` conversion.
+- Its query API is a macro DSL, not Prisma's object-literal shape.
+- Code generation is proc-macro centered.
+- `cargo build -p prax-orm-cli` fails at commit `e9fd7c9` with `E0599: no variant named Unix for tokio_postgres::config::Host`.
 
 `prisma-client-rust` stopped at Prisma 4.8 and is unmaintained.
 
+## Dependency policy
+
+Do not add a crate when a small in-tree implementation is enough. Rusma currently avoids `clap`, `anyhow`, `thiserror`, `dotenvy`, `indexmap`, `syn`, `quote`, `prettyplease`, `tempfile`, `criterion`, and `rand`.
+
+Already in-tree:
+
+- Command line parsing.
+- TOML and `.env` reading.
+- Error types and `Display` implementations.
+- Rust code emission with escaped string literals.
+- SHA-256 for CUID2.
+- Benchmark harness.
+
+Keep dependencies that carry real value: `sqlx`, `chrono`, `uuid`, `serde_json`, `rust_decimal`, and `tokio` (async mutex and tests).
+
+`rusma-macros` is the one exception: `syn`, `quote`, and `proc-macro2` are needed to parse Prisma-shaped syntax at compile time. The macro is behind the default `macros` feature, so `rusma` with `default-features = false` does not compile it.
+
 ## Goals
 
-- Drop an existing Prisma `schema.prisma` into a project and have it work. The Prisma LSP must read the same file Rusma reads.
-- A query API close to Prisma Client: typed per-model inputs and `include` for relations.
+- Drop an existing Prisma `schema.prisma` into a project and have it work with the Prisma LSP.
+- A query API close to Prisma Client: typed per-model inputs and `include`.
 - Faster than SeaORM in query overhead, memory use, and binary size.
-- No hand-written model definitions. Change the schema, run `rusma generate`.
-- One binary covers init, generate, fmt, check, migrate, and db pull.
+- No hand-written model definitions.
+- One binary for init, generate, fmt, check, migrate, db pull, and import.
 
-## Non-goals for v1
+## Non-goals for v0.1
 
 - MongoDB, MySQL, SQL Server, CockroachDB.
-- Compatibility with Prisma's JS runtime or query engine.
-- Prisma Accelerate and Prisma Postgres specific features.
-- The full Prisma Client surface. `groupBy`, `aggregate`, and `select` with a changed result type come after v1.
-- A new LSP server. Keep using the existing Prisma extension for schema editing.
-- GUI, admin UI, seed runner.
+- Prisma's JS runtime and query engine.
+- Prisma Accelerate.
+- `select`, `aggregate`, `group_by`, `distinct`, cursor pagination.
+- Nested writes.
+- Multi-file schemas, views, composite types.
+- Destructive migrations (column drops, type changes).
+- A new LSP server.
 
 ## Architecture
 
 ```
-rusma/
-├── Cargo.toml                  # workspace
-├── crates/
-│   ├── rusma/                  # facade and runtime: Client, execution, transactions, raw SQL
-│   ├── rusma-schema/           # lexer, parser, AST, formatter, validation, import
-│   ├── rusma-sql/              # dialect SQL generation, type mapping, diff
-│   ├── rusma-codegen/          # AST to Rust code
-│   └── rusma-cli/              # the `rusma` binary
-├── prisma/
-│   └── schema.prisma           # used by the example project and integration tests
-├── tests/fixtures/schema/      # Prisma-format golden files
-└── benches/
+crates/
+├── rusma          runtime: Client, Model, query builders, filters, IDs, errors
+├── rusma-schema   lexer, parser, AST, formatter, validator, DDL import, DDL render
+├── rusma-sql      Dialect, Param, SqlBuilder, identifier quoting
+├── rusma-codegen  schema AST to Rust source
+├── rusma-cli      the `rusma` binary and migration engine
+└── rusma-e2e      generated-code integration tests and benchmarks
 ```
 
 Dependency direction: `rusma-cli → rusma-codegen → rusma-schema`, and `rusma-cli → rusma → rusma-sql`. Generated code depends only on `rusma`.
 
 ### Runtime
 
-- `rusma` owns a `PgPool` or `SqlitePool` internally. sqlx types do not leak into the public API.
-- A `Dialect` trait handles SQL construction and placeholders (`$1` vs `?`).
-- Generated code embeds table names, column names, and SELECT lists as `const` values. No schema parsing at runtime.
-- Prepared statements use sqlx's statement cache. Repeated queries do not re-parse SQL.
-- A query allocates one `String` and one `Vec<SqlParam>` in the common path. Avoid intermediate `Vec<String>`.
+- `rusma` owns a `PgPool` or `SqlitePool` inside `Client`. sqlx types do not leak into generated code.
+- `Dialect` handles placeholders (`$1` vs `?`).
+- Generated code embeds table names, column names, and SELECT lists as `const` values.
+- Every query is parameterized. Values are never interpolated.
+- `sqlx::AssertSqlSafe` marks the generated SQL string as trusted. The SQL string is built only from schema identifiers and static fragments.
+- Prepared statements use sqlx's cache.
+- A query allocates one `String` and one `Vec<Param>` in the common path.
 
 ## Schema
 
 ### Location and configuration
 
-- Default schema path is `prisma/schema.prisma`. Do not move it away from where the Prisma LSP looks.
-- `--schema` and the `RUSMA_SCHEMA` environment variable override it.
-- `DATABASE_URL` is the default connection URL. `rusma.toml` wins when present.
-- Do not read `prisma.config.ts`. Evaluating TypeScript would break the single-binary premise.
-- Skip Prisma `generator` blocks. Accept both `prisma-client` and `prisma-client-js` providers. Ignore `output`; it points at generated TypeScript.
-- Rusma's generator settings live in `rusma.toml`.
+- Default schema path: `prisma/schema.prisma`.
+- Override with `--schema` or `RUSMA_SCHEMA`.
+- Connection URL: `--database-url`, `DATABASE_URL`, or `rusma.toml`.
+- `prisma.config.ts` is not read.
+- Prisma `generator` blocks are parsed and ignored.
+- Rusma settings live in `rusma.toml`.
 
 ```toml
-# rusma.toml
-schema = "prisma/schema.prisma"
-
 [generate]
 out = "src/rusma"
-serde = true
 
 [database]
 url = "${DATABASE_URL}"
-shadow_url = "${SHADOW_DATABASE_URL}"   # optional, for `migrate dev` on PostgreSQL
+shadow_url = "${SHADOW_DATABASE_URL}"
 ```
 
 ### Accepted grammar
 
-Prisma 7.10 syntax:
-
-- `datasource`, `generator`, `model`, `enum`, `view`, and `type` (PostgreSQL composite types).
+- `datasource`, `generator`, `model`, `enum`.
+- `view` and `type` blocks parse, but code generation rejects them.
 - `@id`, `@@id`, `@unique`, `@@unique`, `@default`, `@relation`, `@map`, `@@map`, `@@index`, `@@ignore`, `@updatedAt`.
 - Referential actions: `Cascade`, `Restrict`, `NoAction`, `SetNull`, `SetDefault`.
-- Native types such as `@db.VarChar(255)`. Accept what has meaning for PostgreSQL and SQLite. Report the rest as diagnostics.
+- Native types such as `@db.VarChar(255)` and `@db.Uuid`.
 - `///` doc comments and `//` line comments. Both survive formatting.
-- Single-file schemas only in v1. Reject a directory with a clear error; multi-file schemas come later.
+- Single-file schemas.
 
-Prisma 7 deprecates `url`, `directUrl`, and `shadowDatabaseUrl` in `datasource` and moves them to `prisma.config.ts`. Rusma must work when `datasource` has no `url`. If `url` is present, accept it, but prefer `rusma.toml` and `DATABASE_URL`.
+Prisma 7 deprecates `url`, `directUrl`, and `shadowDatabaseUrl` in `datasource`. Rusma works without them. If present, they are accepted but not used.
 
-### Diagnostics
+### Validation
 
-- Separate syntax errors from semantic errors. Always report `file:line:col` and a `RUSxxxx` code.
-- Detect unknown attributes, undefined types, missing `@id`, mismatched relation `fields` and `references`, duplicate model names, and native types that do not fit the provider.
-- Never silently drop an unsupported feature. Return an error.
+- Syntax errors and semantic errors report `file:line:col` and a `RUSxxxx` code.
+- Checks include unknown attributes, undefined types, missing unique criteria, relation column mismatches, duplicate model and field names, duplicate mapped names, SQLite enum use, SQLite scalar lists, and invalid defaults.
+- Unsupported features fail loudly. Nothing is silently dropped.
+
+### Formatter
+
+- Targets `prisma format` output for the supported grammar.
+- Aligns field names, types, and attribute columns.
+- Preserves `//` comments.
+- Idempotent.
+- Rejects invalid syntax instead of guessing.
 
 ## Generated code
 
-### Naming
+### Names
 
-- Model names stay PascalCase: `User`, `Post`.
-- Field names become snake_case: `createdAt` becomes `created_at`.
-- The database column name comes from `@map` when present, otherwise the original field name. SQL uses that name.
-- Enum variants keep the Prisma values. Sanitize only when a value contains a hyphen or starts with a digit, and keep the original with `#[serde(rename = "...")]`.
+- Models stay PascalCase.
+- Field names become snake_case (`createdAt` → `created_at`).
+- Database names come from `@map` / `@@map`, otherwise the original names.
+- Enum variants keep the Prisma value. Invalid Rust identifiers are sanitized; `as_str()` and `FromStr` keep the database value.
 
 ### Types
 
 | Prisma | Rust |
 |---|---|
 | `String` | `String` |
+| `String @db.Uuid` | `rusma::Uuid` |
 | `Int` | `i32` |
 | `BigInt` | `i64` |
 | `Float` | `f64` |
-| `Decimal` | `rust_decimal::Decimal` |
+| `Decimal` | `rusma::Decimal` |
 | `Boolean` | `bool` |
-| `DateTime` | `chrono::DateTime<chrono::Utc>` |
-| `Json` | `serde_json::Value` |
+| `DateTime` | `rusma::DateTime<rusma::Utc>` |
+| `Json` | `rusma::Json` |
 | `Bytes` | `Vec<u8>` |
-| `Uuid` | `uuid::Uuid` |
+| `Uuid` | `rusma::Uuid` |
 | enum | generated enum |
 | `T?` | `Option<T>` |
-| `T[]` | `Vec<T>` (PostgreSQL only) |
+| `T[]` | `Vec<T>` (PostgreSQL) |
 
-### Output layout
+### Output
 
 ```
 src/rusma/
-├── mod.rs        # Client, delegates, re-exports
-├── models.rs     # User, Post, enums
-├── inputs.rs     # UserWhereInput, UserCreateInput, ...
-└── sql.rs        # table names, column names, SELECT lists as consts
+├── mod.rs        Client, delegates, re-exports
+├── models.rs     structs, enums, Model impls, include loading
+├── inputs.rs     where, unique, order, include, create, update inputs
+└── sql.rs        table and column name constants
 ```
 
-- Every file starts with `// @generated by rusma. Do not edit.`
-- Output is rustfmt-clean. Readable diffs matter.
-- The user adds `mod rusma;` to `src/main.rs` or `src/lib.rs`. No macro injection.
-- Generated files are committed so `cargo build` works without running the CLI first.
-
-### Generated types
-
-- Models and enums: `User`, `Post`, `Role`.
-- Inputs: `UserWhereInput`, `UserWhereUniqueInput`, `UserOrderByInput`, `UserCreateInput`, `UserUpdateInput`, `UserInclude`.
-- Shared filters: `StringFilter`, `IntFilter`, `DateTimeFilter`, and so on.
-- Relation filters: `PostListRelationFilter` with `some`, `every`, and `none`.
+- Each file starts with `// @generated by rusma. Do not edit.`
+- Generated files are committed so `cargo build` works without the CLI.
+- The user adds `mod rusma;` to `src/main.rs` or `src/lib.rs`.
 
 ## Query API
 
-Keep Prisma's object-literal shape. No macro DSL.
+`rusma::query!` is the public shape. It reads the schema at compile time and expands to the generated typed builders.
 
 ```rust
-use rusma::prelude::*;
+let users = rusma::query!(db.user.find_many {
+    where: {
+        email: { contains: "@example.com" },
+        posts: { some: { published: true } },
+    },
+    orderBy: { createdAt: desc },
+    take: 20,
+    include: { posts: true },
+})
+.await?;
+```
 
-let db = Client::new(&std::env::var("DATABASE_URL")?).await?;
+Supported operations: `find_many`/`findMany`, `find_first`/`findFirst`, `find_unique`/`findUnique`, `count`, `create`, `create_many`/`createMany`, `update`, `update_many`/`updateMany`, `upsert`, `delete`, `delete_many`/`deleteMany`.
 
-// findMany
+Supported clauses: `where` (including `AND`, `OR`, `NOT`, `some`, `every`, `none`, string operators, comparison operators, `in`, `notIn`, `isNull`), `orderBy`, `take`, `skip`, `include` (one level), `data`, `create`, `update`.
+
+Not supported by the macro yet: `select`, `omit`, `distinct`, `cursor`, `groupBy`, `aggregate`, nested includes, nested writes, and to-one relation filters.
+
+`@expression` escapes a value or filter into raw Rust:
+
+```rust
+where: { createdAt: { gte: @cutoff } }
+```
+
+The generated typed builders remain available:
+
+```rust
 let users = db.user()
     .find_many()
     .where_(UserWhereInput {
         email: Some(StringFilter::contains("@example.com")),
-        posts: Some(PostListRelationFilter {
-            some: Some(Box::new(PostWhereInput {
-                published: Some(true.into()),
-                ..Default::default()
-            })),
-            ..Default::default()
-        }),
         ..Default::default()
     })
-    .order_by(UserOrderByInput::created_at(SortOrder::Desc))
-    .take(20)
     .include(UserInclude::posts())
     .exec()
     .await?;
-
-// findUnique
-let user = db.user()
-    .find_unique(UserWhereUniqueInput::id(1))
-    .exec()
-    .await?;                       // Option<User>
-
-// create
-let user = db.user()
-    .create(UserCreateInput {
-        email: "alice@example.com".into(),
-        name: Some("Alice".into()),
-        ..Default::default()
-    })
-    .exec()
-    .await?;
-
-// update
-let user = db.user()
-    .update(UserWhereUniqueInput::id(1))
-    .data(UserUpdateInput { name: Some("Alice B.".into()), ..Default::default() })
-    .exec()
-    .await?;
-
-// transaction
-db.transaction(|tx| async move {
-    let user = tx.user().create(/* ... */).exec().await?;
-    tx.post().create(/* ... */).exec().await?;
-    Ok::<_, rusma::Error>(user)
-}).await?;
-
-// raw
-let rows: Vec<(i64, String)> = db
-    .query_raw("SELECT id, email FROM users WHERE id = $1")
-    .bind(1_i64)
-    .fetch_all()
-    .await?;
 ```
 
-Method names follow Rust conventions. Prisma's `findMany` becomes `find_many`, `findUnique` becomes `find_unique`.
+Method names are snake_case. Prisma's camelCase names are accepted by the macro.
 
-### Operations in v1
+### Operations
 
 `find_many`, `find_first`, `find_unique`, `create`, `create_many`, `update`, `update_many`, `upsert`, `delete`, `delete_many`, `count`.
 
-`include` supports one level of nesting. Relation fields are `Option<Vec<T>>` or `Option<Box<T>>`. A relation that was not included is `None`.
-
-`select`, `aggregate`, `group_by`, `distinct`, and cursor pagination come after v1. `select` changes the result type, so it needs a type-level design before it ships.
+Relations use `Option<Vec<T>>` or `Option<Box<T>>`. `include` supports one level. A relation that was not included is `None`.
 
 ### Errors
 
-One `rusma::Error`:
+`rusma::Error` covers `Database`, `NotFound`, `UniqueConstraint`, `ForeignKeyConstraint`, `NotNullConstraint`, `Config`, `Migration`, and `InvalidQuery`. sqlx errors stay reachable through `source()`.
 
-- `NotFound`
-- `UniqueConstraint { constraint: Option<String> }`
-- `ForeignKeyConstraint { constraint: Option<String> }`
-- `NotNullConstraint { column: Option<String> }`
-- `Database(sqlx::Error)`
-- `Config(String)`
-- `Migration(String)`
+### Client-side defaults
 
-Map sqlx errors instead of discarding them. Keep `source()` intact.
+`@default(uuid())`, `@default(cuid())`, `@default(cuid(2))`, `@default(nanoid())`, and `@default(nanoid(n))` are generated in Rust. No database default is required. `autoincrement()`, `now()`, literals, and `dbgenerated()` use database defaults.
 
 ## CLI
 
@@ -261,100 +241,82 @@ Map sqlx errors instead of discarding them. Keep `source()` intact.
 rusma init [--provider postgresql|sqlite]
 rusma generate [--schema PATH] [--out DIR]
 rusma fmt [--check] [--schema PATH]
-rusma check [--schema PATH]
+rusma check [--prisma] [--schema PATH]
 rusma migrate dev --name NAME
 rusma migrate deploy
 rusma migrate status
-rusma migrate reset
+rusma migrate reset --yes
 rusma db push
 rusma db pull
-rusma import sql PATH
-rusma import drizzle PATH
+rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 ```
 
-- `generate` validates the schema before writing. Write to a temporary directory and replace only on success.
-- `fmt` accepts a file or a directory.
-- `check` runs syntax, semantics, and formatting. CI calls only `rusma check`.
-- Exit codes: 0 success, 1 general error, 2 config error, 3 schema error, 4 connection error, 5 migration error.
-- Commands that touch the database must not perform destructive work without `--yes`.
-
-## Formatter
-
-- Target the same output as `prisma format` for the supported grammar.
-- Align field names, types, and attributes the way Prisma does.
-- Keep `//` comments. Store trivia in the AST.
-- Be idempotent. Running `fmt` twice produces no diff.
-- Golden tests use input/output pairs produced by `prisma format` 7.10.1 and checked into the repo. Node is not a required CI dependency.
-- Invalid input is not formatted. Emit diagnostics and exit.
-
-## Validation
-
-- Rusma's validator is authoritative. Reading the same file as the Prisma LSP is the hard requirement; diagnostic codes are Rusma's own.
-- `rusma check --prisma` may shell out to `prisma validate` when a local Prisma install exists. Never make it required.
-- Relation validation is the most delicate part of v1: self relations, one-to-one, one-to-many, and implicit many-to-many must follow Prisma's rules.
+- `generate` validates first and writes all files only after code generation succeeds.
+- `check` runs syntax, semantics, and formatting. Exit code 3 for schema errors, 1 for formatting.
+- Database commands take `--database-url` or use `DATABASE_URL`.
+- Destructive commands require `--yes`.
 
 ## Migrations
 
-- Write SQL to `prisma/migrations/<UTC timestamp>_<name>/migration.sql`. Keep Prisma's directory layout so projects can move between tools.
-- History lives in `_rusma_migrations`. Do not reuse `_prisma_migrations`; the checksum semantics differ and a partial mix will corrupt state.
-- `migrate dev` diffs the schema against the database, generates SQL, and applies it. PostgreSQL uses a shadow database; SQLite uses a temporary file.
-- Destructive changes (dropping a column, changing a type) stop unless `--accept-data-loss` is passed.
-- `db push` applies the schema without writing history. Prototyping only.
-- `db pull` reads `information_schema` or `sqlite_master` and writes `schema.prisma`. Back up an existing file before overwriting.
+- SQL lives in `prisma/migrations/<UTC timestamp>_<name>/migration.sql`.
+- History lives in `_rusma_migrations`.
+- `migrate dev` introspects the live database, diffs the schema, writes SQL, and applies it in a transaction.
+- `migrate deploy` applies pending migration directories.
+- `db push` applies the diff without history.
+- The diff creates missing tables, columns, and indexes. It never drops objects.
+- PostgreSQL and SQLite both apply migrations transactionally.
+- There is no shadow database in v0.1.
 
-## Import from Drizzle and raw SQL
+## Import and introspection
 
-- v1 enters through SQL. `rusma import sql schema.sql` parses `CREATE TABLE` and emits `schema.prisma`.
-- For Drizzle, the documented path is `drizzle-kit generate` or `drizzle-kit export`, then `rusma import sql`.
-- Do not parse TypeScript `pgTable` / `sqliteTable` directly in v1. Adding SWC or tree-sitter conflicts with the small-toolchain goal.
-- If direct TypeScript parsing becomes necessary, make it `rusma import drizzle --from-ts` and keep the dependency out of the core crates.
+- `rusma import sql` parses `CREATE TABLE` and `CREATE INDEX` statements for the PostgreSQL and SQLite subsets.
+- `rusma db pull` introspects `sqlite_master` or `information_schema` and writes `schema.prisma`.
+- Foreign keys become relation fields, including back-relations.
+- Tables without a primary or unique key get `@@unique` over all columns so the schema validates.
+- PostgreSQL enum types are imported as `String`.
 
-## Performance
+## Security
 
-### Targets
-
-- Higher throughput than SeaORM 2.x on the same schema and query.
-- Idle RSS at or below SeaORM. Fewer heap allocations per query.
-- Binary size no larger than the equivalent SeaORM build.
-- No schema parsing at cold start.
-
-### Measurement
-
-- `benches/` covers CRUD, relation include, bulk insert, and transactions.
-- Compare against raw sqlx, SeaORM 2.x, and Rusma. Prax numbers are reference only because the requirements differ.
-- Run on PostgreSQL 16 and a file-backed SQLite database. Report p50, p99, and QPS after warmup.
-- Use `dhat` or `heaptrack` to count allocations over 10,000 queries.
-- Store results under `docs/benchmarks/`. Any number quoted in the README must include the date and commit hash.
+- Values always travel as bound parameters.
+- Identifiers are quoted, and embedded quotes are doubled. Tests include a table and column name containing `"; DROP TABLE "User"; --`.
+- LIKE patterns escape `%`, `_`, and `\`.
+- Raw SQL is explicitly marked with `sqlx::AssertSqlSafe`. Users must not interpolate values into the SQL string.
+- `rusma import sql` never executes imported SQL.
+- Migration statements are built from schema identifiers and quoted before execution.
 
 ## Testing
 
-- Parser: syntax, attributes, relations, comment preservation, error positions.
-- Formatter: idempotence, parity with Prisma output, comment preservation.
-- Codegen: generated code compiles. Use `trybuild` or a fixture crate.
-- Runtime: in-memory SQLite for CRUD, include, transactions, and error mapping.
-- PostgreSQL: GitHub Actions service container. Locally, run only when `DATABASE_URL` is set.
-- SQL generation: snapshot the generated SQL. Do not compare `EXPLAIN` plans yet.
-- Fuzzing the parser is post-v1.
+- `cargo test --workspace`.
+- SQLite integration: CRUD, filters, sorting, pagination, include, relation filters, `AND`/`OR`/`NOT`, composite unique, mapped columns, cascade delete, transactions, upsert, identifier quoting.
+- `rusma::query!`: Prisma-shaped reads and writes through the macro.
+- Formatter: golden fixture produced by `prisma format` 7.10.1.
+- SQL injection: classic payloads, LIKE wildcards, update/delete scoping, unique inputs, raw query binding.
+- PostgreSQL: the same flows plus scalar arrays, UUID, and enum defaults, gated by `RUSMA_TEST_PG_URL`.
+- CLI: init, check, generate, migrate, status, db pull, fmt, import, invalid schema exit codes.
+- Schema: parser, formatter idempotence, validation, DDL parsing, DDL rendering and quoting.
+
+Benchmarks live outside the workspace so the core dependency graph stays small:
+
+- `cargo run --release -p rusma-e2e --example bench` for SQLite.
+- `cargo run --release --manifest-path benchmarks/compare/Cargo.toml` for Rusma vs SeaORM vs raw sqlx.
+- `benchmarks/js` for Prisma, Drizzle, Knex, TypeORM, pg, and Bun.sql.
+- Results and caveats live in `docs/benchmarks/README.md`.
 
 ## Git
 
-- Rusma is its own repository. Do not keep it inside the home-directory repo that currently contains it.
-- `main` is the trunk. Work on short-lived `feat/<scope>` or `fix/<scope>` branches and merge back.
-- Conventional Commits, scope required: `feat(schema): parse composite types`, `fix(codegen): keep comments in generated docs`.
-- Run `cargo fmt --check` and `cargo clippy -- -D warnings` before committing.
-- Push, history rewrites, and tag operations need explicit approval each time.
+- `main` is the trunk. Work on short-lived `feat/<scope>` or `fix/<scope>` branches.
+- Conventional Commits with a required scope.
+- Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` before committing.
+- Push, history rewrites, and tag operations need explicit approval.
 - Publish to GitHub when the project is usable. Repository name and visibility are decided at that point.
 
 ## Open questions
 
-Decide these when setting the goal. The recommendation is in parentheses.
-
-1. Query API shape: typed input structs only, or also a macro DSL like `user::email::contains()`. (Structs only. Closer to Prisma and easier to read.)
-2. Is `select` in v1, and if so, what happens to the result type. (Include only in v1. Redesign `select` later.)
-3. Migration history: `_rusma_migrations` or Prisma-compatible `_prisma_migrations`. (Own table. Align with Prisma only if round-tripping is a requirement.)
-4. Drizzle: parse TypeScript directly or require SQL. (SQL in v1.)
-5. Where generator settings live: `rusma.toml` or a `generator rusma {}` block in the schema. (`rusma.toml`, so the Prisma LSP never sees an unknown generator.)
-6. MSRV. Decide when dependencies are pinned. Provisional: 1.85, edition 2024.
+1. `select` and projection result types. Deferred.
+2. Nested writes. Deferred.
+3. Prisma-compatible `_prisma_migrations`. Not planned; use `_rusma_migrations`.
+4. Direct TypeScript Drizzle parsing. v0.1 uses SQL from `drizzle-kit`.
+5. Multi-file schemas. Deferred.
 
 ## References
 

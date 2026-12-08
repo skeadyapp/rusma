@@ -1,0 +1,176 @@
+# Rusma
+
+A Prisma-like ORM for Rust.
+
+`schema.prisma` stays the source of truth. `rusma generate` writes readable Rust types and a typed client. The runtime is a thin layer over sqlx, so there is no schema parsing at startup and no sidecar engine.
+
+```prisma
+model User {
+  id        Int      @id @default(autoincrement())
+  email     String   @unique
+  name      String?
+  createdAt DateTime @default(now())
+  posts     Post[]
+}
+
+model Post {
+  id       Int    @id @default(autoincrement())
+  title    String
+  author   User   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  authorId Int
+}
+```
+
+```rust
+let users = rusma::query!(db.user.find_many {
+    where: {
+        email: { contains: "@example.com" },
+        posts: { some: { published: true } },
+    },
+    orderBy: { createdAt: desc },
+    take: 20,
+    include: { posts: true },
+})
+.await?;
+```
+
+The macro reads `prisma/schema.prisma` at compile time and expands to the generated typed builders. The generated API is still available underneath:
+
+```rust
+let users = db.user()
+    .find_many()
+    .where_(UserWhereInput {
+        email: Some(StringFilter::contains("@example.com")),
+        ..Default::default()
+    })
+    .order_by(UserOrderByInput::created_at(SortOrder::Desc))
+    .take(20)
+    .include(UserInclude::posts())
+    .exec()
+    .await?;
+```
+
+## Status
+
+v0.1.0. Usable for SQLite and PostgreSQL projects that fit the supported subset.
+
+Supported:
+
+- Prisma 7 schema syntax for models, enums, relations, indexes, native types, and defaults.
+- `rusma::query!` with Prisma-shaped `where`, `orderBy`, `include`, `create`, `update`, `upsert`, and `createMany`.
+- `AND`, `OR`, and `NOT` filters.
+- `rusma fmt`, `rusma check`, and byte-for-byte formatter parity fixtures against `prisma format` 7.10.1.
+- Generated models, filter inputs, unique inputs, order inputs, create/update inputs, and include inputs.
+- `find_many`, `find_first`, `find_unique`, `create`, `create_many`, `update`, `update_many`, `upsert`, `delete`, `delete_many`, `count`.
+- One level of `include` for list and to-one relations.
+- Interactive transactions with commit and rollback.
+- Raw queries with bound parameters.
+- SQLite and PostgreSQL runtime tests, including SQL injection and LIKE-pattern tests.
+- PostgreSQL scalar arrays (`String[]`, `Int[]`, `Boolean[]`, and friends).
+- `cuid()`, `cuid(2)`, `nanoid()`, `nanoid(n)`, and `uuid()` defaults without extra dependencies.
+- `rusma migrate dev/deploy/status/reset`, `db push`, `db pull`, and `import sql`.
+
+Not supported yet:
+
+- `select`, `omit`, `aggregate`, `group_by`, `distinct`, and cursor pagination.
+- Nested writes (`create` with nested `posts`).
+- Multi-file schemas, views, and composite types.
+- MySQL and other databases.
+- Destructive schema changes in migrations (drops, type changes).
+- PostgreSQL enum introspection (enums are imported as `String`).
+- `prisma.config.ts` parsing. Connection URLs come from `DATABASE_URL` or `rusma.toml`.
+
+## Build and test
+
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+PostgreSQL tests are skipped unless `RUSMA_TEST_PG_URL` is set:
+
+```bash
+docker run -d --name rusma-pg \
+  -e POSTGRES_PASSWORD=postgres \
+  -e POSTGRES_DB=rusma \
+  -p 5433:5432 postgres:16
+
+RUSMA_TEST_PG_URL=postgresql://postgres:postgres@localhost:5433/rusma \
+  cargo test -p rusma-e2e --test postgres
+```
+
+## Benchmarks
+
+Results and methodology are in [`docs/benchmarks/README.md`](docs/benchmarks/README.md).
+
+- SQLite in-memory: about 135k-167k point selects/s and 619k-764k inserted rows/s.
+- PostgreSQL, same machine: Rusma is within a few percent of raw sqlx on reads and at parity with SeaORM 2.0.4. Bun.sql is the fastest single-client driver in the Node/Bun comparison.
+- Published numbers from other projects differ by 5-10x because of hardware, network, and query shape. Only same-machine results are directly comparable.
+
+```bash
+# SQLite microbenchmark
+cargo run --release -p rusma-e2e --example bench
+
+# Rusma vs SeaORM vs raw sqlx on PostgreSQL
+cargo run --release --manifest-path benchmarks/compare/Cargo.toml
+
+# Prisma, Drizzle, Knex, TypeORM, pg
+cd benchmarks/js && npm install && npx prisma generate && npx tsx bench.ts
+
+# Bun.sql
+cd benchmarks/js && bun run bun-bench.ts
+```
+
+## CLI
+
+```bash
+rusma init --provider sqlite
+rusma check
+rusma generate
+rusma migrate dev --name init
+rusma db push
+rusma db pull
+rusma import sql schema.sql --provider postgresql
+```
+
+`rusma init` creates `prisma/schema.prisma`, `rusma.toml`, and `.env`.
+
+`rusma.toml`:
+
+```toml
+[generate]
+out = "src/rusma"
+
+[database]
+url = "${DATABASE_URL}"
+```
+
+Generated code lives in `src/rusma/` and is meant to be committed, so `cargo build` works without running the CLI first.
+
+`query!` lives behind the default `macros` feature. If a project only uses the generated builders, `rusma = { version = "...", default-features = false }` avoids compiling the proc macro and its parser. The macro parses the schema once per compiler process and caches it by file timestamp.
+
+## Security
+
+- Every user value is sent as a bound parameter. No string interpolation.
+- Identifiers come from the schema, are quoted with double quotes, and embedded quotes are doubled.
+- `LIKE` patterns escape `%`, `_`, and `\`.
+- Raw SQL goes through `sqlx::AssertSqlSafe`, marking the SQL string as trusted while keeping values bound. Do not put user input into the SQL string.
+- The test suite includes payloads such as `' OR '1'='1`, `'; DROP TABLE "User"; --`, `%`, `_`, and a malicious mapped table name.
+
+## Architecture
+
+```
+crates/
+├── rusma          runtime: client, model traits, query builders, filters, IDs
+├── rusma-schema   lexer, parser, AST, formatter, validator, DDL import
+├── rusma-sql      dialects, parameterized SQL builder
+├── rusma-codegen  schema AST to Rust code
+└── rusma-cli      the `rusma` binary
+```
+
+Dependencies are deliberately small. The parser, formatter, TOML reader, CLI argument parser, SHA-256 for CUID2, and benchmark harness are implemented in-tree instead of pulling in extra crates.
+
+## License
+
+MIT OR Apache-2.0.
