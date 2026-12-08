@@ -81,6 +81,8 @@ Dependency direction: `rusma-cli → rusma-codegen → rusma-schema`, and `rusma
 ### Runtime
 
 - `rusma` owns a `PgPool` or `SqlitePool` inside `Client`. sqlx types do not leak into generated code.
+- Pools disable sqlx's per-acquire health check. A connection is pinged only after 60 seconds idle. This removes one round trip from every query.
+- `Client::connection()` checks out one connection and pins it for sequential, latency-sensitive loops.
 - `Dialect` handles placeholders (`$1` vs `?`).
 - Generated code embeds table names, column names, and SELECT lists as `const` values.
 - Every query is parameterized. Values are never interpolated.
@@ -195,9 +197,11 @@ let users = rusma::query!(db.user.find_many {
 
 Supported operations: `find_many`/`findMany`, `find_first`/`findFirst`, `find_unique`/`findUnique`, `count`, `create`, `create_many`/`createMany`, `update`, `update_many`/`updateMany`, `upsert`, `delete`, `delete_many`/`deleteMany`.
 
-Supported clauses: `where` (including `AND`, `OR`, `NOT`, `some`, `every`, `none`, string operators, comparison operators, `in`, `notIn`, `isNull`), `orderBy`, `take`, `skip`, `include` (one level), `data`, `create`, `update`.
+Supported clauses: `where` (including `AND`, `OR`, `NOT`, `some`, `every`, `none`, string operators, comparison operators, `in`, `notIn`, `isNull`), `orderBy`, `take`, `skip`, `include` (one level), `select`, `omit`, `data`, `create`, `update`.
 
-Not supported by the macro yet: `select`, `omit`, `distinct`, `cursor`, `groupBy`, `aggregate`, nested includes, nested writes, and to-one relation filters.
+`select`/`omit` return a generated local struct with only the requested fields. They work on `find_many`, `find_first`, and `find_unique`, and cannot be combined with `include` yet.
+
+Not supported by the macro yet: `distinct`, `cursor`, `groupBy`, `aggregate`, nested includes, nested writes, and to-one relation filters.
 
 `@expression` escapes a value or filter into raw Rust:
 
@@ -287,8 +291,8 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 ## Testing
 
 - `cargo test --workspace`.
-- SQLite integration: CRUD, filters, sorting, pagination, include, relation filters, `AND`/`OR`/`NOT`, composite unique, mapped columns, cascade delete, transactions, upsert, identifier quoting.
-- `rusma::query!`: Prisma-shaped reads and writes through the macro.
+- SQLite integration: CRUD, filters, sorting, pagination, include, relation filters, `AND`/`OR`/`NOT`, composite unique, mapped columns, cascade delete, transactions, upsert, identifier quoting, held connections.
+- `rusma::query!`: Prisma-shaped reads, writes, and `select`/`omit` through the macro.
 - Formatter: golden fixture produced by `prisma format` 7.10.1.
 - SQL injection: classic payloads, LIKE wildcards, update/delete scoping, unique inputs, raw query binding.
 - PostgreSQL: the same flows plus scalar arrays, UUID, and enum defaults, gated by `RUSMA_TEST_PG_URL`.

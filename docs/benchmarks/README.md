@@ -35,9 +35,18 @@ docker run -d --name rusma-pg \
 | count | 964-988 q/s | 938-956 q/s | 1,016-1,070 q/s | 1.01-1.05x |
 | insert 1000 | 94,909-102,811 rows/s | 10,519-18,972 rows/s | 19,805-119,224 rows/s | 5.0-9.8x |
 
-Rusma and SeaORM are within noise of each other for reads. Both are within roughly 5% of raw sqlx.
+The first version of this benchmark used sqlx's default pool. sqlx calls `test_before_acquire` on every checkout by default, which adds a full network round trip before each query. Changing it to `test_before_acquire(false)` with a ping only after 60 seconds idle produced the table below.
 
-PostgreSQL `create_many` uses one `INSERT ... SELECT * FROM UNNEST($1::type[], ...)` statement with typed array parameters. It reached about 95k-103k rows/s across runs, five to ten times SeaORM's batch insert in this setup. The raw sqlx baseline uses the same `UNNEST` shape but its numbers varied from 20k to 119k rows/s between runs, so treat the insert ranking as directional rather than precise.
+| Scenario | Rusma | SeaORM 2.0.4 (default pool) | raw sqlx (no-test pool) | Rusma / SeaORM |
+|---|---:|---:|---:|---:|
+| select by id | 3,267 q/s | 1,665 q/s | 3,512 q/s | 1.96x |
+| filter + limit 10 | 2,718 q/s | 1,671 q/s | 2,990 q/s | 1.63x |
+| count | 1,979 q/s | 1,360 q/s | 1,829 q/s | 1.46x |
+| insert 1000 | 105,920 rows/s | 10,613 rows/s | 122,272 rows/s | 9.98x |
+
+A held connection (`db.connection()`) on a current-thread runtime reached about 4.4k q/s for point selects. That is close to Bun.sql's 4.7k q/s.
+
+PostgreSQL `create_many` uses one `INSERT ... SELECT * FROM UNNEST($1::type[], ...)` statement with typed array parameters. It reached about 95k-106k rows/s across runs, roughly ten times SeaORM's batch insert in this setup.
 
 ## PostgreSQL, Node.js and Bun
 
@@ -52,7 +61,9 @@ Node 26.12.1, Bun 1.4.4, Prisma 7.10.1, Drizzle, Knex, TypeORM.
 | count | 1,461 q/s | 1,417 q/s | 1,390 q/s | 1,527 q/s | 1,444 q/s | 2,107 q/s |
 | insert 1000 | 12,208 rows/s | 15,054 rows/s | 18,654 rows/s | 13,589 rows/s | 19,543 rows/s | 20,902 rows/s |
 
-Bun.sql is the fastest in this single-client test. It uses a native driver and avoids the Node event-loop and JavaScript driver overhead. Prisma, Drizzle, Knex, and TypeORM land in the same 2.0-2.7k q/s band for reads.
+Bun.sql is the fastest in this single-client test. Its PostgreSQL client is written in Zig, uses named prepared statements, and pipelines queries automatically. Prisma, Drizzle, Knex, and TypeORM land in the same 2.0-2.7k q/s band for reads.
+
+Pipelining batches work when multiple queries are in flight. It does not remove the round trip for one awaited query. The part that is portable to Rusma is the connection handling: keep one connection checked out for sequential work, and do not ping it on every checkout. `db.connection()` and the pool change implement that. The remaining gap is the native driver and protocol pipelining, which would require replacing sqlx with a custom PostgreSQL driver.
 
 ## SQLite in memory
 
@@ -89,9 +100,11 @@ Links:
 
 ## Reading
 
-- Rusma adds little read overhead: within a few percent of raw sqlx in the same runtime.
-- Rusma is at parity with SeaORM for reads and much faster for PostgreSQL batch inserts in these runs.
-- PostgreSQL batch inserts are array-based (`UNNEST`), not a thousand-row `VALUES` list, which is why the insert gap is large.
+- Rusma reads are within roughly 10% of raw sqlx with the same pool setting, and faster than SeaORM's default pool.
+- Rusma is much faster than SeaORM for PostgreSQL batch inserts in these runs.
+- PostgreSQL batch inserts are array-based (`UNNEST`), not a thousand-row `VALUES` list.
+- The biggest single win was disabling sqlx's per-acquire health check. It roughly doubled read throughput before any query-level work.
+- Bun.sql is still top for single-client reads. Holding a connection and using a current-thread runtime gets Rusma within about 10% of it.
 - Bun.sql is the fastest client here, but it is a driver, not an ORM. It does not generate models, filter inputs, or relation loading.
 - Published numbers differ by 5-10x because of hardware, network, query shape, and concurrency. The only trustworthy comparison is same-machine, same-query.
 

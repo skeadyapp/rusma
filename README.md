@@ -32,6 +32,13 @@ let users = rusma::query!(db.user.find_many {
     include: { posts: true },
 })
 .await?;
+
+// select returns only the requested fields
+let emails = rusma::query!(db.user.find_many {
+    select: { id: true, email: true },
+    orderBy: { id: asc },
+})
+.await?;
 ```
 
 The macro reads `prisma/schema.prisma` at compile time and expands to the generated typed builders. The generated API is still available underneath:
@@ -57,8 +64,9 @@ v0.1.0. Usable for SQLite and PostgreSQL projects that fit the supported subset.
 Supported:
 
 - Prisma 7 schema syntax for models, enums, relations, indexes, native types, and defaults.
-- `rusma::query!` with Prisma-shaped `where`, `orderBy`, `include`, `create`, `update`, `upsert`, and `createMany`.
+- `rusma::query!` with Prisma-shaped `where`, `orderBy`, `include`, `select`, `omit`, `create`, `update`, `upsert`, and `createMany`.
 - `AND`, `OR`, and `NOT` filters.
+- `select`/`omit` return a generated local struct with only the requested fields.
 - `rusma fmt`, `rusma check`, and byte-for-byte formatter parity fixtures against `prisma format` 7.10.1.
 - Generated models, filter inputs, unique inputs, order inputs, create/update inputs, and include inputs.
 - `find_many`, `find_first`, `find_unique`, `create`, `create_many`, `update`, `update_many`, `upsert`, `delete`, `delete_many`, `count`.
@@ -72,7 +80,7 @@ Supported:
 
 Not supported yet:
 
-- `select`, `omit`, `aggregate`, `group_by`, `distinct`, and cursor pagination.
+- `aggregate`, `group_by`, `distinct`, and cursor pagination.
 - Nested writes (`create` with nested `posts`).
 - Multi-file schemas, views, and composite types.
 - MySQL and other databases.
@@ -105,7 +113,18 @@ RUSMA_TEST_PG_URL=postgresql://postgres:postgres@localhost:5433/rusma \
 Results and methodology are in [`docs/benchmarks/README.md`](docs/benchmarks/README.md).
 
 - SQLite in-memory: about 135k-167k point selects/s and 619k-764k inserted rows/s.
-- PostgreSQL, same machine: Rusma is within a few percent of raw sqlx and SeaORM 2.0.4 on reads. PostgreSQL `create_many` uses `UNNEST` and reached about 95k-103k rows/s, five to ten times SeaORM's batch insert in the same runs. Bun.sql is the fastest single-client driver in the Node/Bun comparison.
+- PostgreSQL, same machine: Rusma reads reached about 3.3k q/s with the pool, and about 4.4k q/s with a held connection on a current-thread runtime. Bun.sql reached 4.7k q/s. SeaORM 2.0.4 with its default pool was around 1.4-1.7k q/s.
+- PostgreSQL `create_many` uses `UNNEST` and reached about 95k-106k rows/s, roughly ten times SeaORM's batch insert in the same runs.
+- The gap to Bun.sql is mostly its native driver and automatic pipelining. Pipelining does not help a single awaited query; holding one connection and removing sqlx's per-acquire health check closed most of the practical gap.
+
+For latency-sensitive sequential loops, hold one connection:
+
+```rust
+let conn = db.connection().await?;
+for id in ids {
+    let user = conn.user().find_unique(UserWhereUniqueInput::id(id)).exec().await?;
+}
+```
 - Published numbers from other projects differ by 5-10x because of hardware, network, and query shape. Only same-machine results are directly comparable.
 
 ```bash
@@ -113,7 +132,11 @@ Results and methodology are in [`docs/benchmarks/README.md`](docs/benchmarks/REA
 cargo run --release -p rusma-e2e --example bench
 
 # Rusma vs SeaORM vs raw sqlx on PostgreSQL
-cargo run --release --manifest-path benchmarks/compare/Cargo.toml
+cargo run --release --bin rusma-bench --manifest-path benchmarks/compare/Cargo.toml
+
+# Protocol and pool latency isolation
+cargo run --release --bin pg_latency --manifest-path benchmarks/compare/Cargo.toml
+cargo run --release --bin pg_latency --manifest-path benchmarks/compare/Cargo.toml -- --current-thread
 
 # Prisma, Drizzle, Knex, TypeORM, pg
 cd benchmarks/js && npm install && npx prisma generate && npx tsx bench.ts
