@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use rusma::Client;
+use rusma::{Client, Dialect};
 use rusma_schema::ddl::{Column, ColumnType, ForeignKey, Index, Table, quote};
 use rusma_schema::{Expr, Field, Model, Provider, Schema};
 
@@ -100,11 +100,18 @@ fn table_from_model(model: &Model, schema: &Schema, provider: Provider) -> Resul
                 Expr::Ident(value) => Some(value.clone()),
                 _ => None,
             });
+        let on_update = attribute
+            .arg_value("onUpdate")
+            .and_then(|value| match value {
+                Expr::Ident(value) => Some(value.clone()),
+                _ => None,
+            });
         foreign_keys.push(ForeignKey {
             columns,
             ref_table: target.db_name().to_string(),
             ref_columns,
             on_delete,
+            on_update,
         });
     }
 
@@ -256,6 +263,16 @@ async fn introspect_sqlite(client: &Client) -> Result<Vec<Table>, String> {
     Ok(tables)
 }
 
+type ForeignRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
 async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
     let columns: Vec<(String, String, String, String, Option<String>)> = client
         .query_raw(
@@ -336,10 +353,11 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
         }
     }
 
-    let foreign: Vec<(String, String, String, String, String, Option<String>)> = client
+    let foreign: Vec<ForeignRow> = client
         .query_raw(
             "SELECT tc.table_name, tc.constraint_name, kcu.column_name, \
-                    ccu.table_name AS ref_table, ccu.column_name AS ref_column, rc.delete_rule \
+                    ccu.table_name AS ref_table, ccu.column_name AS ref_column, \
+                    rc.delete_rule, rc.update_rule \
              FROM information_schema.table_constraints tc \
              JOIN information_schema.key_column_usage kcu \
                ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema \
@@ -354,14 +372,15 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
         .await
         .map_err(|error| error.to_string())?;
     let mut foreign_map: BTreeMap<(String, String), ForeignKey> = BTreeMap::new();
-    for (table, constraint, column, ref_table, ref_column, action) in foreign {
+    for (table, constraint, column, ref_table, ref_column, delete_rule, update_rule) in foreign {
         let entry = foreign_map
             .entry((table, constraint))
             .or_insert_with(|| ForeignKey {
                 columns: Vec::new(),
                 ref_table,
                 ref_columns: Vec::new(),
-                on_delete: action.clone(),
+                on_delete: delete_rule.clone(),
+                on_update: update_rule.clone(),
             });
         entry.columns.push(column);
         entry.ref_columns.push(ref_column);
@@ -396,26 +415,92 @@ fn postgres_type(data_type: &str) -> ColumnType {
     }
 }
 
-pub fn diff(current: &[Table], desired: &[Table], dialect: &str) -> Vec<String> {
+pub struct Diff {
+    pub statements: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+pub fn diff(current: &[Table], desired: &[Table], dialect: &str) -> Diff {
     let current_map: BTreeMap<&str, &Table> = current
         .iter()
         .map(|table| (table.name.as_str(), table))
         .collect();
     let mut statements = Vec::new();
+    let mut warnings = Vec::new();
     for table in desired {
         match current_map.get(table.name.as_str()) {
             None => {
                 statements.extend(split_sql(&table.render_create(dialect)));
             }
             Some(existing) => {
-                let columns: HashSet<&str> = existing
-                    .columns
-                    .iter()
-                    .map(|column| column.name.as_str())
-                    .collect();
                 for column in &table.columns {
-                    if !columns.contains(column.name.as_str()) {
-                        statements.push(table.render_add_column(column, dialect));
+                    match existing.column(&column.name) {
+                        None => {
+                            if column.auto_increment && dialect == "sqlite" {
+                                warnings.push(format!(
+                                    "SQLite cannot add the AUTOINCREMENT column `{}.{}`; the table has to be recreated",
+                                    table.name, column.name
+                                ));
+                            } else if !column.nullable
+                                && column.default.is_none()
+                                && !column.auto_increment
+                            {
+                                warnings.push(format!(
+                                    "adding required column `{}.{}` without a default will fail on a non-empty table",
+                                    table.name, column.name
+                                ));
+                            }
+                            statements.push(table.render_add_column(column, dialect));
+                        }
+                        Some(old) => {
+                            if old.ty != column.ty {
+                                warnings.push(format!(
+                                    "type change on `{}.{}` is not applied",
+                                    table.name, column.name
+                                ));
+                            }
+                            if old.nullable != column.nullable {
+                                warnings.push(format!(
+                                    "nullability change on `{}.{}` is not applied",
+                                    table.name, column.name
+                                ));
+                            }
+                            if old.default.is_some() != column.default.is_some() {
+                                warnings.push(format!(
+                                    "default change on `{}.{}` is not applied",
+                                    table.name, column.name
+                                ));
+                            }
+                        }
+                    }
+                }
+                if existing.primary_key != table.primary_key {
+                    warnings.push(format!(
+                        "primary key change on `{}` is not applied",
+                        table.name
+                    ));
+                }
+                for unique in &table.unique {
+                    if !existing.unique.contains(unique) {
+                        warnings.push(format!(
+                            "unique constraint on `{}` ({}) is not applied",
+                            table.name,
+                            unique.join(", ")
+                        ));
+                    }
+                }
+                for foreign_key in &table.foreign_keys {
+                    let present = existing.foreign_keys.iter().any(|old| {
+                        old.columns == foreign_key.columns
+                            && old.ref_table == foreign_key.ref_table
+                            && old.ref_columns == foreign_key.ref_columns
+                    });
+                    if !present {
+                        warnings.push(format!(
+                            "foreign key on `{}` ({}) is not applied",
+                            table.name,
+                            foreign_key.columns.join(", ")
+                        ));
                     }
                 }
                 let indexes: HashSet<&str> = existing
@@ -431,7 +516,10 @@ pub fn diff(current: &[Table], desired: &[Table], dialect: &str) -> Vec<String> 
             }
         }
     }
-    statements
+    Diff {
+        statements,
+        warnings,
+    }
 }
 
 fn render_index(table: &Table, index: &Index) -> String {
@@ -451,41 +539,154 @@ fn render_index(table: &Table, index: &Index) -> String {
 }
 
 pub fn split_sql(sql: &str) -> Vec<String> {
+    let chars: Vec<char> = sql.chars().collect();
     let mut statements = Vec::new();
     let mut current = String::new();
-    let mut chars = sql.chars().peekable();
-    let mut quote_char: Option<char> = None;
-    while let Some(ch) = chars.next() {
-        match quote_char {
-            Some(quote) => {
-                current.push(ch);
-                if ch == quote {
-                    if chars.peek() == Some(&quote) {
-                        current.push(chars.next().unwrap());
-                    } else {
-                        quote_char = None;
-                    }
-                }
+    let mut is_trigger: Option<bool> = None;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+
+        // Line comment: a semicolon inside it does not end a statement.
+        if ch == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
+                current.push(chars[i]);
+                i += 1;
             }
-            None => {
-                if ch == '\'' || ch == '"' {
-                    quote_char = Some(ch);
-                    current.push(ch);
-                } else if ch == ';' {
-                    if !current.trim().is_empty() {
-                        statements.push(current.trim().to_string());
-                    }
-                    current.clear();
-                } else {
-                    current.push(ch);
-                }
-            }
+            continue;
         }
+
+        // Block comment, including PostgreSQL's nested form.
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            let mut depth = 0usize;
+            while i < chars.len() {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    current.push('/');
+                    current.push('*');
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth = depth.saturating_sub(1);
+                    current.push('*');
+                    current.push('/');
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    current.push(chars[i]);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        if ch == '\'' || ch == '"' {
+            let single = ch == '\'';
+            let escape_backslash = single
+                && i > 0
+                && matches!(chars[i - 1], 'E' | 'e')
+                && (i < 2 || (!chars[i - 2].is_alphanumeric() && chars[i - 2] != '_'));
+            current.push(ch);
+            i += 1;
+            while i < chars.len() {
+                let c = chars[i];
+                current.push(c);
+                i += 1;
+                if escape_backslash && c == '\\' && i < chars.len() {
+                    current.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                if c == ch {
+                    if chars.get(i) == Some(&ch) {
+                        current.push(ch);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Dollar-quoted string, e.g. $$body$$ or $fn$body$fn$.
+        if ch == '$'
+            && let Some(tag) = dollar_tag(&chars, i)
+        {
+            for c in &chars[i..i + tag.len()] {
+                current.push(*c);
+            }
+            i += tag.len();
+            while i < chars.len() {
+                if chars[i] == '$' && chars[i..].starts_with(&tag) {
+                    for c in &chars[i..i + tag.len()] {
+                        current.push(*c);
+                    }
+                    i += tag.len();
+                    break;
+                }
+                current.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+
+        if ch == ';' {
+            let trigger = *is_trigger.get_or_insert_with(|| looks_like_trigger(&current));
+            if trigger && !ends_with_end(&current) {
+                current.push(';');
+                i += 1;
+                continue;
+            }
+            if !current.trim().is_empty() {
+                statements.push(current.trim().to_string());
+            }
+            current.clear();
+            is_trigger = None;
+            i += 1;
+            continue;
+        }
+
+        current.push(ch);
+        i += 1;
     }
+
     if !current.trim().is_empty() {
         statements.push(current.trim().to_string());
     }
     statements
+}
+
+fn dollar_tag(chars: &[char], start: usize) -> Option<Vec<char>> {
+    let mut end = start + 1;
+    while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+        end += 1;
+    }
+    if chars.get(end) == Some(&'$') {
+        Some(chars[start..=end].to_vec())
+    } else {
+        None
+    }
+}
+
+fn looks_like_trigger(sql: &str) -> bool {
+    let upper = sql.trim_start().to_ascii_uppercase();
+    [
+        "CREATE TRIGGER",
+        "CREATE TEMP TRIGGER",
+        "CREATE TEMPORARY TRIGGER",
+    ]
+    .iter()
+    .any(|prefix| upper.starts_with(prefix))
+}
+
+fn ends_with_end(sql: &str) -> bool {
+    sql.trim_end_matches(|c: char| c.is_whitespace() || c == ';')
+        .rsplit(char::is_whitespace)
+        .next()
+        .is_some_and(|token| token.eq_ignore_ascii_case("END"))
 }
 
 pub async fn ensure_history(client: &Client) -> Result<(), String> {
@@ -507,6 +708,15 @@ pub async fn applied_migrations(client: &Client) -> Result<Vec<String>, String> 
         .await
         .map_err(|error| error.to_string())?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+pub async fn migration_history(client: &Client) -> Result<Vec<(String, String)>, String> {
+    ensure_history(client).await?;
+    client
+        .query_raw("SELECT \"id\", \"checksum\" FROM \"_rusma_migrations\" ORDER BY \"id\"")
+        .fetch_all()
+        .await
+        .map_err(|error| error.to_string())
 }
 
 pub async fn apply_statements(client: &Client, statements: &[String]) -> Result<(), String> {
@@ -533,10 +743,14 @@ pub async fn apply_migration(client: &Client, id: &str, sql: &str) -> Result<(),
     }
     let checksum = checksum(sql);
     let applied_at = chrono::Utc::now().to_rfc3339();
+    let placeholders = match client.dialect() {
+        Dialect::Postgres => "$1, $2, $3",
+        Dialect::Sqlite => "?, ?, ?",
+    };
     transaction
-        .query_raw(
-            "INSERT INTO \"_rusma_migrations\" (\"id\", \"checksum\", \"applied_at\") VALUES (?, ?, ?)",
-        )
+        .query_raw(&format!(
+            "INSERT INTO \"_rusma_migrations\" (\"id\", \"checksum\", \"applied_at\") VALUES ({placeholders})"
+        ))
         .bind(id)
         .bind(checksum)
         .bind(applied_at)
@@ -572,6 +786,15 @@ pub fn migration_dirs(root: &Path) -> Vec<(String, std::path::PathBuf)> {
 }
 
 pub fn write_migration(root: &Path, name: &str, statements: &[String]) -> Result<String, String> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(format!(
+            "invalid migration name `{name}`; use letters, digits, `_` or `-`"
+        ));
+    }
     let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
     let id = format!("{timestamp}_{name}");
     let directory = root.join("prisma/migrations").join(&id);
@@ -597,9 +820,48 @@ pub fn checksum(sql: &str) -> String {
 
 fn short(sql: &str) -> String {
     let single = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single.len() > 80 {
-        format!("{}...", &single[..77])
+    if single.chars().count() > 80 {
+        let mut out: String = single.chars().take(77).collect();
+        out.push_str("...");
+        out
     } else {
         single
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_sql_handles_comments_and_dollar_quotes() {
+        let sql = "SELECT 1; -- a; b\nSELECT ';'; SELECT $$a;b$$; SELECT $fn$x;y$fn$";
+        let parts = split_sql(sql);
+        assert_eq!(parts.len(), 4, "{parts:?}");
+        assert_eq!(parts[0], "SELECT 1");
+        assert!(parts[1].contains("';'"), "{parts:?}");
+        assert!(parts[2].contains("$$a;b$$"), "{parts:?}");
+        assert!(parts[3].contains("$fn$x;y$fn$"), "{parts:?}");
+    }
+
+    #[test]
+    fn split_sql_keeps_trigger_bodies_whole() {
+        let sql = "CREATE TRIGGER t AFTER INSERT ON x BEGIN UPDATE x SET a = 1; UPDATE x SET b = 2; END; SELECT 1;";
+        let parts = split_sql(sql);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts[0].ends_with("END"), "{parts:?}");
+        assert_eq!(parts[1], "SELECT 1");
+    }
+
+    #[test]
+    fn short_respects_char_boundaries() {
+        let sql = "あ".repeat(100);
+        assert_eq!(short(&sql).chars().count(), 80);
+    }
+
+    #[test]
+    fn rejects_migration_names_that_escape_the_directory() {
+        assert!(write_migration(Path::new("."), "../evil", &[]).is_err());
+        assert!(write_migration(Path::new("."), "", &[]).is_err());
     }
 }

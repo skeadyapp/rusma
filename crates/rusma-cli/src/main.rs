@@ -1,6 +1,7 @@
 mod config;
 mod migrate;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -327,11 +328,15 @@ async fn migrate_dev(config: &Config, schema_path: &Path, url: &str, args: &[Str
         }
     };
     let dialect = provider.as_str();
-    let statements = migrate::diff(&current, &desired, dialect);
-    if statements.is_empty() {
+    let diff = migrate::diff(&current, &desired, dialect);
+    for warning in &diff.warnings {
+        eprintln!("warning: {warning}");
+    }
+    if diff.statements.is_empty() {
         println!("No schema changes.");
         return 0;
     }
+    let statements = diff.statements;
     let name = value_arg(args, "--name").unwrap_or_else(|| "migration".to_string());
     let id = match migrate::write_migration(&config.root, &name, &statements) {
         Ok(id) => id,
@@ -357,18 +362,19 @@ async fn migrate_deploy(config: &Config, url: &str) -> i32 {
             return 4;
         }
     };
-    let applied = match migrate::applied_migrations(&client).await {
-        Ok(applied) => applied,
+    let history = match migrate::migration_history(&client).await {
+        Ok(history) => history,
         Err(error) => {
             eprintln!("cannot read migration history: {error}");
             return 5;
         }
     };
-    let mut count = 0;
+    let stored: BTreeMap<&str, &str> = history
+        .iter()
+        .map(|(id, checksum)| (id.as_str(), checksum.as_str()))
+        .collect();
+    let mut pending = Vec::new();
     for (id, directory) in migrate::migration_dirs(&config.root) {
-        if applied.contains(&id) {
-            continue;
-        }
         let sql = match fs::read_to_string(directory.join("migration.sql")) {
             Ok(sql) => sql,
             Err(error) => {
@@ -376,6 +382,17 @@ async fn migrate_deploy(config: &Config, url: &str) -> i32 {
                 return 5;
             }
         };
+        if let Some(checksum) = stored.get(id.as_str()) {
+            if *checksum != migrate::checksum(&sql) {
+                eprintln!("migration {id} was modified after it was applied");
+                return 5;
+            }
+            continue;
+        }
+        pending.push((id, sql));
+    }
+    let mut count = 0;
+    for (id, sql) in pending {
         if let Err(error) = migrate::apply_migration(&client, &id, &sql).await {
             eprintln!("failed to apply {id}: {error}");
             return 5;
@@ -531,12 +548,27 @@ async fn db_push(schema_path: &Path, url: &str) -> i32 {
             return 3;
         }
     };
-    let statements = migrate::diff(&current, &desired, provider.as_str());
-    if let Err(error) = migrate::apply_statements(&client, &statements).await {
+    let diff = migrate::diff(&current, &desired, provider.as_str());
+    for warning in &diff.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let transaction = match client.begin().await {
+        Ok(transaction) => transaction,
+        Err(error) => {
+            eprintln!("cannot begin transaction: {error}");
+            return 5;
+        }
+    };
+    if let Err(error) = migrate::apply_statements(&transaction, &diff.statements).await {
         eprintln!("push failed: {error}");
+        let _ = transaction.rollback().await;
         return 5;
     }
-    println!("Applied {} statement(s).", statements.len());
+    if let Err(error) = transaction.commit().await {
+        eprintln!("cannot commit: {error}");
+        return 5;
+    }
+    println!("Applied {} statement(s).", diff.statements.len());
     0
 }
 
