@@ -282,6 +282,7 @@ async fn main() {
     let sea = Database::connect(&url).await.expect("sea-orm connect");
     let pool = PgPoolOptions::new()
         .max_connections(10)
+        .test_before_acquire(false)
         .connect(&url)
         .await
         .expect("sqlx connect");
@@ -303,6 +304,26 @@ async fn main() {
 
     let (a, b, c) = bench_select(&rusma, &sea, &pool).await;
     report("select by id", SELECT_ITERATIONS, a, b, c);
+
+    let held = rusma.connection().await.expect("held rusma connection");
+    let mut held_runs = Vec::new();
+    for _ in 0..RUNS {
+        let start = Instant::now();
+        for index in 0..SELECT_ITERATIONS {
+            let id = (index as i32 % ROWS) + 1;
+            held.user()
+                .find_unique(UserWhereUniqueInput::id(id))
+                .exec()
+                .await
+                .expect("held select");
+        }
+        held_runs.push(qps(SELECT_ITERATIONS, start.elapsed()));
+    }
+    println!(
+        "select held conn       rusma {:>9.0} q/s ({:>6.1} us)",
+        median(&mut held_runs),
+        1_000_000.0 / median(&mut held_runs)
+    );
     let (a, b, c) = bench_filter(&rusma, &sea, &pool).await;
     report("filter + limit 10", FILTER_ITERATIONS, a, b, c);
     let (a, b, c) = bench_count(&rusma, &sea, &pool).await;
