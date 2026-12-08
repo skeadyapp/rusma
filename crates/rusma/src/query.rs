@@ -518,6 +518,11 @@ impl Condition {
                 Ok(true)
             }
             Self::And(conditions) => push_group(builder, conditions, " AND ", false),
+            Self::Or(conditions) if conditions.is_empty() => {
+                builder.begin_condition();
+                builder.push("1 = 0");
+                Ok(true)
+            }
             Self::Or(conditions) => push_group(builder, conditions, " OR ", false),
             Self::Not(condition) => {
                 let mark = builder.checkpoint();
@@ -623,7 +628,7 @@ fn push_relation(
             builder.begin_scope();
             let pushed = condition.push(builder)?;
             if pushed {
-                builder.push("))");
+                builder.push(")");
                 true
             } else {
                 builder.restore(inner_mark);

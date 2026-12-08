@@ -114,6 +114,13 @@ async fn prisma_style_reads() {
     .expect("not");
     assert_eq!(not_bob.len(), 2);
 
+    let empty_or = rusma::query!(db.user.find_many {
+        where: { or: [] },
+    })
+    .await
+    .expect("empty or");
+    assert!(empty_or.is_empty());
+
     let and_filter = rusma::query!(db.user.find_many {
         where: {
             and: [

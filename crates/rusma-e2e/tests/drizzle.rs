@@ -150,6 +150,48 @@ async fn columns_logical_operators() {
 }
 
 #[tokio::test]
+async fn relation_every_and_none() {
+    let db = database().await;
+    seed(&db).await;
+
+    let none = db
+        .user()
+        .find_many()
+        .filter(user::posts().none(post::published().eq(true)))
+        .order_by(user::id().asc())
+        .exec()
+        .await
+        .expect("none");
+    assert_eq!(none.len(), 2);
+    assert!(none.iter().all(|user| user.email != "alice@example.com"));
+
+    let every = db
+        .user()
+        .find_many()
+        .filter(user::posts().every(post::published().eq(true)))
+        .order_by(user::id().asc())
+        .exec()
+        .await
+        .expect("every");
+    assert_eq!(every.len(), 2);
+    assert!(every.iter().all(|user| user.email != "bob@example.com"));
+}
+
+#[tokio::test]
+async fn empty_or_matches_nothing() {
+    let db = database().await;
+    seed(&db).await;
+    let none = db
+        .user()
+        .find_many()
+        .filter(rusma::Condition::Or(Vec::new()))
+        .exec()
+        .await
+        .expect("empty or");
+    assert!(none.is_empty());
+}
+
+#[tokio::test]
 async fn columns_count_update_and_delete() {
     let db = database().await;
     seed(&db).await;

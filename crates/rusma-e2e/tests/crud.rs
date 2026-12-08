@@ -311,6 +311,18 @@ async fn logical_and_or_not() {
     assert_eq!(not.len(), 2);
     assert!(not.iter().all(|user| user.name.as_deref() != Some("Bob")));
 
+    let empty_or = db
+        .user()
+        .find_many()
+        .where_(UserWhereInput {
+            or: Some(Vec::new()),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    assert!(empty_or.is_empty());
+
     let nested = db
         .user()
         .find_many()
@@ -421,6 +433,26 @@ async fn relation_filters_work() {
         .unwrap();
     assert_eq!(none.len(), 1);
     assert_eq!(none[0].email, "bob@example.com");
+
+    let every = db
+        .user()
+        .find_many()
+        .where_(UserWhereInput {
+            posts: Some(ListRelationFilter {
+                every: Some(Box::new(PostWhereInput {
+                    published: Some(true.into()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .order_by(UserOrderByInput::id(SortOrder::Asc))
+        .exec()
+        .await
+        .unwrap();
+    assert_eq!(every.len(), 1);
+    assert_eq!(every[0].email, "alice@example.com");
 }
 
 #[tokio::test]
