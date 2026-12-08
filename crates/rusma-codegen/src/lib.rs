@@ -372,7 +372,93 @@ fn gen_models(schema: &Schema) -> Result<String, String> {
     for model in schema.models() {
         gen_model_impl(&mut out, model, schema)?;
     }
+    for model in schema.models() {
+        gen_column_module(&mut out, model, schema)?;
+    }
     Ok(out)
+}
+
+fn gen_column_module(out: &mut String, model: &Model, schema: &Schema) -> Result<(), String> {
+    let module = field_ident(&to_snake_case(&model.name));
+    let _ = writeln!(out, "pub mod {module} {{");
+    out.push_str("    use super::*;\n\n");
+    for field in &model.fields {
+        let function = field_ident(&field.name);
+        let table = model.db_name();
+        let column = field.db_name();
+        if is_relation(field, schema) {
+            if !field.is_list() {
+                continue;
+            }
+            let plan = relation_plan(model, field, schema)?;
+            let relation_type = format!(
+                "{}{}Relation",
+                type_ident(&model.name),
+                type_ident(&field.name)
+            );
+            let _ = writeln!(
+                out,
+                "    pub fn {function}() -> {relation_type} {{ {relation_type} }}"
+            );
+            let _ = writeln!(out, "    pub struct {relation_type};");
+            let _ = writeln!(out, "    impl {relation_type} {{");
+            let _ = writeln!(
+                out,
+                "        fn relation() -> rusma::Relation {{ rusma::Relation::new({:?}, {:?}, {:?}, {:?}) }}",
+                plan.target_table,
+                plan.target_key_column,
+                model.db_name(),
+                plan.parent_key_column
+            );
+            for kind in ["some", "every", "none"] {
+                let _ = writeln!(
+                    out,
+                    "        pub fn {kind}(self, condition: rusma::Condition) -> rusma::Condition {{ Self::relation().{kind}(condition) }}"
+                );
+            }
+            out.push_str("    }\n");
+            let include_type = format!("{}Include", type_ident(&model.name));
+            let include_method = field_ident(&field.name);
+            let _ = writeln!(
+                out,
+                "    impl From<{relation_type}> for {include_type} {{\n        fn from(_: {relation_type}) -> Self {{ {include_type}::{include_method}() }}\n    }}"
+            );
+            continue;
+        }
+        let ty = scalar_type(field, schema);
+        let return_type = if is_enum(field, schema) {
+            format!("rusma::Column<{ty}>")
+        } else if field.ty.base == "String" && is_uuid(field) {
+            "rusma::UuidColumn".to_string()
+        } else {
+            match field.ty.base.as_str() {
+                "String" => "rusma::StringColumn".to_string(),
+                "Boolean" => "rusma::BoolColumn".to_string(),
+                "Int" => "rusma::IntColumn".to_string(),
+                "BigInt" => "rusma::BigIntColumn".to_string(),
+                "Float" => "rusma::FloatColumn".to_string(),
+                "Decimal" => "rusma::DecimalColumn".to_string(),
+                "DateTime" => "rusma::DateTimeColumn".to_string(),
+                "Json" => "rusma::JsonColumn".to_string(),
+                "Bytes" => "rusma::BytesColumn".to_string(),
+                "Uuid" => "rusma::UuidColumn".to_string(),
+                other => format!("rusma::Column<{other}>"),
+            }
+        };
+        let constructor = if is_enum(field, schema) {
+            format!("rusma::Column::<{ty}>::new")
+        } else if field.ty.base == "String" && !is_uuid(field) {
+            "rusma::StringColumn::new".to_string()
+        } else {
+            format!("{return_type}::new")
+        };
+        let _ = writeln!(
+            out,
+            "    pub fn {function}() -> {return_type} {{ {constructor}({table:?}, {column:?}) }}"
+        );
+    }
+    out.push_str("}\n\n");
+    Ok(())
 }
 
 fn gen_enum(out: &mut String, en: &rusma_schema::EnumDef) -> Result<(), String> {
@@ -541,6 +627,7 @@ fn gen_load_includes(out: &mut String, model: &Model, schema: &Schema) -> Result
 
 struct RelationPlan {
     target_name: String,
+    target_table: String,
     target_delegate: String,
     target_where: String,
     target_filter_field: String,
@@ -581,6 +668,7 @@ fn relation_plan(model: &Model, field: &Field, schema: &Schema) -> Result<Relati
     })?;
     Ok(RelationPlan {
         target_name: target.name.clone(),
+        target_table: target.db_name().to_string(),
         target_delegate: field_ident(&to_snake_case(&target.name)),
         target_where: format!("{}WhereInput", type_ident(&target.name)),
         target_filter_field: field_ident(&target_key),
@@ -1114,6 +1202,10 @@ fn gen_order_input(out: &mut String, model: &Model, schema: &Schema) -> Result<(
         );
     }
     out.push_str("}\n\n");
+    let _ = writeln!(
+        out,
+        "impl From<rusma::Order> for {name}OrderByInput {{\n    fn from(order: rusma::Order) -> Self {{\n        Self {{ column: order.column(), direction: order.direction() }}\n    }}\n}}\n"
+    );
     let _ = writeln!(out, "impl rusma::OrderBy for {name}OrderByInput {{");
     out.push_str(
         "    fn push(&self, builder: &mut rusma::SqlBuilder) -> rusma::Result<()> {\n        builder.push_ident(self.column);\n        builder.push(self.direction.as_sql());\n        Ok(())\n    }\n}\n\n",

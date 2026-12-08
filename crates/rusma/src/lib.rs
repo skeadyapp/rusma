@@ -5,6 +5,7 @@ pub mod error;
 pub mod filters;
 pub mod id;
 pub mod model;
+pub mod query;
 pub mod row;
 
 #[cfg(feature = "macros")]
@@ -18,6 +19,11 @@ pub use model::{
     Count, Create, CreateInput, CreateMany, Delete, DeleteMany, FindFirst, FindMany, FindUnique,
     Include, Model, OrderBy, SortOrder, Update, UpdateInput, UpdateMany, Upsert, WhereInput,
     WhereUnique,
+};
+pub use query::{
+    BigIntColumn, BoolColumn, BytesColumn, Column, Condition, DateTimeColumn, DecimalColumn,
+    FloatColumn, IntColumn, JsonColumn, Order, Relation, RelationKind, StringColumn, UuidColumn,
+    and, not, or,
 };
 pub use row::{FromColumn, FromRusmaRow, Row};
 pub use rusma_sql::{Dialect, Param, SqlBuilder};
@@ -37,6 +43,11 @@ pub mod prelude {
         Count, Create, CreateInput, CreateMany, Delete, DeleteMany, FindFirst, FindMany,
         FindUnique, Include, Model, OrderBy, SortOrder, Update, UpdateInput, UpdateMany, Upsert,
         WhereInput, WhereUnique,
+    };
+    pub use crate::query::{
+        BigIntColumn, BoolColumn, BytesColumn, Column, Condition, DateTimeColumn, DecimalColumn,
+        FloatColumn, IntColumn, JsonColumn, Order, Relation, RelationKind, StringColumn,
+        UuidColumn, and, not, or,
     };
     pub use crate::row::{FromColumn, FromRusmaRow};
     pub use crate::{DateTime, Decimal, Json, Result, Utc, Uuid};

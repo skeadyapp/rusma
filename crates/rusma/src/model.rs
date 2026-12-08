@@ -7,6 +7,7 @@ use rusma_sql::{Dialect, Param, SqlBuilder};
 
 use crate::client::Client;
 use crate::error::Error;
+use crate::query::Condition;
 use crate::row::Row;
 
 pub trait WhereInput: Default + Send + Sync {
@@ -216,9 +217,30 @@ pub fn push_columns<M: Model>(builder: &mut SqlBuilder) {
     }
 }
 
+fn push_filters<W: WhereInput>(
+    builder: &mut SqlBuilder,
+    where_input: Option<&W>,
+    conditions: &[Condition],
+) -> Result<bool, Error> {
+    let mark = builder.checkpoint();
+    builder.push(" WHERE ");
+    let mut any = false;
+    if let Some(input) = where_input {
+        any |= input.push(builder)?;
+    }
+    for condition in conditions {
+        any |= condition.push(builder)?;
+    }
+    if !any {
+        builder.restore(mark);
+    }
+    Ok(any)
+}
+
 pub struct FindMany<'a, M: Model> {
     client: &'a Client,
     where_input: Option<M::WhereInput>,
+    conditions: Vec<Condition>,
     order_by: Vec<M::OrderByInput>,
     take: Option<i64>,
     skip: Option<i64>,
@@ -230,6 +252,7 @@ impl<'a, M: Model> FindMany<'a, M> {
         Self {
             client,
             where_input: None,
+            conditions: Vec::new(),
             order_by: Vec::new(),
             take: None,
             skip: None,
@@ -243,9 +266,16 @@ impl<'a, M: Model> FindMany<'a, M> {
         self
     }
 
+    /// Add a Drizzle-shaped condition. Multiple filters are combined with AND.
     #[must_use]
-    pub fn order_by(mut self, input: M::OrderByInput) -> Self {
-        self.order_by.push(input);
+    pub fn filter(mut self, condition: Condition) -> Self {
+        self.conditions.push(condition);
+        self
+    }
+
+    #[must_use]
+    pub fn order_by<I: Into<M::OrderByInput>>(mut self, input: I) -> Self {
+        self.order_by.push(input.into());
         self
     }
 
@@ -262,13 +292,14 @@ impl<'a, M: Model> FindMany<'a, M> {
     }
 
     #[must_use]
-    pub fn include(mut self, input: M::Include) -> Self {
-        self.include = Some(input);
+    pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
+        self.include = Some(input.into());
         self
     }
 
     pub async fn exec(self) -> Result<Vec<M>, Error> {
         if self.where_input.is_none()
+            && self.conditions.is_empty()
             && self.order_by.is_empty()
             && self.take.is_none()
             && self.skip.is_none()
@@ -287,13 +318,7 @@ impl<'a, M: Model> FindMany<'a, M> {
         push_columns::<M>(&mut builder);
         builder.push(" FROM ");
         builder.push_ident(M::TABLE);
-        if let Some(input) = &self.where_input {
-            let mark = builder.checkpoint();
-            builder.push(" WHERE ");
-            if !input.push(&mut builder)? {
-                builder.restore(mark);
-            }
-        }
+        push_filters(&mut builder, self.where_input.as_ref(), &self.conditions)?;
         if !self.order_by.is_empty() {
             builder.push(" ORDER BY ");
             for (index, order) in self.order_by.iter().enumerate() {
@@ -338,13 +363,7 @@ impl<'a, M: Model> FindMany<'a, M> {
         }
         builder.push(" FROM ");
         builder.push_ident(M::TABLE);
-        if let Some(input) = &self.where_input {
-            let mark = builder.checkpoint();
-            builder.push(" WHERE ");
-            if !input.push(&mut builder)? {
-                builder.restore(mark);
-            }
-        }
+        push_filters(&mut builder, self.where_input.as_ref(), &self.conditions)?;
         if !self.order_by.is_empty() {
             builder.push(" ORDER BY ");
             for (index, order) in self.order_by.iter().enumerate() {
@@ -388,8 +407,14 @@ impl<'a, M: Model> FindFirst<'a, M> {
     }
 
     #[must_use]
-    pub fn order_by(mut self, input: M::OrderByInput) -> Self {
-        self.inner.order_by.push(input);
+    pub fn filter(mut self, condition: Condition) -> Self {
+        self.inner.conditions.push(condition);
+        self
+    }
+
+    #[must_use]
+    pub fn order_by<I: Into<M::OrderByInput>>(mut self, input: I) -> Self {
+        self.inner.order_by.push(input.into());
         self
     }
 
@@ -400,8 +425,8 @@ impl<'a, M: Model> FindFirst<'a, M> {
     }
 
     #[must_use]
-    pub fn include(mut self, input: M::Include) -> Self {
-        self.inner.include = Some(input);
+    pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
+        self.inner.include = Some(input.into());
         self
     }
 
@@ -434,8 +459,8 @@ impl<'a, M: Model> FindUnique<'a, M> {
     }
 
     #[must_use]
-    pub fn include(mut self, input: M::Include) -> Self {
-        self.include = Some(input);
+    pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
+        self.include = Some(input.into());
         self
     }
 
@@ -508,8 +533,8 @@ impl<'a, M: Model> Create<'a, M> {
     }
 
     #[must_use]
-    pub fn include(mut self, input: M::Include) -> Self {
-        self.include = Some(input);
+    pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
+        self.include = Some(input.into());
         self
     }
 
@@ -641,8 +666,8 @@ impl<'a, M: Model> Update<'a, M> {
     }
 
     #[must_use]
-    pub fn include(mut self, input: M::Include) -> Self {
-        self.include = Some(input);
+    pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
+        self.include = Some(input.into());
         self
     }
 
@@ -687,6 +712,7 @@ impl<'a, M: Model> Update<'a, M> {
 pub struct UpdateMany<'a, M: Model> {
     client: &'a Client,
     where_input: Option<M::WhereInput>,
+    conditions: Vec<Condition>,
     data: Option<M::UpdateInput>,
 }
 
@@ -695,6 +721,7 @@ impl<'a, M: Model> UpdateMany<'a, M> {
         Self {
             client,
             where_input: None,
+            conditions: Vec::new(),
             data: None,
         }
     }
@@ -702,6 +729,12 @@ impl<'a, M: Model> UpdateMany<'a, M> {
     #[must_use]
     pub fn where_(mut self, input: M::WhereInput) -> Self {
         self.where_input = Some(input);
+        self
+    }
+
+    #[must_use]
+    pub fn filter(mut self, condition: Condition) -> Self {
+        self.conditions.push(condition);
         self
     }
 
@@ -731,13 +764,7 @@ impl<'a, M: Model> UpdateMany<'a, M> {
             builder.push(" = ");
             builder.push_param(value);
         }
-        if let Some(input) = &self.where_input {
-            let mark = builder.checkpoint();
-            builder.push(" WHERE ");
-            if !input.push(&mut builder)? {
-                builder.restore(mark);
-            }
-        }
+        push_filters(&mut builder, self.where_input.as_ref(), &self.conditions)?;
         self.client.execute_builder(builder).await
     }
 }
@@ -758,8 +785,8 @@ impl<'a, M: Model> Delete<'a, M> {
     }
 
     #[must_use]
-    pub fn include(mut self, input: M::Include) -> Self {
-        self.include = Some(input);
+    pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
+        self.include = Some(input.into());
         self
     }
 
@@ -788,6 +815,7 @@ impl<'a, M: Model> Delete<'a, M> {
 pub struct DeleteMany<'a, M: Model> {
     client: &'a Client,
     where_input: Option<M::WhereInput>,
+    conditions: Vec<Condition>,
 }
 
 impl<'a, M: Model> DeleteMany<'a, M> {
@@ -795,12 +823,19 @@ impl<'a, M: Model> DeleteMany<'a, M> {
         Self {
             client,
             where_input: None,
+            conditions: Vec::new(),
         }
     }
 
     #[must_use]
     pub fn where_(mut self, input: M::WhereInput) -> Self {
         self.where_input = Some(input);
+        self
+    }
+
+    #[must_use]
+    pub fn filter(mut self, condition: Condition) -> Self {
+        self.conditions.push(condition);
         self
     }
 
@@ -808,13 +843,7 @@ impl<'a, M: Model> DeleteMany<'a, M> {
         let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 64);
         builder.push("DELETE FROM ");
         builder.push_ident(M::TABLE);
-        if let Some(input) = &self.where_input {
-            let mark = builder.checkpoint();
-            builder.push(" WHERE ");
-            if !input.push(&mut builder)? {
-                builder.restore(mark);
-            }
-        }
+        push_filters(&mut builder, self.where_input.as_ref(), &self.conditions)?;
         self.client.execute_builder(builder).await
     }
 }
@@ -822,6 +851,7 @@ impl<'a, M: Model> DeleteMany<'a, M> {
 pub struct Count<'a, M: Model> {
     client: &'a Client,
     where_input: Option<M::WhereInput>,
+    conditions: Vec<Condition>,
 }
 
 impl<'a, M: Model> Count<'a, M> {
@@ -829,6 +859,7 @@ impl<'a, M: Model> Count<'a, M> {
         Self {
             client,
             where_input: None,
+            conditions: Vec::new(),
         }
     }
 
@@ -838,8 +869,14 @@ impl<'a, M: Model> Count<'a, M> {
         self
     }
 
+    #[must_use]
+    pub fn filter(mut self, condition: Condition) -> Self {
+        self.conditions.push(condition);
+        self
+    }
+
     pub async fn exec(self) -> Result<i64, Error> {
-        if self.where_input.is_none() {
+        if self.where_input.is_none() && self.conditions.is_empty() {
             return self
                 .client
                 .fetch_one_scalar_i64_static(M::COUNT_SQL, Vec::new())
@@ -848,13 +885,7 @@ impl<'a, M: Model> Count<'a, M> {
         let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 64);
         builder.push("SELECT COUNT(*) FROM ");
         builder.push_ident(M::TABLE);
-        if let Some(input) = &self.where_input {
-            let mark = builder.checkpoint();
-            builder.push(" WHERE ");
-            if !input.push(&mut builder)? {
-                builder.restore(mark);
-            }
-        }
+        push_filters(&mut builder, self.where_input.as_ref(), &self.conditions)?;
         self.client.fetch_one_scalar_i64(builder).await
     }
 }
@@ -884,8 +915,8 @@ impl<'a, M: Model> Upsert<'a, M> {
     }
 
     #[must_use]
-    pub fn include(mut self, input: M::Include) -> Self {
-        self.include = Some(input);
+    pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
+        self.include = Some(input.into());
         self
     }
 
