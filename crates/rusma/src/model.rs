@@ -18,7 +18,7 @@ pub trait WhereInput: Default + Send + Sync {
 
 pub trait WhereUnique: Send + Sync {
     fn push(&self, builder: &mut SqlBuilder) -> Result<(), Error>;
-    fn columns(&self) -> Vec<&'static str>;
+    fn columns(&self) -> Result<Vec<&'static str>, Error>;
 
     /// Return the primary key value when the input contains exactly the
     /// primary key and nothing else. This enables the constant-SQL fast path.
@@ -320,10 +320,7 @@ impl<'a, M: Model> FindMany<'a, M> {
             return Ok(rows);
         }
         let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 128);
-        builder.push("SELECT ");
-        push_columns::<M>(&mut builder);
-        builder.push(" FROM ");
-        builder.push_ident(M::TABLE);
+        builder.push(M::SELECT_ALL_SQL);
         push_filters(&mut builder, self.where_input.as_ref(), &self.conditions)?;
         if !self.order_by.is_empty() {
             builder.push(" ORDER BY ");
@@ -484,10 +481,7 @@ impl<'a, M: Model> FindUnique<'a, M> {
                 .await?
         } else {
             let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 96);
-            builder.push("SELECT ");
-            push_columns::<M>(&mut builder);
-            builder.push(" FROM ");
-            builder.push_ident(M::TABLE);
+            builder.push(M::SELECT_ALL_SQL);
             builder.push(" WHERE ");
             self.where_input.push(&mut builder)?;
             builder.push(" LIMIT 1");
@@ -884,6 +878,8 @@ pub struct Count<'a, M: Model> {
     client: &'a Client,
     where_input: Option<M::WhereInput>,
     conditions: Vec<Condition<M>>,
+    take: Option<i64>,
+    skip: Option<i64>,
 }
 
 impl<'a, M: Model> Count<'a, M> {
@@ -892,6 +888,8 @@ impl<'a, M: Model> Count<'a, M> {
             client,
             where_input: None,
             conditions: Vec::new(),
+            take: None,
+            skip: None,
         }
     }
 
@@ -907,17 +905,58 @@ impl<'a, M: Model> Count<'a, M> {
         self
     }
 
+    #[must_use]
+    pub fn take(mut self, value: i64) -> Self {
+        self.take = Some(value);
+        self
+    }
+
+    #[must_use]
+    pub fn skip(mut self, value: i64) -> Self {
+        self.skip = Some(value);
+        self
+    }
+
     pub async fn exec(self) -> Result<i64, Error> {
-        if self.where_input.is_none() && self.conditions.is_empty() {
+        if self.take.is_some_and(|take| take < 0) {
+            return Err(Error::InvalidQuery(
+                "take must be zero or greater; order the query descending instead".into(),
+            ));
+        }
+        if self.where_input.is_none()
+            && self.conditions.is_empty()
+            && self.take.is_none()
+            && self.skip.is_none()
+        {
             return self
                 .client
                 .fetch_one_scalar_i64_static(M::COUNT_SQL, Vec::new())
                 .await;
         }
         let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 64);
-        builder.push("SELECT COUNT(*) FROM ");
-        builder.push_ident(M::TABLE);
+        if self.take.is_none() && self.skip.is_none() {
+            builder.push("SELECT COUNT(*) FROM ");
+            builder.push_ident(M::TABLE);
+        } else {
+            // Count the rows the slice would return, not the whole table.
+            builder.push("SELECT COUNT(*) FROM (SELECT 1 FROM ");
+            builder.push_ident(M::TABLE);
+        }
         push_filters(&mut builder, self.where_input.as_ref(), &self.conditions)?;
+        if let Some(take) = self.take {
+            builder.push(" LIMIT ");
+            builder.push_param(Param::I64(take));
+        }
+        if let Some(skip) = self.skip {
+            if self.take.is_none() && builder.dialect() == Dialect::Sqlite {
+                builder.push(" LIMIT -1");
+            }
+            builder.push(" OFFSET ");
+            builder.push_param(Param::I64(skip));
+        }
+        if self.take.is_some() || self.skip.is_some() {
+            builder.push(") AS \"rusma_count\"");
+        }
         self.client.fetch_one_scalar_i64(builder).await
     }
 }
@@ -965,7 +1004,7 @@ impl<'a, M: Model> Upsert<'a, M> {
                 "upsert update input has no fields".into(),
             ));
         }
-        let conflict_columns = self.where_input.columns();
+        let conflict_columns = self.where_input.columns()?;
         if conflict_columns.is_empty() {
             return Err(Error::InvalidQuery(
                 "upsert requires at least one unique field".into(),

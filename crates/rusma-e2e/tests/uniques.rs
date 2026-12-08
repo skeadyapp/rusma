@@ -275,6 +275,52 @@ async fn update_many_unique_violation_rolls_back_the_statement() {
 }
 
 #[tokio::test]
+async fn rejects_multiple_unique_criteria() {
+    let db = database().await;
+    let thing = db
+        .unique_thing()
+        .create(input("code", Some("e@example.com"), 1, 2, "c"))
+        .exec()
+        .await
+        .unwrap();
+
+    let error = db
+        .unique_thing()
+        .update(UniqueThingWhereUniqueInput {
+            id: Some(thing.id),
+            code: Some("code".into()),
+            ..Default::default()
+        })
+        .data(UniqueThingUpdateInput {
+            c: Some("next".into()),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, rusma::Error::InvalidQuery(_)), "{error:?}");
+
+    let error = db
+        .unique_thing()
+        .upsert(
+            UniqueThingWhereUniqueInput {
+                code: Some("code".into()),
+                email: Some("e@example.com".into()),
+                ..Default::default()
+            },
+            input("code", Some("e@example.com"), 1, 2, "c"),
+            UniqueThingUpdateInput {
+                c: Some("next".into()),
+                ..Default::default()
+            },
+        )
+        .exec()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, rusma::Error::InvalidQuery(_)), "{error:?}");
+}
+
+#[tokio::test]
 async fn create_many_is_atomic_on_unique_conflict() {
     let db = database().await;
     db.unique_thing()

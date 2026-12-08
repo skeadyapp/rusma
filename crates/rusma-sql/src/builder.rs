@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::dialect::{Dialect, quote_ident};
+use crate::dialect::{Dialect, write_quoted};
 
 /// The SQL type a NULL parameter should be declared as.
 ///
@@ -140,7 +140,7 @@ impl SqlBuilder {
     }
 
     pub fn push_ident(&mut self, ident: &str) {
-        self.sql.push_str(&quote_ident(ident));
+        write_quoted(&mut self.sql, ident);
     }
 
     pub fn push_qualified(&mut self, table: &str, ident: &str) {
@@ -151,9 +151,9 @@ impl SqlBuilder {
             .find(|(name, _)| *name == table)
             .map(|(_, alias)| alias.as_str())
             .unwrap_or(table);
-        self.sql.push_str(&quote_ident(effective));
+        write_quoted(&mut self.sql, effective);
         self.sql.push('.');
-        self.sql.push_str(&quote_ident(ident));
+        write_quoted(&mut self.sql, ident);
     }
 
     /// Write a qualified identifier without applying table aliases.
@@ -161,9 +161,9 @@ impl SqlBuilder {
     /// Relation filters use this for the correlation to the outer row while
     /// their inner condition refers to the aliased subquery table.
     pub fn push_qualified_raw(&mut self, table: &str, ident: &str) {
-        self.sql.push_str(&quote_ident(table));
+        write_quoted(&mut self.sql, table);
         self.sql.push('.');
-        self.sql.push_str(&quote_ident(ident));
+        write_quoted(&mut self.sql, ident);
     }
 
     /// Register an alias for `table` and return the generated name.
@@ -182,8 +182,12 @@ impl SqlBuilder {
     }
 
     pub fn push_param(&mut self, param: Param) {
-        let placeholder = self.dialect.placeholder(self.next_param);
-        self.sql.push_str(&placeholder);
+        match self.dialect {
+            Dialect::Postgres => {
+                let _ = fmt::Write::write_fmt(&mut self.sql, format_args!("${}", self.next_param));
+            }
+            Dialect::Sqlite => self.sql.push('?'),
+        }
         self.next_param += 1;
         self.params.push(param);
     }

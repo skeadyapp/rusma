@@ -343,6 +343,14 @@ fn expand_operation(
             if let Some(where_input) = &where_input {
                 call = quote!(#call.where_(#where_input));
             }
+            if let Some(value) = body.get(&["take"]) {
+                let value = number(value)?;
+                call = quote!(#call.take(#value));
+            }
+            if let Some(value) = body.get(&["skip"]) {
+                let value = number(value)?;
+                call = quote!(#call.skip(#value));
+            }
             Ok(quote!(#call.exec()))
         }
         "delete" => {

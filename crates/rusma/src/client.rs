@@ -11,7 +11,7 @@ use serde_json::Value;
 use sqlx::AssertSqlSafe;
 use sqlx::postgres::{PgArguments, PgPool, PgPoolOptions};
 use sqlx::query::Query;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use sqlx::{Connection as _, Postgres, Sqlite};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -36,6 +36,27 @@ pub struct Client {
     pub(crate) conn: Arc<Conn>,
 }
 
+/// Pool tuning. The defaults keep the per-query round trip low and still
+/// replace connections that died while idle.
+#[derive(Debug, Clone)]
+pub struct ClientOptions {
+    pub max_connections: u32,
+    pub acquire_timeout: Duration,
+    pub test_before_acquire: bool,
+    pub idle_ping_after: Duration,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            max_connections: 10,
+            acquire_timeout: Duration::from_secs(30),
+            test_before_acquire: false,
+            idle_ping_after: Duration::from_secs(60),
+        }
+    }
+}
+
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client")
@@ -46,42 +67,54 @@ impl std::fmt::Debug for Client {
 
 impl Client {
     pub async fn connect(url: &str) -> Result<Self, Error> {
+        Self::connect_with(url, ClientOptions::default()).await
+    }
+
+    pub async fn connect_with(url: &str, options: ClientOptions) -> Result<Self, Error> {
         let url = url.trim();
         if url.is_empty() {
             return Err(Error::Config("DATABASE_URL is empty".into()));
         }
         if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-            let pool = PgPoolOptions::new()
-                .max_connections(10)
+            let mut pool_options = PgPoolOptions::new()
+                .max_connections(options.max_connections)
+                .acquire_timeout(options.acquire_timeout)
                 // sqlx pings a connection on every acquire by default. That
                 // adds a full round trip to every query. Check only after a
                 // long idle period instead.
-                .test_before_acquire(false)
-                .before_acquire(|connection, metadata| {
+                .test_before_acquire(options.test_before_acquire);
+            if !options.test_before_acquire {
+                let idle_after = options.idle_ping_after;
+                pool_options = pool_options.before_acquire(move |connection, metadata| {
                     Box::pin(async move {
-                        if metadata.idle_for > Duration::from_secs(60) {
+                        if metadata.idle_for > idle_after {
                             connection.ping().await?;
                         }
                         Ok(true)
                     })
-                })
-                .connect(url)
-                .await
-                .map_err(Error::from_sqlx)?;
+                });
+            }
+            let pool = pool_options.connect(url).await.map_err(Error::from_sqlx)?;
             return Ok(Self {
                 conn: Arc::new(Conn::Postgres(pool)),
             });
         }
         if is_sqlite_url(url) {
-            let options = SqliteConnectOptions::from_str(url)
+            let memory = is_memory_sqlite(url);
+            let mut connect_options = SqliteConnectOptions::from_str(url)
                 .map_err(|error| Error::Config(format!("invalid SQLite URL: {error}")))?
                 .create_if_missing(true)
-                .foreign_keys(true);
-            let max_connections = if is_memory_sqlite(url) { 1 } else { 5 };
+                .foreign_keys(true)
+                .busy_timeout(Duration::from_secs(5));
+            if !memory {
+                connect_options = connect_options.journal_mode(SqliteJournalMode::Wal);
+            }
+            let max_connections = if memory { 1 } else { options.max_connections };
             let pool = SqlitePoolOptions::new()
                 .max_connections(max_connections)
-                .test_before_acquire(false)
-                .connect_with(options)
+                .acquire_timeout(options.acquire_timeout)
+                .test_before_acquire(options.test_before_acquire)
+                .connect_with(connect_options)
                 .await
                 .map_err(Error::from_sqlx)?;
             return Ok(Self {
@@ -292,8 +325,77 @@ impl Client {
         sql: &'static str,
         params: Vec<Param>,
     ) -> Result<Option<M>, Error> {
-        let mut rows = self.fetch_models_static::<M>(sql, params).await?;
-        Ok(rows.pop())
+        match self.fetch_row_static(sql, params).await? {
+            Some(row) => Ok(Some(M::from_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn fetch_row_static(
+        &self,
+        sql: &'static str,
+        params: Vec<Param>,
+    ) -> Result<Option<Row>, Error> {
+        match &*self.conn {
+            Conn::Postgres(pool) => {
+                let query = bind_postgres_static(sql, params);
+                let row = query.fetch_optional(pool).await.map_err(Error::from_sqlx)?;
+                Ok(row.map(Row::Postgres))
+            }
+            Conn::Sqlite(pool) => {
+                let query = bind_sqlite_static(sql, params);
+                let row = query.fetch_optional(pool).await.map_err(Error::from_sqlx)?;
+                Ok(row.map(Row::Sqlite))
+            }
+            Conn::PostgresHeld(connection) => {
+                let mut guard = connection.lock().await;
+                let connection = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("connection has already been released".into())
+                })?;
+                let query = bind_postgres_static(sql, params);
+                let row = query
+                    .fetch_optional(&mut **connection)
+                    .await
+                    .map_err(Error::from_sqlx)?;
+                Ok(row.map(Row::Postgres))
+            }
+            Conn::SqliteHeld(connection) => {
+                let mut guard = connection.lock().await;
+                let connection = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("connection has already been released".into())
+                })?;
+                let query = bind_sqlite_static(sql, params);
+                let row = query
+                    .fetch_optional(&mut **connection)
+                    .await
+                    .map_err(Error::from_sqlx)?;
+                Ok(row.map(Row::Sqlite))
+            }
+            Conn::PostgresTx(tx) => {
+                let mut guard = tx.lock().await;
+                let tx = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("transaction has already finished".into())
+                })?;
+                let query = bind_postgres_static(sql, params);
+                let row = query
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(Error::from_sqlx)?;
+                Ok(row.map(Row::Postgres))
+            }
+            Conn::SqliteTx(tx) => {
+                let mut guard = tx.lock().await;
+                let tx = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("transaction has already finished".into())
+                })?;
+                let query = bind_sqlite_static(sql, params);
+                let row = query
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(Error::from_sqlx)?;
+                Ok(row.map(Row::Sqlite))
+            }
+        }
     }
 
     pub(crate) async fn fetch_one_scalar_i64_static(

@@ -5,7 +5,7 @@ pub mod names;
 use std::fmt::Write;
 
 use names::{field_ident, rust_ident, to_snake_case, type_ident, upper_snake};
-use rusma_schema::{Arity, Attribute, Expr, Field, Model, Schema, is_scalar};
+use rusma_schema::{Arity, Attribute, Expr, Field, Model, Provider, Schema, is_scalar};
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -282,10 +282,19 @@ fn client_default(field: &Field) -> Option<String> {
     };
     match name.as_str() {
         "uuid" => {
+            let version_7 = matches!(args.as_slice(), [Expr::Number(value)] if value == "7");
             if is_uuid(field) {
-                Some("rusma::Param::Uuid(rusma::Uuid::new_v4())".to_string())
+                Some(if version_7 {
+                    "rusma::Param::Uuid(rusma::Uuid::parse_str(&rusma::id::uuid_v7()).expect(\"uuid v7\"))".to_string()
+                } else {
+                    "rusma::Param::Uuid(rusma::Uuid::new_v4())".to_string()
+                })
             } else {
-                Some("rusma::Param::Text(rusma::id::uuid())".to_string())
+                Some(if version_7 {
+                    "rusma::Param::Text(rusma::id::uuid_v7())".to_string()
+                } else {
+                    "rusma::Param::Text(rusma::id::uuid())".to_string()
+                })
             }
         }
         "cuid" => {
@@ -803,6 +812,46 @@ fn gen_include_assign(out: &mut String, plan: &RelationPlan) {
     }
 }
 
+/// Hash the children by the parent key once instead of scanning them per row.
+fn gen_include_assign_grouped(out: &mut String, plan: &RelationPlan) {
+    let key = &plan.keys[0];
+    let item_key = if key.target_optional {
+        format!("item.{}.clone()", key.target_field)
+    } else {
+        format!("Some(item.{}.clone())", key.target_field)
+    };
+    let row_key = if key.parent_optional {
+        format!("row.{}.clone()", key.parent_field)
+    } else {
+        format!("Some(row.{}.clone())", key.parent_field)
+    };
+    let _ = writeln!(
+        out,
+        "                    let mut grouped: std::collections::HashMap<_, Vec<{}>> = std::collections::HashMap::new();",
+        plan.target_name
+    );
+    let _ = writeln!(out, "                    for item in related {{");
+    let _ = writeln!(out, "                        let key = {item_key};");
+    let _ = writeln!(
+        out,
+        "                        if key.is_some() {{ grouped.entry(key).or_default().push(item); }}"
+    );
+    let _ = writeln!(out, "                    }}");
+    if plan.list {
+        let _ = writeln!(
+            out,
+            "                    for row in rows.iter_mut() {{ row.{}.replace(grouped.remove(&({row_key})).unwrap_or_default()); }}",
+            plan.relation_field
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "                    for row in rows.iter_mut() {{ row.{} = grouped.remove(&({row_key})).and_then(|mut items| items.pop()).map(Box::new); }}",
+            plan.relation_field
+        );
+    }
+}
+
 fn gen_include_empty(out: &mut String, plan: &RelationPlan) {
     if plan.list {
         let _ = writeln!(
@@ -847,6 +896,11 @@ fn gen_include_block(
             "                let ids: Vec<{}> = {ids};",
             key.parent_type
         );
+        if !matches!(key.parent_type.as_str(), "f64" | "rusma::Json" | "Vec<u8>") {
+            out.push_str(
+                "                let mut ids = ids;\n                ids.sort_unstable();\n                ids.dedup();\n",
+            );
+        }
         let filter = if key.filter_type == "rusma::StringFilter" {
             "rusma::StringFilter { in_: Some(ids), ..Default::default() }".to_string()
         } else {
@@ -863,7 +917,7 @@ fn gen_include_block(
             "                    let related = db.{}().find_many().where_({target_where} {{ {}: Some({filter}), ..Default::default() }}).exec().await?;",
             plan.target_delegate, key.target_field
         );
-        gen_include_assign(out, &plan);
+        gen_include_assign_grouped(out, &plan);
         let _ = writeln!(out, "                }} else {{");
         gen_include_empty(out, &plan);
         let _ = writeln!(out, "                }}");
@@ -1208,7 +1262,7 @@ fn gen_unique_input(out: &mut String, model: &Model, schema: &Schema) -> Result<
     out.push_str("}\n\n");
     let _ = writeln!(out, "impl rusma::WhereUnique for {name}WhereUniqueInput {{");
     out.push_str(
-        "    fn push(&self, builder: &mut rusma::SqlBuilder) -> rusma::Result<()> {\n        let mut count = 0usize;\n",
+        "    fn push(&self, builder: &mut rusma::SqlBuilder) -> rusma::Result<()> {\n        let mut sets = 0usize;\n",
     );
     for set in &sets {
         if set.composite {
@@ -1225,17 +1279,17 @@ fn gen_unique_input(out: &mut String, model: &Model, schema: &Schema) -> Result<
                 let some_field = model.field(field).unwrap();
                 let _ = writeln!(
                     out,
-                    "            builder.begin_condition();\n            builder.push_ident({:?});\n            builder.push(\" = \");\n            builder.push_param({});\n            count += 1;",
+                    "            builder.begin_condition();\n            builder.push_ident({:?});\n            builder.push(\" = \");\n            builder.push_param({});",
                     set.columns[index],
                     param_expr(some_field, schema, &format!("v{index}"))
                 );
             }
-            out.push_str("        }\n");
+            out.push_str("            sets += 1;\n        }\n");
         } else {
             let some_field = model.field(&set.fields[0]).unwrap();
             let _ = writeln!(
                 out,
-                "        if let Some(value) = &self.{} {{\n            builder.begin_condition();\n            builder.push_ident({:?});\n            builder.push(\" = \");\n            builder.push_param({});\n            count += 1;\n        }}",
+                "        if let Some(value) = &self.{} {{\n            builder.begin_condition();\n            builder.push_ident({:?});\n            builder.push(\" = \");\n            builder.push_param({});\n            sets += 1;\n        }}",
                 set.name,
                 set.columns[0],
                 param_expr(some_field, schema, "value")
@@ -1243,11 +1297,13 @@ fn gen_unique_input(out: &mut String, model: &Model, schema: &Schema) -> Result<
         }
     }
     out.push_str(
-        "        if count == 0 {\n            Err(rusma::Error::InvalidQuery(\"no unique field was provided\".into()))\n        } else {\n            Ok(())\n        }\n    }\n",
+        "        if sets == 0 {\n            Err(rusma::Error::InvalidQuery(\"no unique field was provided\".into()))\n        } else if sets > 1 {\n            Err(rusma::Error::InvalidQuery(\"provide exactly one unique criterion\".into()))\n        } else {\n            Ok(())\n        }\n    }\n",
     );
-    out.push_str("    fn columns(&self) -> Vec<&'static str> {\n");
+    out.push_str(
+        "    fn columns(&self) -> rusma::Result<Vec<&'static str>> {\n        let mut sets = 0usize;\n        let mut columns = Vec::new();\n",
+    );
     for set in &sets {
-        let columns = set
+        let list = set
             .columns
             .iter()
             .map(|column| format!("{column:?}"))
@@ -1255,11 +1311,13 @@ fn gen_unique_input(out: &mut String, model: &Model, schema: &Schema) -> Result<
             .join(", ");
         let _ = writeln!(
             out,
-            "        if self.{}.is_some() {{ return vec![{columns}]; }}",
+            "        if self.{}.is_some() {{ sets += 1; columns = vec![{list}]; }}",
             set.name
         );
     }
-    out.push_str("        Vec::new()\n    }\n");
+    out.push_str(
+        "        if sets > 1 {\n            return Err(rusma::Error::InvalidQuery(\"provide exactly one unique criterion\".into()));\n        }\n        Ok(columns)\n    }\n",
+    );
     let pk_fields: Vec<&Field> = model
         .fields
         .iter()
@@ -1522,7 +1580,14 @@ fn gen_client(schema: &Schema, single_file: bool) -> Result<String, String> {
     }
     out.push_str("#[derive(Debug, Clone)]\npub struct Client {\n    inner: rusma::Client,\n}\n\n");
     out.push_str("impl Client {\n");
-    out.push_str("    pub async fn new(url: &str) -> rusma::Result<Self> {\n        Ok(Self { inner: rusma::Client::connect(url).await? })\n    }\n\n");
+    let (dialect, name) = match schema.provider().unwrap_or(Provider::Sqlite) {
+        Provider::Postgresql => ("Postgres", "postgresql"),
+        Provider::Sqlite => ("Sqlite", "sqlite"),
+    };
+    let _ = writeln!(
+        out,
+        "    pub async fn new(url: &str) -> rusma::Result<Self> {{\n        let inner = rusma::Client::connect(url).await?;\n        if inner.dialect() != rusma::Dialect::{dialect} {{\n            return Err(rusma::Error::InvalidQuery(format!(\n                \"schema provider is {name} but the database connection is {{:?}}\",\n                inner.dialect()\n            )));\n        }}\n        Ok(Self {{ inner }})\n    }}\n"
+    );
     out.push_str(
         "    pub fn from_rusma(inner: rusma::Client) -> Self {\n        Self { inner }\n    }\n\n",
     );

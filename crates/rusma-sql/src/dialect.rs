@@ -53,6 +53,12 @@ impl fmt::Display for Dialect {
 /// breaking out of the identifier position.
 pub fn quote_ident(ident: &str) -> String {
     let mut out = String::with_capacity(ident.len() + 2);
+    write_quoted(&mut out, ident);
+    out
+}
+
+/// Write a quoted identifier straight into an existing buffer.
+pub fn write_quoted(out: &mut String, ident: &str) {
     out.push('"');
     for ch in ident.chars() {
         if ch == '"' {
@@ -61,7 +67,6 @@ pub fn quote_ident(ident: &str) -> String {
         out.push(ch);
     }
     out.push('"');
-    out
 }
 
 #[cfg(test)]

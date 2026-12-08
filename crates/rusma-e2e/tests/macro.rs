@@ -98,6 +98,15 @@ async fn prisma_style_reads() {
     .expect("count");
     assert_eq!(count, 3);
 
+    let sliced = rusma::query!(db.user.count {
+        where: { name: { isNull: false } },
+        take: 2,
+        skip: 1,
+    })
+    .await
+    .expect("count slice");
+    assert_eq!(sliced, 2);
+
     let first = rusma::query!(db.user.find_first {
         where: { name: { startsWith: "C" } },
     })

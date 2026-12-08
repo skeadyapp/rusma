@@ -12,7 +12,7 @@ pub mod row;
 pub use rusma_macros::query;
 
 pub use chrono::{DateTime, Utc};
-pub use client::{Client, IntoParam, RawQuery, Transaction};
+pub use client::{Client, ClientOptions, IntoParam, RawQuery, Transaction};
 pub use error::Error;
 pub use filters::{ListRelationFilter, QueryMode, ScalarFilter, StringFilter};
 pub use model::{

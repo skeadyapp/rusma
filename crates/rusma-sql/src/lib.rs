@@ -4,4 +4,4 @@ pub mod builder;
 pub mod dialect;
 
 pub use builder::{NullType, Param, SqlBuilder};
-pub use dialect::{Dialect, quote_ident};
+pub use dialect::{Dialect, quote_ident, write_quoted};
