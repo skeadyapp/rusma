@@ -129,6 +129,52 @@ async fn prisma_style_reads() {
 }
 
 #[tokio::test]
+async fn prisma_style_select_and_omit() {
+    let db = database().await;
+    for (index, name) in ["Alice", "Bob"].iter().enumerate() {
+        db.user()
+            .create(UserCreateInput {
+                email: format!("user{index}@example.com"),
+                name: Some((*name).into()),
+                ..Default::default()
+            })
+            .exec()
+            .await
+            .unwrap();
+    }
+
+    let selected = rusma::query!(db.user.find_many {
+        select: { id: true, email: true },
+        orderBy: { id: asc },
+    })
+    .await
+    .expect("select");
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[0].id, 1);
+    assert_eq!(selected[0].email, "user0@example.com");
+
+    let omitted = rusma::query!(db.user.find_many {
+        omit: { createdAt: true },
+        orderBy: { id: asc },
+        take: 1,
+    })
+    .await
+    .expect("omit");
+    assert_eq!(omitted.len(), 1);
+    assert_eq!(omitted[0].name.as_deref(), Some("Alice"));
+
+    let one = rusma::query!(db.user.find_unique {
+        where: { id: 2 },
+        select: { id: true, name: true },
+    })
+    .await
+    .expect("find_unique select")
+    .expect("row");
+    assert_eq!(one.id, 2);
+    assert_eq!(one.name.as_deref(), Some("Bob"));
+}
+
+#[tokio::test]
 async fn prisma_style_writes() {
     let db = database().await;
     let user = rusma::query!(db.user.create {

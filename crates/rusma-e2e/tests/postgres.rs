@@ -4,9 +4,19 @@
 //! RUSMA_TEST_PG_URL=postgresql://postgres:postgres@localhost:5432/rusma cargo test -p rusma-e2e --test postgres
 //! ```
 
+use std::sync::OnceLock;
+
 use rusma::{ListRelationFilter, SortOrder, StringFilter};
 use rusma_e2e::generated::*;
 use rusma_e2e::generated_pg as pg;
+
+static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+async fn exclusive() -> tokio::sync::MutexGuard<'static, ()> {
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
 
 async fn connect() -> Option<Client> {
     let url = std::env::var("RUSMA_TEST_PG_URL").ok()?;
@@ -29,6 +39,7 @@ async fn reset(db: &Client) {
 
 #[tokio::test]
 async fn postgres_crud_relations_transactions_and_injection() {
+    let _guard = exclusive().await;
     let Some(db) = connect().await else {
         eprintln!("skipping: RUSMA_TEST_PG_URL is not set");
         return;
@@ -156,7 +167,48 @@ async fn postgres_crud_relations_transactions_and_injection() {
 }
 
 #[tokio::test]
+async fn postgres_select_omit_and_dedicated_connection() {
+    let _guard = exclusive().await;
+    let Some(db) = connect().await else {
+        eprintln!("skipping: RUSMA_TEST_PG_URL is not set");
+        return;
+    };
+    reset(&db).await;
+    for index in 0..2 {
+        db.user()
+            .create(UserCreateInput {
+                email: format!("select{index}@example.com"),
+                name: Some(format!("User {index}")),
+                ..Default::default()
+            })
+            .exec()
+            .await
+            .unwrap();
+    }
+
+    let held = db.connection().await.expect("held connection");
+    let selected = rusma::query!(held.user.find_many {
+        select: { id: true, email: true },
+        orderBy: { id: asc },
+    })
+    .await
+    .expect("select");
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[1].email, "select1@example.com");
+
+    let omitted = rusma::query!(held.user.find_unique {
+        where: { id: 1 },
+        omit: { createdAt: true },
+    })
+    .await
+    .expect("omit")
+    .expect("row");
+    assert_eq!(omitted.name.as_deref(), Some("User 0"));
+}
+
+#[tokio::test]
 async fn postgres_arrays_uuid_and_enum() {
+    let _guard = exclusive().await;
     let Some(url) = std::env::var("RUSMA_TEST_PG_URL").ok() else {
         eprintln!("skipping: RUSMA_TEST_PG_URL is not set");
         return;

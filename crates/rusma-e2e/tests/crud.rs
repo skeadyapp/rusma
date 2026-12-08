@@ -615,6 +615,33 @@ async fn quoted_identifiers_from_the_schema_are_escaped() {
 }
 
 #[tokio::test]
+async fn dedicated_connection_reuses_one_checkout() {
+    let db = database().await;
+    let user = db
+        .user()
+        .create(UserCreateInput {
+            email: "held@example.com".into(),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    let held = db.connection().await.expect("hold connection");
+    for _ in 0..100 {
+        let found = held
+            .user()
+            .find_unique(UserWhereUniqueInput::id(user.id))
+            .exec()
+            .await
+            .expect("held query")
+            .expect("row");
+        assert_eq!(found.id, user.id);
+    }
+    drop(held);
+    assert_eq!(db.user().count().exec().await.unwrap(), 1);
+}
+
+#[tokio::test]
 async fn cascade_delete_removes_posts() {
     let db = database().await;
     let user = db
