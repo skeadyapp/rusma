@@ -22,7 +22,7 @@ const RUNS = 3;
 
 const pool = new Pool({ connectionString: URL, max: 10 });
 const prisma = new PrismaClient({
-  adapter: new PrismaPg({ connectionString: URL }),
+  adapter: new PrismaPg(pool),
 });
 const drizzleDb = drizzle(pool);
 

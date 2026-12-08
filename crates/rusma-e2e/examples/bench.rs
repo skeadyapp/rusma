@@ -8,7 +8,14 @@ use rusma_e2e::generated::*;
 
 #[tokio::main]
 async fn main() {
-    let db = Client::new("sqlite::memory:").await.expect("connect");
+    let url = "sqlite:file:rusma_bench?mode=memory&cache=shared";
+    let db = Client::new(url).await.expect("connect");
+    let sqlx_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect(url)
+        .await
+        .expect("sqlx connect");
     db.execute_raw(
         r#"CREATE TABLE "User" (
             "id" INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -68,9 +75,32 @@ async fn main() {
         raw_find_elapsed,
         10_000.0 / raw_find_elapsed.as_secs_f64()
     );
+
+    let start = Instant::now();
+    for index in 0..10_000 {
+        let row: Option<(i32, String, Option<String>, rusma::DateTime<rusma::Utc>)> =
+            sqlx::query_as(
+                "SELECT \"id\", \"email\", \"name\", \"createdAt\" FROM \"User\" WHERE \"id\" = ?",
+            )
+            .bind((index % 1_000) + 1)
+            .fetch_optional(&sqlx_pool)
+            .await
+            .expect("sqlx find");
+        let _ = row;
+    }
+    let sqlx_find_elapsed = start.elapsed();
+    println!(
+        "sqlx query_as x10000: {:?} ({:.0} queries/s)",
+        sqlx_find_elapsed,
+        10_000.0 / sqlx_find_elapsed.as_secs_f64()
+    );
     println!(
         "ORM overhead vs raw: {:.1}x",
         find_elapsed.as_secs_f64() / raw_find_elapsed.as_secs_f64()
+    );
+    println!(
+        "ORM overhead vs sqlx: {:.1}x",
+        find_elapsed.as_secs_f64() / sqlx_find_elapsed.as_secs_f64()
     );
 
     let start = Instant::now();

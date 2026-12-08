@@ -84,108 +84,16 @@ pub trait Model: Sized + Send + Sync + 'static {
 /// This turns 1,000 rows into one statement with one array parameter per
 /// column instead of thousands of scalar bind parameters. It falls back to the
 /// portable multi-row INSERT when a column has NULLs or mixed types.
-fn postgres_unnest_insert<M: Model>(
-    columns: &[&'static str],
-    rows: &[Vec<(&'static str, Param)>],
-) -> Option<SqlBuilder> {
-    let mut arrays = Vec::with_capacity(columns.len());
-    for index in 0..columns.len() {
-        let first = rows.first()?.get(index)?.1.clone();
-        match first {
-            Param::Null(_) => return None,
-            Param::Text(_) => {
-                let mut values = Vec::with_capacity(rows.len());
-                for row in rows {
-                    match &row[index].1 {
-                        Param::Text(value) => values.push(value.clone()),
-                        _ => return None,
-                    }
-                }
-                arrays.push((Param::ArrayText(values), "text[]"));
-            }
-            Param::I32(_) => {
-                let mut values = Vec::with_capacity(rows.len());
-                for row in rows {
-                    match &row[index].1 {
-                        Param::I32(value) => values.push(*value),
-                        _ => return None,
-                    }
-                }
-                arrays.push((Param::ArrayI32(values), "int4[]"));
-            }
-            Param::I64(_) => {
-                let mut values = Vec::with_capacity(rows.len());
-                for row in rows {
-                    match &row[index].1 {
-                        Param::I64(value) => values.push(*value),
-                        _ => return None,
-                    }
-                }
-                arrays.push((Param::ArrayI64(values), "int8[]"));
-            }
-            Param::F64(_) => {
-                let mut values = Vec::with_capacity(rows.len());
-                for row in rows {
-                    match &row[index].1 {
-                        Param::F64(value) => values.push(*value),
-                        _ => return None,
-                    }
-                }
-                arrays.push((Param::ArrayF64(values), "float8[]"));
-            }
-            Param::Bool(_) => {
-                let mut values = Vec::with_capacity(rows.len());
-                for row in rows {
-                    match &row[index].1 {
-                        Param::Bool(value) => values.push(*value),
-                        _ => return None,
-                    }
-                }
-                arrays.push((Param::ArrayBool(values), "bool[]"));
-            }
-            Param::Uuid(_) => {
-                let mut values = Vec::with_capacity(rows.len());
-                for row in rows {
-                    match &row[index].1 {
-                        Param::Uuid(value) => values.push(*value),
-                        _ => return None,
-                    }
-                }
-                arrays.push((Param::ArrayUuid(values), "uuid[]"));
-            }
-            Param::DateTime(_) => {
-                let mut values = Vec::with_capacity(rows.len());
-                for row in rows {
-                    match &row[index].1 {
-                        Param::DateTime(value) => values.push(*value),
-                        _ => return None,
-                    }
-                }
-                arrays.push((Param::ArrayDateTime(values), "timestamptz[]"));
-            }
-            Param::Decimal(_) => {
-                let mut values = Vec::with_capacity(rows.len());
-                for row in rows {
-                    match &row[index].1 {
-                        Param::Decimal(value) => values.push(*value),
-                        _ => return None,
-                    }
-                }
-                arrays.push((Param::ArrayDecimal(values), "numeric[]"));
-            }
-            Param::Json(_) => {
-                let mut values = Vec::with_capacity(rows.len());
-                for row in rows {
-                    match &row[index].1 {
-                        Param::Json(value) => values.push(value.clone()),
-                        _ => return None,
-                    }
-                }
-                arrays.push((Param::ArrayJson(values), "jsonb[]"));
-            }
-            _ => return None,
+fn postgres_unnest_insert<M: Model>(columns: &[&'static str], rows: Vec<RowValues>) -> SqlBuilder {
+    let mut per_column: Vec<Vec<Param>> = (0..columns.len())
+        .map(|_| Vec::with_capacity(rows.len()))
+        .collect();
+    for row in rows {
+        for (index, (_, value)) in row.into_iter().enumerate() {
+            per_column[index].push(value);
         }
     }
+
     let mut builder = SqlBuilder::with_capacity(Dialect::Postgres, 64 + columns.len() * 16);
     builder.push("INSERT INTO ");
     builder.push_ident(M::TABLE);
@@ -197,16 +105,44 @@ fn postgres_unnest_insert<M: Model>(
         builder.push_ident(column);
     }
     builder.push(") SELECT * FROM UNNEST(");
-    for (index, (param, cast)) in arrays.into_iter().enumerate() {
+    for (index, values) in per_column.into_iter().enumerate() {
         if index > 0 {
             builder.push(", ");
         }
-        builder.push_param(param);
+        let cast = values
+            .first()
+            .and_then(rusma_sql::array_cast)
+            .expect("checked by unnest_supported");
+        let array = rusma_sql::into_array_param(values).expect("checked by unnest_supported");
+        builder.push_param(array);
         builder.push("::");
         builder.push(cast);
     }
     builder.push(")");
-    Some(builder)
+    builder
+}
+
+/// Whether every row has the same scalar, non-NULL type in every column.
+fn unnest_supported(columns: &[&'static str], rows: &[RowValues]) -> bool {
+    if rows.is_empty() {
+        return false;
+    }
+    for index in 0..columns.len() {
+        let Some(first) = rows[0].get(index).map(|(_, value)| value) else {
+            return false;
+        };
+        if rusma_sql::array_cast(first).is_none() {
+            return false;
+        }
+        let kind = std::mem::discriminant(first);
+        if !rows.iter().all(|row| {
+            row.get(index)
+                .is_some_and(|(_, value)| std::mem::discriminant(value) == kind)
+        }) {
+            return false;
+        }
+    }
+    rows.iter().all(|row| row.len() == columns.len())
 }
 
 pub fn push_columns<M: Model>(builder: &mut SqlBuilder) {
@@ -598,24 +534,55 @@ impl<'a, M: Model> CreateMany<'a, M> {
         if self.data.is_empty() {
             return Ok(0);
         }
-        // Rows may omit different optional fields, so group them by the
-        // columns they actually set and let the database fill the rest.
-        let mut groups: ValueGroups = BTreeMap::new();
+        let mut all: Vec<RowValues> = Vec::with_capacity(self.data.len());
+        let mut columns: Vec<&'static str> = Vec::new();
+        let mut mixed = false;
         for input in &self.data {
             let values = input.values()?;
             if values.is_empty() {
                 return Err(Error::InvalidQuery("create input has no fields".into()));
             }
+            if all.is_empty() {
+                columns = values.iter().map(|(column, _)| *column).collect();
+            } else if !values
+                .iter()
+                .map(|(column, _)| *column)
+                .eq(columns.iter().copied())
+            {
+                mixed = true;
+            }
+            all.push(values);
+        }
+
+        if !mixed {
+            return self.insert_chunked(&columns, all).await;
+        }
+
+        // Rows may omit different optional fields, so group them by the
+        // columns they actually set and let the database fill the rest.
+        let mut groups: ValueGroups = BTreeMap::new();
+        for values in all {
             let columns = values.iter().map(|(column, _)| *column).collect();
             groups.entry(columns).or_default().push(values);
         }
-
         let mut inserted = 0;
         for (columns, rows) in groups {
-            let chunk = chunk_size(self.client.dialect(), columns.len());
-            for rows in rows.chunks(chunk) {
-                inserted += self.insert_rows(&columns, rows).await?;
-            }
+            inserted += self.insert_chunked(&columns, rows).await?;
+        }
+        Ok(inserted)
+    }
+
+    async fn insert_chunked(
+        &self,
+        columns: &[&'static str],
+        mut rows: Vec<RowValues>,
+    ) -> Result<u64, Error> {
+        let chunk = chunk_size(self.client.dialect(), columns.len());
+        let mut inserted = 0;
+        while !rows.is_empty() {
+            let take = chunk.min(rows.len());
+            let chunk_rows: Vec<RowValues> = rows.drain(..take).collect();
+            inserted += self.insert_rows(columns, chunk_rows).await?;
         }
         Ok(inserted)
     }
@@ -623,11 +590,10 @@ impl<'a, M: Model> CreateMany<'a, M> {
     async fn insert_rows(
         &self,
         columns: &[&'static str],
-        rows: &[RowValues],
+        rows: Vec<RowValues>,
     ) -> Result<u64, Error> {
-        if self.client.dialect() == Dialect::Postgres
-            && let Some(builder) = postgres_unnest_insert::<M>(columns, rows)
-        {
+        if self.client.dialect() == Dialect::Postgres && unnest_supported(columns, &rows) {
+            let builder = postgres_unnest_insert::<M>(columns, rows);
             return self.client.execute_builder(builder).await;
         }
         let mut builder =
@@ -642,16 +608,16 @@ impl<'a, M: Model> CreateMany<'a, M> {
             builder.push_ident(column);
         }
         builder.push(") VALUES ");
-        for (row_index, values) in rows.iter().enumerate() {
+        for (row_index, values) in rows.into_iter().enumerate() {
             if row_index > 0 {
                 builder.push(", ");
             }
             builder.push("(");
-            for (index, (_, value)) in values.iter().enumerate() {
+            for (index, (_, value)) in values.into_iter().enumerate() {
                 if index > 0 {
                     builder.push(", ");
                 }
-                builder.push_param(value.clone());
+                builder.push_param(value);
             }
             builder.push(")");
         }

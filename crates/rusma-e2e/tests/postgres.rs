@@ -7,8 +7,8 @@
 use std::sync::OnceLock;
 
 use rusma::{ListRelationFilter, SortOrder, StringFilter};
-use rusma_e2e::generated::*;
 use rusma_e2e::generated_pg as pg;
+use rusma_e2e::generated_pg::*;
 
 static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
@@ -298,6 +298,51 @@ async fn postgres_unique_constraints() {
         .unwrap()
         .expect("triple");
     assert_eq!(found.code, "one");
+}
+
+#[tokio::test]
+async fn postgres_long_in_lists_bind_as_arrays() {
+    let _guard = exclusive().await;
+    let Some(db) = connect().await else {
+        eprintln!("skipping: RUSMA_TEST_PG_URL is not set");
+        return;
+    };
+    reset(&db).await;
+    for index in 0..40 {
+        db.user()
+            .create(UserCreateInput {
+                email: format!("bulk{index}@example.com"),
+                ..Default::default()
+            })
+            .exec()
+            .await
+            .expect("create user");
+    }
+    let ids: Vec<i32> = (1..=40).collect();
+
+    let found = db
+        .user()
+        .find_many()
+        .filter(user::id().in_(ids.clone()))
+        .exec()
+        .await
+        .expect("any list");
+    assert_eq!(found.len(), 40);
+
+    let typed = db
+        .user()
+        .find_many()
+        .where_(UserWhereInput {
+            id: Some(rusma::ScalarFilter {
+                in_: Some(ids),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("typed any list");
+    assert_eq!(typed.len(), 40);
 }
 
 #[tokio::test]

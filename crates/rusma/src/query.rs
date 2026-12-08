@@ -471,11 +471,20 @@ impl ConditionKind {
                 values,
                 negate,
             } => {
-                builder.begin_condition();
                 if values.is_empty() {
+                    builder.begin_condition();
                     builder.push(if *negate { "1 = 1" } else { "1 = 0" });
                     return Ok(true);
                 }
+                if !*negate
+                    && values.len() >= 32
+                    && builder.dialect() == Dialect::Postgres
+                    && let Some(array) = rusma_sql::array_param(values)
+                {
+                    builder.push_any_qualified(table, column, array);
+                    return Ok(true);
+                }
+                builder.begin_condition();
                 if values.len() > 1_000 {
                     builder.push("(");
                     for (index, chunk) in values.chunks(1_000).enumerate() {

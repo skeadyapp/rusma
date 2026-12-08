@@ -3,5 +3,5 @@
 pub mod builder;
 pub mod dialect;
 
-pub use builder::{NullType, Param, SqlBuilder};
+pub use builder::{NullType, Param, SqlBuilder, array_cast, array_param, into_array_param};
 pub use dialect::{Dialect, quote_ident, write_quoted};

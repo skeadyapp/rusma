@@ -124,6 +124,8 @@ fn push_cmp(builder: &mut SqlBuilder, column: &str, operator: &str, param: Param
 
 /// Keep `IN` lists below the database bind-parameter ceiling.
 const IN_CHUNK: usize = 1_000;
+/// Above this size, PostgreSQL gets one array parameter instead of many.
+const ANY_THRESHOLD: usize = 32;
 
 fn push_in<T: IntoParam + Clone>(
     builder: &mut SqlBuilder,
@@ -131,6 +133,16 @@ fn push_in<T: IntoParam + Clone>(
     values: &[T],
     negate: bool,
 ) {
+    if !negate && values.len() >= ANY_THRESHOLD && builder.dialect() == Dialect::Postgres {
+        let params: Vec<Param> = values
+            .iter()
+            .map(|value| value.clone().into_param())
+            .collect();
+        if let Some(array) = rusma_sql::array_param(&params) {
+            builder.push_any(column, array);
+            return;
+        }
+    }
     builder.begin_condition();
     if values.is_empty() {
         // Prisma semantics: `in: []` matches nothing, `notIn: []` matches all.

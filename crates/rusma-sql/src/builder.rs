@@ -92,6 +92,82 @@ pub struct Mark {
     saved_len: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ArrayKind {
+    Text,
+    I32,
+    I64,
+    F64,
+    Bool,
+    Uuid,
+    DateTime,
+    Decimal,
+    Json,
+}
+
+fn array_kind(param: &Param) -> Option<ArrayKind> {
+    match param {
+        Param::Text(_) => Some(ArrayKind::Text),
+        Param::I32(_) => Some(ArrayKind::I32),
+        Param::I64(_) => Some(ArrayKind::I64),
+        Param::F64(_) => Some(ArrayKind::F64),
+        Param::Bool(_) => Some(ArrayKind::Bool),
+        Param::Uuid(_) => Some(ArrayKind::Uuid),
+        Param::DateTime(_) => Some(ArrayKind::DateTime),
+        Param::Decimal(_) => Some(ArrayKind::Decimal),
+        Param::Json(_) => Some(ArrayKind::Json),
+        _ => None,
+    }
+}
+
+/// The PostgreSQL array type used to cast a bind of this value.
+pub fn array_cast(param: &Param) -> Option<&'static str> {
+    Some(match array_kind(param)? {
+        ArrayKind::Text => "text[]",
+        ArrayKind::I32 => "int4[]",
+        ArrayKind::I64 => "int8[]",
+        ArrayKind::F64 => "float8[]",
+        ArrayKind::Bool => "bool[]",
+        ArrayKind::Uuid => "uuid[]",
+        ArrayKind::DateTime => "timestamptz[]",
+        ArrayKind::Decimal => "numeric[]",
+        ArrayKind::Json => "jsonb[]",
+    })
+}
+
+/// Consume values into one typed array parameter, when they all share a type.
+pub fn into_array_param(values: Vec<Param>) -> Option<Param> {
+    let kind = array_kind(values.first()?)?;
+    macro_rules! take {
+        ($variant:ident, $array:ident) => {{
+            let mut items = Vec::with_capacity(values.len());
+            for value in values {
+                match value {
+                    Param::$variant(item) => items.push(item),
+                    _ => return None,
+                }
+            }
+            Param::$array(items)
+        }};
+    }
+    Some(match kind {
+        ArrayKind::Text => take!(Text, ArrayText),
+        ArrayKind::I32 => take!(I32, ArrayI32),
+        ArrayKind::I64 => take!(I64, ArrayI64),
+        ArrayKind::F64 => take!(F64, ArrayF64),
+        ArrayKind::Bool => take!(Bool, ArrayBool),
+        ArrayKind::Uuid => take!(Uuid, ArrayUuid),
+        ArrayKind::DateTime => take!(DateTime, ArrayDateTime),
+        ArrayKind::Decimal => take!(Decimal, ArrayDecimal),
+        ArrayKind::Json => take!(Json, ArrayJson),
+    })
+}
+
+/// Typed array parameter built from borrowed values.
+pub fn array_param(values: &[Param]) -> Option<Param> {
+    into_array_param(values.to_vec())
+}
+
 #[derive(Debug, Clone)]
 pub struct SqlBuilder {
     sql: String,
@@ -192,6 +268,23 @@ impl SqlBuilder {
         self.params.push(param);
     }
 
+    /// `col = ANY($1)`, used when PostgreSQL gets a long `IN` list.
+    pub fn push_any(&mut self, column: &str, array: Param) {
+        self.begin_condition();
+        self.push_ident(column);
+        self.push(" = ANY(");
+        self.push_param(array);
+        self.push(")");
+    }
+
+    pub fn push_any_qualified(&mut self, table: &str, column: &str, array: Param) {
+        self.begin_condition();
+        self.push_qualified(table, column);
+        self.push(" = ANY(");
+        self.push_param(array);
+        self.push(")");
+    }
+
     /// Begin a new conditional clause. Adds ` AND ` between clauses.
     pub fn begin_condition(&mut self) {
         if self.has_condition {
@@ -288,6 +381,18 @@ mod tests {
         builder.push_eq("id", Param::I64(7));
         let (sql, _) = builder.finish();
         assert_eq!(sql, "\"id\" = ?");
+    }
+
+    #[test]
+    fn types_long_in_lists_as_an_array_param() {
+        let values = vec![Param::I32(1), Param::I32(2), Param::I32(3)];
+        let array = array_param(&values).expect("array");
+        assert_eq!(array, Param::ArrayI32(vec![1, 2, 3]));
+        let mut builder = SqlBuilder::new(Dialect::Postgres);
+        builder.push_any("id", array);
+        let (sql, params) = builder.finish();
+        assert_eq!(sql, "\"id\" = ANY($1)");
+        assert_eq!(params, vec![Param::ArrayI32(vec![1, 2, 3])]);
     }
 
     #[test]

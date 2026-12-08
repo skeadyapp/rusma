@@ -990,6 +990,7 @@ dependencies = [
  "rusma-schema",
  "rust_decimal",
  "serde_json",
+ "sqlx",
  "tokio",
 ]
 
