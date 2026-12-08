@@ -26,7 +26,7 @@ pub use query::{
     and, not, or,
 };
 pub use row::{FromColumn, FromRusmaRow, Row};
-pub use rusma_sql::{Dialect, Param, SqlBuilder};
+pub use rusma_sql::{Dialect, NullType, Param, SqlBuilder};
 pub use rust_decimal::Decimal;
 pub use serde_json::Value;
 pub use uuid::Uuid;

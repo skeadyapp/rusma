@@ -1,5 +1,6 @@
 //! Model traits and the query builders generated delegates return.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -91,7 +92,7 @@ fn postgres_unnest_insert<M: Model>(
     for index in 0..columns.len() {
         let first = rows.first()?.get(index)?.1.clone();
         match first {
-            Param::Null => return None,
+            Param::Null(_) => return None,
             Param::Text(_) => {
                 let mut values = Vec::with_capacity(rows.len());
                 for row in rows {
@@ -217,10 +218,10 @@ pub fn push_columns<M: Model>(builder: &mut SqlBuilder) {
     }
 }
 
-fn push_filters<W: WhereInput>(
+fn push_filters<M, W: WhereInput>(
     builder: &mut SqlBuilder,
     where_input: Option<&W>,
-    conditions: &[Condition],
+    conditions: &[Condition<M>],
 ) -> Result<bool, Error> {
     let mark = builder.checkpoint();
     builder.push(" WHERE ");
@@ -240,7 +241,7 @@ fn push_filters<W: WhereInput>(
 pub struct FindMany<'a, M: Model> {
     client: &'a Client,
     where_input: Option<M::WhereInput>,
-    conditions: Vec<Condition>,
+    conditions: Vec<Condition<M>>,
     order_by: Vec<M::OrderByInput>,
     take: Option<i64>,
     skip: Option<i64>,
@@ -268,7 +269,7 @@ impl<'a, M: Model> FindMany<'a, M> {
 
     /// Add a Drizzle-shaped condition. Multiple filters are combined with AND.
     #[must_use]
-    pub fn filter(mut self, condition: Condition) -> Self {
+    pub fn filter(mut self, condition: Condition<M>) -> Self {
         self.conditions.push(condition);
         self
     }
@@ -298,6 +299,11 @@ impl<'a, M: Model> FindMany<'a, M> {
     }
 
     pub async fn exec(self) -> Result<Vec<M>, Error> {
+        if self.take.is_some_and(|take| take < 0) {
+            return Err(Error::InvalidQuery(
+                "take must be zero or greater; order the query descending instead".into(),
+            ));
+        }
         if self.where_input.is_none()
             && self.conditions.is_empty()
             && self.order_by.is_empty()
@@ -351,6 +357,11 @@ impl<'a, M: Model> FindMany<'a, M> {
         if columns.is_empty() {
             return Err(Error::InvalidQuery(
                 "select needs at least one field".into(),
+            ));
+        }
+        if self.take.is_some_and(|take| take < 0) {
+            return Err(Error::InvalidQuery(
+                "take must be zero or greater; order the query descending instead".into(),
             ));
         }
         let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 128);
@@ -407,7 +418,7 @@ impl<'a, M: Model> FindFirst<'a, M> {
     }
 
     #[must_use]
-    pub fn filter(mut self, condition: Condition) -> Self {
+    pub fn filter(mut self, condition: Condition<M>) -> Self {
         self.inner.conditions.push(condition);
         self
     }
@@ -581,6 +592,9 @@ pub struct CreateMany<'a, M: Model> {
     data: Vec<M::CreateInput>,
 }
 
+type RowValues = Vec<(&'static str, Param)>;
+type ValueGroups = BTreeMap<Vec<&'static str>, Vec<RowValues>>;
+
 impl<'a, M: Model> CreateMany<'a, M> {
     pub fn new(client: &'a Client, data: Vec<M::CreateInput>) -> Self {
         Self { client, data }
@@ -590,31 +604,40 @@ impl<'a, M: Model> CreateMany<'a, M> {
         if self.data.is_empty() {
             return Ok(0);
         }
-        let mut all_values = Vec::with_capacity(self.data.len());
+        // Rows may omit different optional fields, so group them by the
+        // columns they actually set and let the database fill the rest.
+        let mut groups: ValueGroups = BTreeMap::new();
         for input in &self.data {
-            all_values.push(input.values()?);
+            let values = input.values()?;
+            if values.is_empty() {
+                return Err(Error::InvalidQuery("create input has no fields".into()));
+            }
+            let columns = values.iter().map(|(column, _)| *column).collect();
+            groups.entry(columns).or_default().push(values);
         }
-        let first = all_values.first().ok_or(Error::NotFound)?;
-        if first.is_empty() {
-            return Err(Error::InvalidQuery("create input has no fields".into()));
-        }
-        let columns: Vec<&'static str> = first.iter().map(|(column, _)| *column).collect();
-        for values in &all_values {
-            if values.iter().map(|(column, _)| *column).collect::<Vec<_>>() != columns {
-                return Err(Error::InvalidQuery(
-                    "all create_many rows must set the same fields".into(),
-                ));
+
+        let mut inserted = 0;
+        for (columns, rows) in groups {
+            let chunk = chunk_size(self.client.dialect(), columns.len());
+            for rows in rows.chunks(chunk) {
+                inserted += self.insert_rows(&columns, rows).await?;
             }
         }
+        Ok(inserted)
+    }
+
+    async fn insert_rows(
+        &self,
+        columns: &[&'static str],
+        rows: &[RowValues],
+    ) -> Result<u64, Error> {
         if self.client.dialect() == Dialect::Postgres
-            && let Some(builder) = postgres_unnest_insert::<M>(&columns, &all_values)
+            && let Some(builder) = postgres_unnest_insert::<M>(columns, rows)
         {
             return self.client.execute_builder(builder).await;
         }
-        let mut builder = SqlBuilder::with_capacity(
-            self.client.dialect(),
-            64 + all_values.len() * columns.len() * 8,
-        );
+        let mut builder =
+            SqlBuilder::with_capacity(self.client.dialect(), 64 + rows.len() * columns.len() * 8);
         builder.push("INSERT INTO ");
         builder.push_ident(M::TABLE);
         builder.push(" (");
@@ -625,21 +648,30 @@ impl<'a, M: Model> CreateMany<'a, M> {
             builder.push_ident(column);
         }
         builder.push(") VALUES ");
-        for (row_index, values) in all_values.into_iter().enumerate() {
+        for (row_index, values) in rows.iter().enumerate() {
             if row_index > 0 {
                 builder.push(", ");
             }
             builder.push("(");
-            for (index, (_, value)) in values.into_iter().enumerate() {
+            for (index, (_, value)) in values.iter().enumerate() {
                 if index > 0 {
                     builder.push(", ");
                 }
-                builder.push_param(value);
+                builder.push_param(value.clone());
             }
             builder.push(")");
         }
         self.client.execute_builder(builder).await
     }
+}
+
+/// Keep one INSERT below the database's bind-parameter ceiling.
+fn chunk_size(dialect: Dialect, columns: usize) -> usize {
+    let max_params = match dialect {
+        Dialect::Postgres => 60_000,
+        Dialect::Sqlite => 30_000,
+    };
+    (max_params / columns.max(1)).clamp(1, 1_000)
 }
 
 pub struct Update<'a, M: Model> {
@@ -712,7 +744,7 @@ impl<'a, M: Model> Update<'a, M> {
 pub struct UpdateMany<'a, M: Model> {
     client: &'a Client,
     where_input: Option<M::WhereInput>,
-    conditions: Vec<Condition>,
+    conditions: Vec<Condition<M>>,
     data: Option<M::UpdateInput>,
 }
 
@@ -733,7 +765,7 @@ impl<'a, M: Model> UpdateMany<'a, M> {
     }
 
     #[must_use]
-    pub fn filter(mut self, condition: Condition) -> Self {
+    pub fn filter(mut self, condition: Condition<M>) -> Self {
         self.conditions.push(condition);
         self
     }
@@ -815,7 +847,7 @@ impl<'a, M: Model> Delete<'a, M> {
 pub struct DeleteMany<'a, M: Model> {
     client: &'a Client,
     where_input: Option<M::WhereInput>,
-    conditions: Vec<Condition>,
+    conditions: Vec<Condition<M>>,
 }
 
 impl<'a, M: Model> DeleteMany<'a, M> {
@@ -834,7 +866,7 @@ impl<'a, M: Model> DeleteMany<'a, M> {
     }
 
     #[must_use]
-    pub fn filter(mut self, condition: Condition) -> Self {
+    pub fn filter(mut self, condition: Condition<M>) -> Self {
         self.conditions.push(condition);
         self
     }
@@ -851,7 +883,7 @@ impl<'a, M: Model> DeleteMany<'a, M> {
 pub struct Count<'a, M: Model> {
     client: &'a Client,
     where_input: Option<M::WhereInput>,
-    conditions: Vec<Condition>,
+    conditions: Vec<Condition<M>>,
 }
 
 impl<'a, M: Model> Count<'a, M> {
@@ -870,7 +902,7 @@ impl<'a, M: Model> Count<'a, M> {
     }
 
     #[must_use]
-    pub fn filter(mut self, condition: Condition) -> Self {
+    pub fn filter(mut self, condition: Condition<M>) -> Self {
         self.conditions.push(condition);
         self
     }

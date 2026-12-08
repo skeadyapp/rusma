@@ -1,4 +1,7 @@
 //! Drizzle-shaped column and condition builders.
+//!
+//! Columns and conditions carry the model they belong to, so a column from
+//! another model cannot be passed to a query builder by accident.
 
 use std::marker::PhantomData;
 
@@ -14,13 +17,13 @@ use crate::error::Error;
 use crate::model::SortOrder;
 
 #[derive(Debug, Clone, Copy)]
-pub struct Column<T> {
+pub struct Column<M, T> {
     table: &'static str,
     column: &'static str,
-    _marker: PhantomData<T>,
+    _marker: PhantomData<fn() -> (M, T)>,
 }
 
-impl<T> Column<T> {
+impl<M, T> Column<M, T> {
     pub fn new(table: &'static str, column: &'static str) -> Self {
         Self {
             table,
@@ -29,92 +32,71 @@ impl<T> Column<T> {
         }
     }
 
-    pub fn asc(&self) -> Order {
+    pub fn asc(&self) -> Order<M> {
         Order::new(self.table, self.column, SortOrder::Asc)
     }
 
-    pub fn desc(&self) -> Order {
+    pub fn desc(&self) -> Order<M> {
         Order::new(self.table, self.column, SortOrder::Desc)
     }
 
-    pub fn is_null(&self) -> Condition {
-        Condition::Null {
+    pub fn is_null(&self) -> Condition<M> {
+        Condition::wrap(ConditionKind::Null {
             table: self.table,
             column: self.column,
             negate: false,
-        }
+        })
     }
 
-    pub fn is_not_null(&self) -> Condition {
-        Condition::Null {
+    pub fn is_not_null(&self) -> Condition<M> {
+        Condition::wrap(ConditionKind::Null {
             table: self.table,
             column: self.column,
             negate: true,
-        }
+        })
     }
 }
 
-impl<T: IntoParam + Clone> Column<T> {
-    pub fn eq(&self, value: impl Into<T>) -> Condition {
-        Condition::Compare {
-            table: self.table,
-            column: self.column,
-            op: " = ",
-            value: value.into().into_param(),
-        }
+impl<M, T: IntoParam + Clone> Column<M, T> {
+    pub fn eq(&self, value: impl Into<T>) -> Condition<M> {
+        self.compare(" = ", value.into().into_param())
     }
 
-    pub fn ne(&self, value: impl Into<T>) -> Condition {
-        Condition::Compare {
-            table: self.table,
-            column: self.column,
-            op: " <> ",
-            value: value.into().into_param(),
-        }
+    pub fn ne(&self, value: impl Into<T>) -> Condition<M> {
+        self.compare(" <> ", value.into().into_param())
     }
 
-    pub fn gt(&self, value: impl Into<T>) -> Condition {
-        Condition::Compare {
-            table: self.table,
-            column: self.column,
-            op: " > ",
-            value: value.into().into_param(),
-        }
+    pub fn gt(&self, value: impl Into<T>) -> Condition<M> {
+        self.compare(" > ", value.into().into_param())
     }
 
-    pub fn gte(&self, value: impl Into<T>) -> Condition {
-        Condition::Compare {
-            table: self.table,
-            column: self.column,
-            op: " >= ",
-            value: value.into().into_param(),
-        }
+    pub fn gte(&self, value: impl Into<T>) -> Condition<M> {
+        self.compare(" >= ", value.into().into_param())
     }
 
-    pub fn lt(&self, value: impl Into<T>) -> Condition {
-        Condition::Compare {
-            table: self.table,
-            column: self.column,
-            op: " < ",
-            value: value.into().into_param(),
-        }
+    pub fn lt(&self, value: impl Into<T>) -> Condition<M> {
+        self.compare(" < ", value.into().into_param())
     }
 
-    pub fn lte(&self, value: impl Into<T>) -> Condition {
-        Condition::Compare {
-            table: self.table,
-            column: self.column,
-            op: " <= ",
-            value: value.into().into_param(),
-        }
+    pub fn lte(&self, value: impl Into<T>) -> Condition<M> {
+        self.compare(" <= ", value.into().into_param())
     }
 
-    pub fn in_<I, V>(&self, values: I) -> Condition
+    fn compare(&self, op: &'static str, value: Param) -> Condition<M> {
+        Condition::wrap(ConditionKind::Compare {
+            table: self.table,
+            column: self.column,
+            op,
+            value,
+        })
+    }
+
+    pub fn in_<I, V>(&self, values: I) -> Condition<M>
     where
         I: IntoIterator<Item = V>,
         V: Into<T>,
     {
-        Condition::In {
+        Condition::wrap(ConditionKind::In {
             table: self.table,
             column: self.column,
             values: values
@@ -122,15 +104,15 @@ impl<T: IntoParam + Clone> Column<T> {
                 .map(|value| value.into().into_param())
                 .collect(),
             negate: false,
-        }
+        })
     }
 
-    pub fn not_in<I, V>(&self, values: I) -> Condition
+    pub fn not_in<I, V>(&self, values: I) -> Condition<M>
     where
         I: IntoIterator<Item = V>,
         V: Into<T>,
     {
-        Condition::In {
+        Condition::wrap(ConditionKind::In {
             table: self.table,
             column: self.column,
             values: values
@@ -138,139 +120,123 @@ impl<T: IntoParam + Clone> Column<T> {
                 .map(|value| value.into().into_param())
                 .collect(),
             negate: true,
-        }
+        })
     }
 }
 
-pub type IntColumn = Column<i32>;
-pub type BigIntColumn = Column<i64>;
-pub type FloatColumn = Column<f64>;
-pub type BoolColumn = Column<bool>;
-pub type DecimalColumn = Column<Decimal>;
-pub type DateTimeColumn = Column<DateTime<Utc>>;
-pub type JsonColumn = Column<Value>;
-pub type BytesColumn = Column<Vec<u8>>;
-pub type UuidColumn = Column<Uuid>;
+pub type IntColumn<M> = Column<M, i32>;
+pub type BigIntColumn<M> = Column<M, i64>;
+pub type FloatColumn<M> = Column<M, f64>;
+pub type BoolColumn<M> = Column<M, bool>;
+pub type DecimalColumn<M> = Column<M, Decimal>;
+pub type DateTimeColumn<M> = Column<M, DateTime<Utc>>;
+pub type JsonColumn<M> = Column<M, Value>;
+pub type BytesColumn<M> = Column<M, Vec<u8>>;
+pub type UuidColumn<M> = Column<M, Uuid>;
 
 #[derive(Debug, Clone, Copy)]
-pub struct StringColumn {
+pub struct StringColumn<M> {
     table: &'static str,
     column: &'static str,
+    _marker: PhantomData<fn() -> M>,
 }
 
-impl StringColumn {
+impl<M> StringColumn<M> {
     pub fn new(table: &'static str, column: &'static str) -> Self {
-        Self { table, column }
+        Self {
+            table,
+            column,
+            _marker: PhantomData,
+        }
     }
 
-    pub fn asc(&self) -> Order {
+    pub fn asc(&self) -> Order<M> {
         Order::new(self.table, self.column, SortOrder::Asc)
     }
 
-    pub fn desc(&self) -> Order {
+    pub fn desc(&self) -> Order<M> {
         Order::new(self.table, self.column, SortOrder::Desc)
     }
 
-    pub fn is_null(&self) -> Condition {
-        Condition::Null {
+    pub fn is_null(&self) -> Condition<M> {
+        Condition::wrap(ConditionKind::Null {
             table: self.table,
             column: self.column,
             negate: false,
-        }
+        })
     }
 
-    pub fn is_not_null(&self) -> Condition {
-        Condition::Null {
+    pub fn is_not_null(&self) -> Condition<M> {
+        Condition::wrap(ConditionKind::Null {
             table: self.table,
             column: self.column,
             negate: true,
-        }
+        })
     }
 
-    pub fn eq(&self, value: impl Into<String>) -> Condition {
-        Condition::Compare {
-            table: self.table,
-            column: self.column,
-            op: " = ",
-            value: Param::Text(value.into()),
-        }
+    pub fn eq(&self, value: impl Into<String>) -> Condition<M> {
+        self.compare(" = ", value.into())
     }
 
-    pub fn ne(&self, value: impl Into<String>) -> Condition {
-        Condition::Compare {
-            table: self.table,
-            column: self.column,
-            op: " <> ",
-            value: Param::Text(value.into()),
-        }
+    pub fn ne(&self, value: impl Into<String>) -> Condition<M> {
+        self.compare(" <> ", value.into())
     }
 
-    pub fn contains(&self, value: impl Into<String>) -> Condition {
-        Condition::Like {
+    fn compare(&self, op: &'static str, value: String) -> Condition<M> {
+        Condition::wrap(ConditionKind::Compare {
             table: self.table,
             column: self.column,
-            pattern: like_pattern(&value.into(), true, true),
+            op,
+            value: Param::Text(value),
+        })
+    }
+
+    pub fn contains(&self, value: impl Into<String>) -> Condition<M> {
+        self.like(value, true, true, false)
+    }
+
+    pub fn contains_insensitive(&self, value: impl Into<String>) -> Condition<M> {
+        self.like(value, true, true, true)
+    }
+
+    pub fn starts_with(&self, value: impl Into<String>) -> Condition<M> {
+        self.like(value, false, true, false)
+    }
+
+    pub fn starts_with_insensitive(&self, value: impl Into<String>) -> Condition<M> {
+        self.like(value, false, true, true)
+    }
+
+    pub fn ends_with(&self, value: impl Into<String>) -> Condition<M> {
+        self.like(value, true, false, false)
+    }
+
+    pub fn ends_with_insensitive(&self, value: impl Into<String>) -> Condition<M> {
+        self.like(value, true, false, true)
+    }
+
+    fn like(
+        &self,
+        value: impl Into<String>,
+        prefix: bool,
+        suffix: bool,
+        case_insensitive: bool,
+    ) -> Condition<M> {
+        Condition::wrap(ConditionKind::Like {
+            table: self.table,
+            column: self.column,
+            pattern: like_pattern(&value.into(), prefix, suffix),
             negate: false,
-            case_insensitive: false,
-        }
+            case_insensitive,
+        })
     }
 
-    pub fn contains_insensitive(&self, value: impl Into<String>) -> Condition {
-        Condition::Like {
-            table: self.table,
-            column: self.column,
-            pattern: like_pattern(&value.into(), true, true),
-            negate: false,
-            case_insensitive: true,
-        }
-    }
-
-    pub fn starts_with(&self, value: impl Into<String>) -> Condition {
-        Condition::Like {
-            table: self.table,
-            column: self.column,
-            pattern: like_pattern(&value.into(), false, true),
-            negate: false,
-            case_insensitive: false,
-        }
-    }
-
-    pub fn starts_with_insensitive(&self, value: impl Into<String>) -> Condition {
-        Condition::Like {
-            table: self.table,
-            column: self.column,
-            pattern: like_pattern(&value.into(), false, true),
-            negate: false,
-            case_insensitive: true,
-        }
-    }
-
-    pub fn ends_with(&self, value: impl Into<String>) -> Condition {
-        Condition::Like {
-            table: self.table,
-            column: self.column,
-            pattern: like_pattern(&value.into(), true, false),
-            negate: false,
-            case_insensitive: false,
-        }
-    }
-
-    pub fn ends_with_insensitive(&self, value: impl Into<String>) -> Condition {
-        Condition::Like {
-            table: self.table,
-            column: self.column,
-            pattern: like_pattern(&value.into(), true, false),
-            negate: false,
-            case_insensitive: true,
-        }
-    }
-
-    pub fn in_<I, V>(&self, values: I) -> Condition
+    pub fn in_<I, V>(&self, values: I) -> Condition<M>
     where
         I: IntoIterator<Item = V>,
         V: Into<String>,
     {
-        Condition::In {
+        Condition::wrap(ConditionKind::In {
             table: self.table,
             column: self.column,
             values: values
@@ -278,15 +244,15 @@ impl StringColumn {
                 .map(|value| Param::Text(value.into()))
                 .collect(),
             negate: false,
-        }
+        })
     }
 
-    pub fn not_in<I, V>(&self, values: I) -> Condition
+    pub fn not_in<I, V>(&self, values: I) -> Condition<M>
     where
         I: IntoIterator<Item = V>,
         V: Into<String>,
     {
-        Condition::In {
+        Condition::wrap(ConditionKind::In {
             table: self.table,
             column: self.column,
             values: values
@@ -294,7 +260,7 @@ impl StringColumn {
                 .map(|value| Param::Text(value.into()))
                 .collect(),
             negate: true,
-        }
+        })
     }
 }
 
@@ -316,18 +282,20 @@ fn like_pattern(value: &str, prefix: bool, suffix: bool) -> String {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Order {
+pub struct Order<M> {
     table: &'static str,
     column: &'static str,
     direction: SortOrder,
+    _marker: PhantomData<fn() -> M>,
 }
 
-impl Order {
+impl<M> Order<M> {
     pub fn new(table: &'static str, column: &'static str, direction: SortOrder) -> Self {
         Self {
             table,
             column,
             direction,
+            _marker: PhantomData,
         }
     }
 
@@ -352,55 +320,60 @@ pub enum RelationKind {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Relation {
-    pub target_table: &'static str,
-    pub target_column: &'static str,
-    pub parent_table: &'static str,
-    pub parent_column: &'static str,
+struct RelationData {
+    target_table: &'static str,
+    target_columns: &'static [&'static str],
+    parent_table: &'static str,
+    parent_columns: &'static [&'static str],
 }
 
-impl Relation {
+#[derive(Debug, Clone, Copy)]
+pub struct Relation<P, T> {
+    data: RelationData,
+    _marker: PhantomData<fn() -> (P, T)>,
+}
+
+impl<P, T> Relation<P, T> {
     pub fn new(
         target_table: &'static str,
-        target_column: &'static str,
+        target_columns: &'static [&'static str],
         parent_table: &'static str,
-        parent_column: &'static str,
+        parent_columns: &'static [&'static str],
     ) -> Self {
         Self {
-            target_table,
-            target_column,
-            parent_table,
-            parent_column,
+            data: RelationData {
+                target_table,
+                target_columns,
+                parent_table,
+                parent_columns,
+            },
+            _marker: PhantomData,
         }
     }
 
-    pub fn some(self, condition: Condition) -> Condition {
-        Condition::Relation {
-            relation: self,
-            kind: RelationKind::Some,
-            condition: Box::new(condition),
-        }
+    pub fn some(self, condition: Condition<T>) -> Condition<P> {
+        self.related(RelationKind::Some, condition)
     }
 
-    pub fn every(self, condition: Condition) -> Condition {
-        Condition::Relation {
-            relation: self,
-            kind: RelationKind::Every,
-            condition: Box::new(condition),
-        }
+    pub fn every(self, condition: Condition<T>) -> Condition<P> {
+        self.related(RelationKind::Every, condition)
     }
 
-    pub fn none(self, condition: Condition) -> Condition {
-        Condition::Relation {
-            relation: self,
-            kind: RelationKind::None,
-            condition: Box::new(condition),
-        }
+    pub fn none(self, condition: Condition<T>) -> Condition<P> {
+        self.related(RelationKind::None, condition)
+    }
+
+    fn related(self, kind: RelationKind, condition: Condition<T>) -> Condition<P> {
+        Condition::wrap(ConditionKind::Relation {
+            relation: self.data,
+            kind,
+            condition: Box::new(condition.kind),
+        })
     }
 }
 
 #[derive(Debug, Clone)]
-pub enum Condition {
+enum ConditionKind {
     Compare {
         table: &'static str,
         column: &'static str,
@@ -425,33 +398,51 @@ pub enum Condition {
         negate: bool,
         case_insensitive: bool,
     },
-    And(Vec<Condition>),
-    Or(Vec<Condition>),
-    Not(Box<Condition>),
+    And(Vec<ConditionKind>),
+    Or(Vec<ConditionKind>),
+    Not(Box<ConditionKind>),
     Relation {
-        relation: Relation,
+        relation: RelationData,
         kind: RelationKind,
-        condition: Box<Condition>,
+        condition: Box<ConditionKind>,
     },
-    Empty,
 }
 
-impl Condition {
-    pub fn and(self, other: Condition) -> Self {
-        Self::And(vec![self, other])
+/// A condition bound to the model it filters.
+#[derive(Debug, Clone)]
+pub struct Condition<M> {
+    kind: ConditionKind,
+    _marker: PhantomData<fn() -> M>,
+}
+
+impl<M> Condition<M> {
+    fn wrap(kind: ConditionKind) -> Self {
+        Self {
+            kind,
+            _marker: PhantomData,
+        }
     }
 
-    pub fn or(self, other: Condition) -> Self {
-        Self::Or(vec![self, other])
+    pub fn and(self, other: Condition<M>) -> Self {
+        Self::wrap(ConditionKind::And(vec![self.kind, other.kind]))
+    }
+
+    pub fn or(self, other: Condition<M>) -> Self {
+        Self::wrap(ConditionKind::Or(vec![self.kind, other.kind]))
     }
 
     pub fn negate(self) -> Self {
-        Self::Not(Box::new(self))
+        Self::wrap(ConditionKind::Not(Box::new(self.kind)))
     }
 
     pub fn push(&self, builder: &mut SqlBuilder) -> Result<bool, Error> {
+        self.kind.push(builder)
+    }
+}
+
+impl ConditionKind {
+    fn push(&self, builder: &mut SqlBuilder) -> Result<bool, Error> {
         match self {
-            Self::Empty => Ok(false),
             Self::Compare {
                 table,
                 column,
@@ -483,6 +474,25 @@ impl Condition {
                 builder.begin_condition();
                 if values.is_empty() {
                     builder.push(if *negate { "1 = 1" } else { "1 = 0" });
+                    return Ok(true);
+                }
+                if values.len() > 1_000 {
+                    builder.push("(");
+                    for (index, chunk) in values.chunks(1_000).enumerate() {
+                        if index > 0 {
+                            builder.push(if *negate { " AND " } else { " OR " });
+                        }
+                        builder.push_qualified(table, column);
+                        builder.push(if *negate { " NOT IN (" } else { " IN (" });
+                        for (position, value) in chunk.iter().enumerate() {
+                            if position > 0 {
+                                builder.push(", ");
+                            }
+                            builder.push_param(value.clone());
+                        }
+                        builder.push(")");
+                    }
+                    builder.push(")");
                     return Ok(true);
                 }
                 builder.push_qualified(table, column);
@@ -550,7 +560,7 @@ impl Condition {
 
 fn push_group(
     builder: &mut SqlBuilder,
-    conditions: &[Condition],
+    conditions: &[ConditionKind],
     separator: &str,
     negate: bool,
 ) -> Result<bool, Error> {
@@ -585,9 +595,9 @@ fn push_group(
 
 fn push_relation(
     builder: &mut SqlBuilder,
-    relation: &Relation,
+    relation: &RelationData,
     kind: RelationKind,
-    condition: &Condition,
+    condition: &ConditionKind,
 ) -> Result<bool, Error> {
     let mark = builder.checkpoint();
     builder.begin_condition();
@@ -596,12 +606,33 @@ fn push_relation(
     } else {
         "NOT EXISTS (SELECT 1 FROM "
     });
+    if relation.target_columns.is_empty()
+        || relation.target_columns.len() != relation.parent_columns.len()
+    {
+        return Err(Error::InvalidQuery(format!(
+            "relation between `{}` and `{}` has mismatched columns",
+            relation.parent_table, relation.target_table
+        )));
+    }
+    let alias = builder.open_alias(relation.target_table);
     builder.push_ident(relation.target_table);
+    builder.push(" AS ");
+    builder.push_ident(&alias);
     builder.push(" WHERE ");
     builder.begin_scope();
-    builder.push_qualified(relation.target_table, relation.target_column);
-    builder.push(" = ");
-    builder.push_qualified(relation.parent_table, relation.parent_column);
+    for (index, (target, parent)) in relation
+        .target_columns
+        .iter()
+        .zip(relation.parent_columns)
+        .enumerate()
+    {
+        if index > 0 {
+            builder.push(" AND ");
+        }
+        builder.push_qualified(&alias, target);
+        builder.push(" = ");
+        builder.push_qualified_raw(relation.parent_table, parent);
+    }
     builder.set_has_condition(true);
 
     let result = match kind {
@@ -632,35 +663,50 @@ fn push_relation(
                 true
             } else {
                 builder.restore(inner_mark);
+                builder.close_alias();
                 builder.restore(mark);
                 return Ok(false);
             }
         }
     };
+    builder.close_alias();
     builder.push(")");
     builder.set_has_condition(true);
     Ok(result)
 }
 
-pub fn and<const N: usize>(conditions: [Condition; N]) -> Condition {
-    Condition::And(conditions.into_iter().collect())
+pub fn and<M, const N: usize>(conditions: [Condition<M>; N]) -> Condition<M> {
+    Condition::wrap(ConditionKind::And(
+        conditions
+            .into_iter()
+            .map(|condition| condition.kind)
+            .collect(),
+    ))
 }
 
-pub fn or<const N: usize>(conditions: [Condition; N]) -> Condition {
-    Condition::Or(conditions.into_iter().collect())
+pub fn or<M, const N: usize>(conditions: [Condition<M>; N]) -> Condition<M> {
+    Condition::wrap(ConditionKind::Or(
+        conditions
+            .into_iter()
+            .map(|condition| condition.kind)
+            .collect(),
+    ))
 }
 
-pub fn not(condition: Condition) -> Condition {
-    Condition::Not(Box::new(condition))
+pub fn not<M>(condition: Condition<M>) -> Condition<M> {
+    Condition::wrap(ConditionKind::Not(Box::new(condition.kind)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    struct User;
+    struct Post;
+
     #[test]
     fn column_conditions_are_parameterized() {
-        let condition = StringColumn::new("User", "email").contains("50% off");
+        let condition = StringColumn::<User>::new("User", "email").contains("50% off");
         let mut builder = SqlBuilder::new(Dialect::Postgres);
         condition.push(&mut builder).unwrap();
         let (sql, params) = builder.finish();
@@ -671,10 +717,10 @@ mod tests {
     #[test]
     fn and_or_not_grouping() {
         let condition = and([
-            StringColumn::new("User", "email").ends_with("@example.com"),
+            StringColumn::<User>::new("User", "email").ends_with("@example.com"),
             or([
-                StringColumn::new("User", "name").eq("Alice"),
-                StringColumn::new("User", "name").eq("Bob"),
+                StringColumn::<User>::new("User", "name").eq("Alice"),
+                StringColumn::<User>::new("User", "name").eq("Bob"),
             ]),
         ]);
         let mut builder = SqlBuilder::new(Dialect::Postgres);
@@ -683,5 +729,15 @@ mod tests {
         assert!(sql.contains(" AND "));
         assert!(sql.contains(" OR "));
         assert!(sql.starts_with('('));
+    }
+
+    #[test]
+    fn relation_conditions_stay_on_their_model() {
+        let relation: Relation<User, Post> = Relation::new("Post", &["authorId"], "User", &["id"]);
+        let condition: Condition<User> =
+            relation.some(StringColumn::<Post>::new("Post", "title").eq("Hello"));
+        let mut builder = SqlBuilder::new(Dialect::Sqlite);
+        condition.push(&mut builder).unwrap();
+        assert!(builder.sql().contains("EXISTS"));
     }
 }

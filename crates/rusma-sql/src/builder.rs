@@ -4,9 +4,37 @@ use std::fmt;
 
 use crate::dialect::{Dialect, quote_ident};
 
+/// The SQL type a NULL parameter should be declared as.
+///
+/// PostgreSQL infers a parameter type from the bind, so a NULL sent as text
+/// cannot be assigned to an integer or timestamp column. Carrying the type
+/// keeps nullable updates working on PostgreSQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullType {
+    Bool,
+    I32,
+    I64,
+    F64,
+    Text,
+    Bytes,
+    DateTime,
+    Decimal,
+    Json,
+    Uuid,
+    ArrayText,
+    ArrayI32,
+    ArrayI64,
+    ArrayF64,
+    ArrayBool,
+    ArrayUuid,
+    ArrayDateTime,
+    ArrayDecimal,
+    ArrayJson,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Param {
-    Null,
+    Null(NullType),
     Bool(bool),
     I32(i32),
     I64(i64),
@@ -31,7 +59,7 @@ pub enum Param {
 impl fmt::Display for Param {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Param::Null => f.write_str("NULL"),
+            Param::Null(_) => f.write_str("NULL"),
             Param::Bool(value) => write!(f, "{value}"),
             Param::I32(value) => write!(f, "{value}"),
             Param::I64(value) => write!(f, "{value}"),
@@ -72,6 +100,8 @@ pub struct SqlBuilder {
     next_param: usize,
     has_condition: bool,
     saved_conditions: Vec<bool>,
+    aliases: Vec<(&'static str, String)>,
+    alias_counter: usize,
 }
 
 impl SqlBuilder {
@@ -83,6 +113,8 @@ impl SqlBuilder {
             next_param: 1,
             has_condition: false,
             saved_conditions: Vec::new(),
+            aliases: Vec::new(),
+            alias_counter: 0,
         }
     }
 
@@ -94,6 +126,8 @@ impl SqlBuilder {
             next_param: 1,
             has_condition: false,
             saved_conditions: Vec::new(),
+            aliases: Vec::new(),
+            alias_counter: 0,
         }
     }
 
@@ -110,9 +144,41 @@ impl SqlBuilder {
     }
 
     pub fn push_qualified(&mut self, table: &str, ident: &str) {
+        let effective = self
+            .aliases
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == table)
+            .map(|(_, alias)| alias.as_str())
+            .unwrap_or(table);
+        self.sql.push_str(&quote_ident(effective));
+        self.sql.push('.');
+        self.sql.push_str(&quote_ident(ident));
+    }
+
+    /// Write a qualified identifier without applying table aliases.
+    ///
+    /// Relation filters use this for the correlation to the outer row while
+    /// their inner condition refers to the aliased subquery table.
+    pub fn push_qualified_raw(&mut self, table: &str, ident: &str) {
         self.sql.push_str(&quote_ident(table));
         self.sql.push('.');
         self.sql.push_str(&quote_ident(ident));
+    }
+
+    /// Register an alias for `table` and return the generated name.
+    ///
+    /// Nested relation subqueries can target the same table, so every level
+    /// gets its own alias. Callers must call [`Self::close_alias`] when done.
+    pub fn open_alias(&mut self, table: &'static str) -> String {
+        let alias = format!("rusma_r{}", self.alias_counter);
+        self.alias_counter += 1;
+        self.aliases.push((table, alias.clone()));
+        alias
+    }
+
+    pub fn close_alias(&mut self) {
+        self.aliases.pop();
     }
 
     pub fn push_param(&mut self, param: Param) {

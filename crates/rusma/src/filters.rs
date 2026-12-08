@@ -122,6 +122,9 @@ fn push_cmp(builder: &mut SqlBuilder, column: &str, operator: &str, param: Param
     builder.push_param(param);
 }
 
+/// Keep `IN` lists below the database bind-parameter ceiling.
+const IN_CHUNK: usize = 1_000;
+
 fn push_in<T: IntoParam + Clone>(
     builder: &mut SqlBuilder,
     column: &str,
@@ -132,6 +135,25 @@ fn push_in<T: IntoParam + Clone>(
     if values.is_empty() {
         // Prisma semantics: `in: []` matches nothing, `notIn: []` matches all.
         builder.push(if negate { "1 = 1" } else { "1 = 0" });
+        return;
+    }
+    if values.len() > IN_CHUNK {
+        builder.push("(");
+        for (index, chunk) in values.chunks(IN_CHUNK).enumerate() {
+            if index > 0 {
+                builder.push(if negate { " AND " } else { " OR " });
+            }
+            builder.push_ident(column);
+            builder.push(if negate { " NOT IN (" } else { " IN (" });
+            for (position, value) in chunk.iter().enumerate() {
+                if position > 0 {
+                    builder.push(", ");
+                }
+                builder.push_param(value.clone().into_param());
+            }
+            builder.push(")");
+        }
+        builder.push(")");
         return;
     }
     builder.push_ident(column);

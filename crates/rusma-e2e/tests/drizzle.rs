@@ -27,6 +27,11 @@ async fn database() -> Client {
             "role" TEXT NOT NULL,
             UNIQUE ("user_id", "group_id")
         );
+        CREATE TABLE "Node" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "name" TEXT NOT NULL,
+            "parentId" INTEGER REFERENCES "Node"("id")
+        );
         "#,
     )
     .await
@@ -178,13 +183,67 @@ async fn relation_every_and_none() {
 }
 
 #[tokio::test]
+async fn self_relation_filters_correlate_the_inner_row() {
+    let db = database().await;
+    let root = db
+        .node()
+        .create(NodeCreateInput {
+            name: "root".into(),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("root");
+    let child = db
+        .node()
+        .create(NodeCreateInput {
+            name: "child".into(),
+            parent_id: Some(root.id),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("child");
+    db.node()
+        .create(NodeCreateInput {
+            name: "grandchild".into(),
+            parent_id: Some(child.id),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("grandchild");
+
+    let parents = db
+        .node()
+        .find_many()
+        .filter(node::children().some(node::name().eq("child")))
+        .exec()
+        .await
+        .expect("parents");
+    assert_eq!(parents.len(), 1);
+    assert_eq!(parents[0].id, root.id);
+
+    let childless = db
+        .node()
+        .find_many()
+        .filter(node::children().none(node::name().eq("child")))
+        .order_by(node::id().asc())
+        .exec()
+        .await
+        .expect("childless");
+    assert_eq!(childless.len(), 2);
+    assert_eq!(childless[0].id, child.id);
+}
+
+#[tokio::test]
 async fn empty_or_matches_nothing() {
     let db = database().await;
     seed(&db).await;
     let none = db
         .user()
         .find_many()
-        .filter(rusma::Condition::Or(Vec::new()))
+        .filter(rusma::or([]))
         .exec()
         .await
         .expect("empty or");

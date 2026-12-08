@@ -16,7 +16,7 @@ use sqlx::{Connection as _, Postgres, Sqlite};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use rusma_sql::{Dialect, Param, SqlBuilder};
+use rusma_sql::{Dialect, NullType, Param, SqlBuilder};
 
 use crate::error::Error;
 use crate::model::Model;
@@ -483,6 +483,11 @@ impl<'a> RawQuery<'a> {
 
 pub trait IntoParam {
     fn into_param(self) -> Param;
+
+    /// Null value carrying this type, used when binding `None`.
+    fn null_param() -> Param {
+        Param::Null(rusma_sql::NullType::Text)
+    }
 }
 
 impl IntoParam for Param {
@@ -492,34 +497,38 @@ impl IntoParam for Param {
 }
 
 macro_rules! impl_into_param {
-    ($ty:ty, $variant:ident) => {
+    ($ty:ty, $variant:ident, $null:ident) => {
         impl IntoParam for $ty {
             fn into_param(self) -> Param {
                 Param::$variant(self)
+            }
+
+            fn null_param() -> Param {
+                Param::Null(rusma_sql::NullType::$null)
             }
         }
     };
 }
 
-impl_into_param!(bool, Bool);
-impl_into_param!(i32, I32);
-impl_into_param!(i64, I64);
-impl_into_param!(f64, F64);
-impl_into_param!(String, Text);
-impl_into_param!(Vec<u8>, Bytes);
-impl_into_param!(DateTime<Utc>, DateTime);
-impl_into_param!(Decimal, Decimal);
-impl_into_param!(Value, Json);
-impl_into_param!(Uuid, Uuid);
-impl_into_param!(Vec<String>, ArrayText);
-impl_into_param!(Vec<i32>, ArrayI32);
-impl_into_param!(Vec<i64>, ArrayI64);
-impl_into_param!(Vec<f64>, ArrayF64);
-impl_into_param!(Vec<bool>, ArrayBool);
-impl_into_param!(Vec<Uuid>, ArrayUuid);
-impl_into_param!(Vec<DateTime<Utc>>, ArrayDateTime);
-impl_into_param!(Vec<Decimal>, ArrayDecimal);
-impl_into_param!(Vec<Value>, ArrayJson);
+impl_into_param!(bool, Bool, Bool);
+impl_into_param!(i32, I32, I32);
+impl_into_param!(i64, I64, I64);
+impl_into_param!(f64, F64, F64);
+impl_into_param!(String, Text, Text);
+impl_into_param!(Vec<u8>, Bytes, Bytes);
+impl_into_param!(DateTime<Utc>, DateTime, DateTime);
+impl_into_param!(Decimal, Decimal, Decimal);
+impl_into_param!(Value, Json, Json);
+impl_into_param!(Uuid, Uuid, Uuid);
+impl_into_param!(Vec<String>, ArrayText, ArrayText);
+impl_into_param!(Vec<i32>, ArrayI32, ArrayI32);
+impl_into_param!(Vec<i64>, ArrayI64, ArrayI64);
+impl_into_param!(Vec<f64>, ArrayF64, ArrayF64);
+impl_into_param!(Vec<bool>, ArrayBool, ArrayBool);
+impl_into_param!(Vec<Uuid>, ArrayUuid, ArrayUuid);
+impl_into_param!(Vec<DateTime<Utc>>, ArrayDateTime, ArrayDateTime);
+impl_into_param!(Vec<Decimal>, ArrayDecimal, ArrayDecimal);
+impl_into_param!(Vec<Value>, ArrayJson, ArrayJson);
 
 impl IntoParam for &str {
     fn into_param(self) -> Param {
@@ -531,8 +540,12 @@ impl<T: IntoParam> IntoParam for Option<T> {
     fn into_param(self) -> Param {
         match self {
             Some(value) => value.into_param(),
-            None => Param::Null,
+            None => T::null_param(),
         }
+    }
+
+    fn null_param() -> Param {
+        T::null_param()
     }
 }
 
@@ -553,7 +566,7 @@ fn bind_postgres_params<'q>(
 ) -> Query<'q, Postgres, PgArguments> {
     for param in params {
         query = match param {
-            Param::Null => query.bind(Option::<String>::None),
+            Param::Null(kind) => bind_postgres_null(query, kind),
             Param::Bool(value) => query.bind(value),
             Param::I32(value) => query.bind(value),
             Param::I64(value) => query.bind(value),
@@ -578,6 +591,33 @@ fn bind_postgres_params<'q>(
     query
 }
 
+fn bind_postgres_null<'q>(
+    query: Query<'q, Postgres, PgArguments>,
+    kind: NullType,
+) -> Query<'q, Postgres, PgArguments> {
+    match kind {
+        NullType::Bool => query.bind(Option::<bool>::None),
+        NullType::I32 => query.bind(Option::<i32>::None),
+        NullType::I64 => query.bind(Option::<i64>::None),
+        NullType::F64 => query.bind(Option::<f64>::None),
+        NullType::Text => query.bind(Option::<String>::None),
+        NullType::Bytes => query.bind(Option::<Vec<u8>>::None),
+        NullType::DateTime => query.bind(Option::<DateTime<Utc>>::None),
+        NullType::Decimal => query.bind(Option::<Decimal>::None),
+        NullType::Json => query.bind(Option::<Value>::None),
+        NullType::Uuid => query.bind(Option::<Uuid>::None),
+        NullType::ArrayText => query.bind(Option::<Vec<String>>::None),
+        NullType::ArrayI32 => query.bind(Option::<Vec<i32>>::None),
+        NullType::ArrayI64 => query.bind(Option::<Vec<i64>>::None),
+        NullType::ArrayF64 => query.bind(Option::<Vec<f64>>::None),
+        NullType::ArrayBool => query.bind(Option::<Vec<bool>>::None),
+        NullType::ArrayUuid => query.bind(Option::<Vec<Uuid>>::None),
+        NullType::ArrayDateTime => query.bind(Option::<Vec<DateTime<Utc>>>::None),
+        NullType::ArrayDecimal => query.bind(Option::<Vec<Decimal>>::None),
+        NullType::ArrayJson => query.bind(Option::<Vec<Value>>::None),
+    }
+}
+
 fn bind_sqlite<'q>(
     sql: &'q str,
     params: Vec<Param>,
@@ -598,7 +638,7 @@ fn bind_sqlite_params<'q>(
 ) -> Query<'q, Sqlite, sqlx::sqlite::SqliteArguments> {
     for param in params {
         query = match param {
-            Param::Null => query.bind(Option::<String>::None),
+            Param::Null(_) => query.bind(Option::<String>::None),
             Param::Bool(value) => query.bind(value),
             Param::I32(value) => query.bind(value),
             Param::I64(value) => query.bind(value),
@@ -608,7 +648,7 @@ fn bind_sqlite_params<'q>(
             Param::DateTime(value) => query.bind(value),
             Param::Decimal(value) => query.bind(value.to_string()),
             Param::Json(value) => query.bind(value.to_string()),
-            Param::Uuid(value) => query.bind(value),
+            Param::Uuid(value) => query.bind(value.to_string()),
             Param::ArrayText(_)
             | Param::ArrayI32(_)
             | Param::ArrayI64(_)

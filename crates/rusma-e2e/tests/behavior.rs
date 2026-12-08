@@ -80,8 +80,12 @@ async fn invalid_write_inputs_fail_before_sql() {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::InvalidQuery(_)), "{error:?}");
+}
 
-    let error = db
+#[tokio::test]
+async fn create_many_fills_defaults_for_omitted_optional_fields() {
+    let db = database().await;
+    let created = db
         .user()
         .create_many(vec![
             UserCreateInput {
@@ -96,9 +100,54 @@ async fn invalid_write_inputs_fail_before_sql() {
         ])
         .exec()
         .await
-        .unwrap_err();
-    assert!(matches!(error, Error::InvalidQuery(_)), "{error:?}");
-    assert_eq!(db.user().count().exec().await.unwrap(), 1);
+        .expect("create_many");
+    assert_eq!(created, 2);
+    let second = db
+        .user()
+        .find_unique(UserWhereUniqueInput::email("second@example.com"))
+        .exec()
+        .await
+        .unwrap()
+        .expect("second");
+    assert!(second.name.is_none());
+}
+
+#[tokio::test]
+async fn create_many_splits_large_batches() {
+    let db = database().await;
+    let rows = (0..1200)
+        .map(|index| UserCreateInput {
+            email: format!("bulk{index}@example.com"),
+            ..Default::default()
+        })
+        .collect();
+    let created = db.user().create_many(rows).exec().await.expect("bulk");
+    assert_eq!(created, 1200);
+    assert_eq!(db.user().count().exec().await.unwrap(), 1200);
+
+    let found = db
+        .user()
+        .find_many()
+        .filter(user::id().in_(1..=1200))
+        .exec()
+        .await
+        .expect("large in list");
+    assert_eq!(found.len(), 1200);
+
+    let found = db
+        .user()
+        .find_many()
+        .where_(UserWhereInput {
+            id: Some(rusma::ScalarFilter {
+                in_: Some((1..=1200).collect()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("large typed in list");
+    assert_eq!(found.len(), 1200);
 }
 
 #[tokio::test]

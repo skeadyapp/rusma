@@ -402,18 +402,32 @@ fn gen_column_module(out: &mut String, model: &Model, schema: &Schema) -> Result
             );
             let _ = writeln!(out, "    pub struct {relation_type};");
             let _ = writeln!(out, "    impl {relation_type} {{");
+            let target_columns = plan
+                .keys
+                .iter()
+                .map(|key| format!("{:?}", key.target_column))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let parent_columns = plan
+                .keys
+                .iter()
+                .map(|key| format!("{:?}", key.parent_column))
+                .collect::<Vec<_>>()
+                .join(", ");
             let _ = writeln!(
                 out,
-                "        fn relation() -> rusma::Relation {{ rusma::Relation::new({:?}, {:?}, {:?}, {:?}) }}",
+                "        fn relation() -> rusma::Relation<{}, {}> {{ rusma::Relation::new({:?}, &[{target_columns}], {:?}, &[{parent_columns}]) }}",
+                type_ident(&model.name),
+                type_ident(&plan.target_name),
                 plan.target_table,
-                plan.target_key_column,
-                model.db_name(),
-                plan.parent_key_column
+                model.db_name()
             );
             for kind in ["some", "every", "none"] {
                 let _ = writeln!(
                     out,
-                    "        pub fn {kind}(self, condition: rusma::Condition) -> rusma::Condition {{ Self::relation().{kind}(condition) }}"
+                    "        pub fn {kind}(self, condition: rusma::Condition<{}>) -> rusma::Condition<{}> {{ Self::relation().{kind}(condition) }}",
+                    type_ident(&plan.target_name),
+                    type_ident(&model.name)
                 );
             }
             out.push_str("    }\n");
@@ -426,32 +440,27 @@ fn gen_column_module(out: &mut String, model: &Model, schema: &Schema) -> Result
             continue;
         }
         let ty = scalar_type(field, schema);
+        let model_type = type_ident(&model.name);
         let return_type = if is_enum(field, schema) {
-            format!("rusma::Column<{ty}>")
+            format!("rusma::Column<{model_type}, {ty}>")
         } else if field.ty.base == "String" && is_uuid(field) {
-            "rusma::UuidColumn".to_string()
+            format!("rusma::UuidColumn<{model_type}>")
         } else {
             match field.ty.base.as_str() {
-                "String" => "rusma::StringColumn".to_string(),
-                "Boolean" => "rusma::BoolColumn".to_string(),
-                "Int" => "rusma::IntColumn".to_string(),
-                "BigInt" => "rusma::BigIntColumn".to_string(),
-                "Float" => "rusma::FloatColumn".to_string(),
-                "Decimal" => "rusma::DecimalColumn".to_string(),
-                "DateTime" => "rusma::DateTimeColumn".to_string(),
-                "Json" => "rusma::JsonColumn".to_string(),
-                "Bytes" => "rusma::BytesColumn".to_string(),
-                "Uuid" => "rusma::UuidColumn".to_string(),
-                other => format!("rusma::Column<{other}>"),
+                "String" => format!("rusma::StringColumn<{model_type}>"),
+                "Boolean" => format!("rusma::BoolColumn<{model_type}>"),
+                "Int" => format!("rusma::IntColumn<{model_type}>"),
+                "BigInt" => format!("rusma::BigIntColumn<{model_type}>"),
+                "Float" => format!("rusma::FloatColumn<{model_type}>"),
+                "Decimal" => format!("rusma::DecimalColumn<{model_type}>"),
+                "DateTime" => format!("rusma::DateTimeColumn<{model_type}>"),
+                "Json" => format!("rusma::JsonColumn<{model_type}>"),
+                "Bytes" => format!("rusma::BytesColumn<{model_type}>"),
+                "Uuid" => format!("rusma::UuidColumn<{model_type}>"),
+                other => format!("rusma::Column<{model_type}, {other}>"),
             }
         };
-        let constructor = if is_enum(field, schema) {
-            format!("rusma::Column::<{ty}>::new")
-        } else if field.ty.base == "String" && !is_uuid(field) {
-            "rusma::StringColumn::new".to_string()
-        } else {
-            format!("{return_type}::new")
-        };
+        let constructor = format!("<{return_type}>::new");
         let _ = writeln!(
             out,
             "    pub fn {function}() -> {return_type} {{ {constructor}({table:?}, {column:?}) }}"
@@ -625,69 +634,89 @@ fn gen_load_includes(out: &mut String, model: &Model, schema: &Schema) -> Result
     Ok(())
 }
 
+struct RelationKey {
+    parent_field: String,
+    parent_column: String,
+    parent_type: String,
+    parent_optional: bool,
+    target_field: String,
+    target_column: String,
+    filter_type: String,
+    target_optional: bool,
+}
+
 struct RelationPlan {
     target_name: String,
     target_table: String,
     target_delegate: String,
     target_where: String,
-    target_filter_field: String,
-    target_key_field: String,
-    target_key_column: String,
-    parent_key_field: String,
-    parent_key_column: String,
     relation_field: String,
     list: bool,
-    filter_type: String,
-    parent_key_type: String,
+    keys: Vec<RelationKey>,
 }
 
 fn relation_plan(model: &Model, field: &Field, schema: &Schema) -> Result<RelationPlan, String> {
     let target = schema
         .model(&field.ty.base)
         .ok_or_else(|| format!("unknown relation target `{}`", field.ty.base))?;
-    let (parent_key, target_key) = if let Some(attribute) = field.attribute("relation") {
-        let fields = relation_names(attribute, "fields");
-        let references = relation_names(attribute, "references");
-        match (fields, references) {
-            (Some(fields), Some(references)) if !fields.is_empty() && !references.is_empty() => {
-                (fields[0].clone(), references[0].clone())
-            }
-            _ => find_back_relation(model, target, field)?,
-        }
-    } else {
-        find_back_relation(model, target, field)?
-    };
-    let parent_field = model
-        .field(&parent_key)
-        .ok_or_else(|| format!("relation key `{parent_key}` is missing on `{}`", model.name))?;
-    let target_field = target.field(&target_key).ok_or_else(|| {
-        format!(
-            "relation key `{target_key}` is missing on `{}`",
-            target.name
-        )
-    })?;
+    let pairs = relation_pairs(model, target, field)?;
+    let mut keys = Vec::with_capacity(pairs.len());
+    for (parent_key, target_key) in pairs {
+        let parent_field = model
+            .field(&parent_key)
+            .ok_or_else(|| format!("relation key `{parent_key}` is missing on `{}`", model.name))?;
+        let target_field = target.field(&target_key).ok_or_else(|| {
+            format!(
+                "relation key `{target_key}` is missing on `{}`",
+                target.name
+            )
+        })?;
+        keys.push(RelationKey {
+            parent_field: field_ident(&parent_key),
+            parent_column: parent_field.db_name().to_string(),
+            parent_type: scalar_type(parent_field, schema),
+            parent_optional: parent_field.is_optional(),
+            target_field: field_ident(&target_key),
+            target_column: target_field.db_name().to_string(),
+            filter_type: filter_type(target_field, schema),
+            target_optional: target_field.is_optional(),
+        });
+    }
     Ok(RelationPlan {
         target_name: target.name.clone(),
         target_table: target.db_name().to_string(),
         target_delegate: field_ident(&to_snake_case(&target.name)),
         target_where: format!("{}WhereInput", type_ident(&target.name)),
-        target_filter_field: field_ident(&target_key),
-        target_key_field: field_ident(&target_key),
-        target_key_column: target_field.db_name().to_string(),
-        parent_key_field: field_ident(&parent_key),
-        parent_key_column: parent_field.db_name().to_string(),
         relation_field: field_ident(&field.name),
         list: field.is_list(),
-        filter_type: filter_type(target_field, schema),
-        parent_key_type: scalar_type(parent_field, schema),
+        keys,
     })
+}
+
+/// Return `(parent field, target field)` pairs for both sides of a relation.
+fn relation_pairs(
+    model: &Model,
+    target: &Model,
+    field: &Field,
+) -> Result<Vec<(String, String)>, String> {
+    if let Some(attribute) = field.attribute("relation") {
+        let fields = relation_names(attribute, "fields");
+        let references = relation_names(attribute, "references");
+        if let (Some(fields), Some(references)) = (fields, references)
+            && !fields.is_empty()
+            && fields.len() == references.len()
+        {
+            return Ok(fields.into_iter().zip(references).collect());
+        }
+    }
+    find_back_relation(model, target, field)
 }
 
 fn find_back_relation(
     model: &Model,
     target: &Model,
     field: &Field,
-) -> Result<(String, String), String> {
+) -> Result<Vec<(String, String)>, String> {
     for candidate in &target.fields {
         if candidate.ty.base != model.name {
             continue;
@@ -697,10 +726,10 @@ fn find_back_relation(
             let references = relation_names(attribute, "references");
             if let (Some(fields), Some(references)) = (fields, references)
                 && !fields.is_empty()
-                && !references.is_empty()
+                && fields.len() == references.len()
             {
                 // fields live on the target, references on this model.
-                return Ok((references[0].clone(), fields[0].clone()));
+                return Ok(references.into_iter().zip(fields).collect());
             }
         }
     }
@@ -725,49 +754,56 @@ fn relation_names(attribute: &Attribute, name: &str) -> Option<Vec<String>> {
     }
 }
 
-fn gen_include_block(
-    out: &mut String,
-    model: &Model,
-    field: &Field,
-    schema: &Schema,
-) -> Result<(), String> {
-    let plan = relation_plan(model, field, schema)?;
-    let _ = writeln!(out, "            if include.{} {{", plan.relation_field);
-    let _ = writeln!(
-        out,
-        "                let ids: Vec<{}> = rows.iter().map(|row| row.{}.clone()).collect();",
-        plan.parent_key_type, plan.parent_key_field
-    );
-    let filter = if plan.filter_type == "rusma::StringFilter" {
-        "rusma::StringFilter { in_: Some(ids), ..Default::default() }".to_string()
+fn equality_filter(filter_type: &str, value: String) -> String {
+    let path = if filter_type.contains('<') {
+        filter_type.replacen('<', "::<", 1)
     } else {
-        let path = if plan.filter_type.contains('<') {
-            plan.filter_type.replacen('<', "::<", 1)
-        } else {
-            plan.filter_type.clone()
-        };
-        format!("{path} {{ in_: Some(ids), ..Default::default() }}")
+        filter_type.to_string()
     };
-    let _ = writeln!(out, "                if !ids.is_empty() {{");
-    let _ = writeln!(
-        out,
-        "                    let related = db.{}().find_many().where_({} {{ {}: Some({}), ..Default::default() }}).exec().await?;",
-        plan.target_delegate, plan.target_where, plan.target_filter_field, filter
-    );
+    format!("{path} {{ equals: {value}, ..Default::default() }}")
+}
+
+fn match_predicate(key: &RelationKey) -> String {
+    match (key.target_optional, key.parent_optional) {
+        (true, false) => format!(
+            "item.{}.as_ref() == Some(&row.{})",
+            key.target_field, key.parent_field
+        ),
+        (false, true) => format!(
+            "row.{}.as_ref() == Some(&item.{})",
+            key.parent_field, key.target_field
+        ),
+        (true, true) => format!(
+            "item.{} == row.{} && item.{}.is_some()",
+            key.target_field, key.parent_field, key.target_field
+        ),
+        (false, false) => format!("item.{} == row.{}", key.target_field, key.parent_field),
+    }
+}
+
+fn gen_include_assign(out: &mut String, plan: &RelationPlan) {
+    let predicate = plan
+        .keys
+        .iter()
+        .map(match_predicate)
+        .collect::<Vec<_>>()
+        .join(" && ");
     if plan.list {
         let _ = writeln!(
             out,
-            "                    for row in rows.iter_mut() {{ row.{}.replace(related.iter().filter(|item| item.{} == row.{}).cloned().collect()); }}",
-            plan.relation_field, plan.target_key_field, plan.parent_key_field
+            "                    for row in rows.iter_mut() {{ row.{}.replace(related.iter().filter(|item| {predicate}).cloned().collect()); }}",
+            plan.relation_field
         );
     } else {
         let _ = writeln!(
             out,
-            "                    for row in rows.iter_mut() {{ row.{} = related.iter().find(|item| item.{} == row.{}).cloned().map(Box::new); }}",
-            plan.relation_field, plan.target_key_field, plan.parent_key_field
+            "                    for row in rows.iter_mut() {{ row.{} = related.iter().find(|item| {predicate}).cloned().map(Box::new); }}",
+            plan.relation_field
         );
     }
-    let _ = writeln!(out, "                }} else {{");
+}
+
+fn gen_include_empty(out: &mut String, plan: &RelationPlan) {
     if plan.list {
         let _ = writeln!(
             out,
@@ -781,9 +817,93 @@ fn gen_include_block(
             plan.relation_field
         );
     }
-    let _ = writeln!(out, "                }}");
+}
+
+fn gen_include_block(
+    out: &mut String,
+    model: &Model,
+    field: &Field,
+    schema: &Schema,
+) -> Result<(), String> {
+    let plan = relation_plan(model, field, schema)?;
+    let target_where = &plan.target_where;
+    let _ = writeln!(out, "            if include.{} {{", plan.relation_field);
+
+    if plan.keys.len() == 1 {
+        let key = &plan.keys[0];
+        let ids = if key.parent_optional {
+            format!(
+                "rows.iter().filter_map(|row| row.{}.clone()).collect()",
+                key.parent_field
+            )
+        } else {
+            format!(
+                "rows.iter().map(|row| row.{}.clone()).collect()",
+                key.parent_field
+            )
+        };
+        let _ = writeln!(
+            out,
+            "                let ids: Vec<{}> = {ids};",
+            key.parent_type
+        );
+        let filter = if key.filter_type == "rusma::StringFilter" {
+            "rusma::StringFilter { in_: Some(ids), ..Default::default() }".to_string()
+        } else {
+            let path = if key.filter_type.contains('<') {
+                key.filter_type.replacen('<', "::<", 1)
+            } else {
+                key.filter_type.clone()
+            };
+            format!("{path} {{ in_: Some(ids), ..Default::default() }}")
+        };
+        let _ = writeln!(out, "                if !ids.is_empty() {{");
+        let _ = writeln!(
+            out,
+            "                    let related = db.{}().find_many().where_({target_where} {{ {}: Some({filter}), ..Default::default() }}).exec().await?;",
+            plan.target_delegate, key.target_field
+        );
+        gen_include_assign(out, &plan);
+        let _ = writeln!(out, "                }} else {{");
+        gen_include_empty(out, &plan);
+        let _ = writeln!(out, "                }}");
+    } else {
+        let _ = writeln!(
+            out,
+            "                let mut clauses: Vec<{target_where}> = Vec::new();"
+        );
+        let _ = writeln!(out, "                for row in rows.iter() {{");
+        let _ = writeln!(
+            out,
+            "                    let mut clause = {target_where}::default();"
+        );
+        for key in &plan.keys {
+            let value = if key.parent_optional {
+                format!("row.{}.clone()", key.parent_field)
+            } else {
+                format!("Some(row.{}.clone())", key.parent_field)
+            };
+            let _ = writeln!(
+                out,
+                "                    clause.{} = Some({});",
+                key.target_field,
+                equality_filter(&key.filter_type, value)
+            );
+        }
+        let _ = writeln!(out, "                    clauses.push(clause);");
+        let _ = writeln!(out, "                }}");
+        let _ = writeln!(out, "                if !clauses.is_empty() {{");
+        let _ = writeln!(
+            out,
+            "                    let related = db.{}().find_many().where_({target_where} {{ or: Some(clauses), ..Default::default() }}).exec().await?;",
+            plan.target_delegate
+        );
+        gen_include_assign(out, &plan);
+        let _ = writeln!(out, "                }} else {{");
+        gen_include_empty(out, &plan);
+        let _ = writeln!(out, "                }}");
+    }
     let _ = writeln!(out, "            }}");
-    let _ = plan.target_name;
     Ok(())
 }
 
@@ -880,67 +1000,68 @@ fn gen_list_relation_filter(out: &mut String, model: &Model, field: &Field, plan
         target_type
     );
     out.push_str("    let mut any = false;\n");
+
+    // Correlate the aliased child table with the outer row on every key.
+    let mut correlation = String::new();
+    for (index, key) in plan.keys.iter().enumerate() {
+        if index > 0 {
+            correlation.push_str("        builder.push(\" AND \");\n");
+        }
+        let _ = writeln!(
+            correlation,
+            "        builder.push_qualified(&alias, {:?});",
+            key.target_column
+        );
+        correlation.push_str("        builder.push(\" = \");\n");
+        let _ = writeln!(
+            correlation,
+            "        builder.push_qualified_raw({parent_table}, {:?});",
+            key.parent_column
+        );
+    }
+
     // some
     out.push_str("    if let Some(condition) = &filter.some {\n");
     out.push_str("        builder.begin_condition();\n");
-    let _ = writeln!(out, "        builder.push(\"EXISTS (SELECT 1 FROM \");");
+    out.push_str("        builder.push(\"EXISTS (SELECT 1 FROM \");\n");
+    let _ = writeln!(out, "        let alias = builder.open_alias({fk_table});");
     let _ = writeln!(out, "        builder.push_ident({fk_table});");
+    out.push_str("        builder.push(\" AS \");\n        builder.push_ident(&alias);\n");
     out.push_str("        builder.push(\" WHERE \");\n        builder.begin_scope();\n");
-    let _ = writeln!(
-        out,
-        "        builder.push_qualified({fk_table}, {:?});",
-        plan.target_key_column
-    );
-    out.push_str("        builder.push(\" = \");\n");
-    let _ = writeln!(
-        out,
-        "        builder.push_qualified({parent_table}, {:?});",
-        plan.parent_key_column
-    );
+    out.push_str(&correlation);
     out.push_str("        builder.set_has_condition(true);\n");
     out.push_str("        rusma::WhereInput::push(condition.as_ref(), builder)?;\n");
+    out.push_str("        builder.close_alias();\n");
     out.push_str("        builder.push(\")\");\n        builder.set_has_condition(true);\n        any = true;\n    }\n");
+
     // none
     out.push_str("    if let Some(condition) = &filter.none {\n");
     out.push_str("        builder.begin_condition();\n");
     out.push_str("        builder.push(\"NOT EXISTS (SELECT 1 FROM \");\n");
+    let _ = writeln!(out, "        let alias = builder.open_alias({fk_table});");
     let _ = writeln!(out, "        builder.push_ident({fk_table});");
+    out.push_str("        builder.push(\" AS \");\n        builder.push_ident(&alias);\n");
     out.push_str("        builder.push(\" WHERE \");\n        builder.begin_scope();\n");
-    let _ = writeln!(
-        out,
-        "        builder.push_qualified({fk_table}, {:?});",
-        plan.target_key_column
-    );
-    out.push_str("        builder.push(\" = \");\n");
-    let _ = writeln!(
-        out,
-        "        builder.push_qualified({parent_table}, {:?});",
-        plan.parent_key_column
-    );
+    out.push_str(&correlation);
     out.push_str("        builder.set_has_condition(true);\n        let mark = builder.checkpoint();\n        builder.push(\" AND (\");\n        builder.begin_scope();\n");
     out.push_str("        let pushed = rusma::WhereInput::push(condition.as_ref(), builder)?;\n");
     out.push_str("        if pushed { builder.push(\")\"); } else { builder.restore(mark); }\n");
+    out.push_str("        builder.close_alias();\n");
     out.push_str("        builder.push(\")\");\n        builder.set_has_condition(true);\n        any = true;\n    }\n");
+
     // every
     out.push_str("    if let Some(condition) = &filter.every {\n");
     out.push_str("        let mark = builder.checkpoint();\n");
     out.push_str("        builder.begin_condition();\n");
     out.push_str("        builder.push(\"NOT EXISTS (SELECT 1 FROM \");\n");
+    let _ = writeln!(out, "        let alias = builder.open_alias({fk_table});");
     let _ = writeln!(out, "        builder.push_ident({fk_table});");
+    out.push_str("        builder.push(\" AS \");\n        builder.push_ident(&alias);\n");
     out.push_str("        builder.push(\" WHERE \");\n        builder.begin_scope();\n");
-    let _ = writeln!(
-        out,
-        "        builder.push_qualified({fk_table}, {:?});",
-        plan.target_key_column
-    );
-    out.push_str("        builder.push(\" = \");\n");
-    let _ = writeln!(
-        out,
-        "        builder.push_qualified({parent_table}, {:?});",
-        plan.parent_key_column
-    );
+    out.push_str(&correlation);
     out.push_str("        builder.set_has_condition(true);\n        builder.push(\" AND NOT (\");\n        builder.begin_scope();\n");
     out.push_str("        let pushed = rusma::WhereInput::push(condition.as_ref(), builder)?;\n");
+    out.push_str("        builder.close_alias();\n");
     out.push_str("        if pushed {\n            builder.push(\"))\");\n            builder.set_has_condition(true);\n            any = true;\n        } else {\n            builder.restore(mark);\n        }\n    }\n");
     out.push_str("    Ok(any)\n}\n\n");
 }
@@ -1204,7 +1325,7 @@ fn gen_order_input(out: &mut String, model: &Model, schema: &Schema) -> Result<(
     out.push_str("}\n\n");
     let _ = writeln!(
         out,
-        "impl From<rusma::Order> for {name}OrderByInput {{\n    fn from(order: rusma::Order) -> Self {{\n        Self {{ column: order.column(), direction: order.direction() }}\n    }}\n}}\n"
+        "impl From<rusma::Order<{name}>> for {name}OrderByInput {{\n    fn from(order: rusma::Order<{name}>) -> Self {{\n        Self {{ column: order.column(), direction: order.direction() }}\n    }}\n}}\n"
     );
     let _ = writeln!(out, "impl rusma::OrderBy for {name}OrderByInput {{");
     out.push_str(
@@ -1373,9 +1494,10 @@ fn gen_update_input(out: &mut String, model: &Model, schema: &Schema) {
                 column
             );
         } else if field.is_optional() {
+            let cy = value_type(field, schema);
             let _ = writeln!(
                 out,
-                "        if let Some(value) = &self.{field_name} {{\n            values.push(({:?}, match value {{ Some(value) => {}, None => rusma::Param::Null }}));\n        }}",
+                "        if let Some(value) = &self.{field_name} {{\n            values.push(({:?}, match value {{ Some(value) => {}, None => <{cy} as rusma::IntoParam>::null_param() }}));\n        }}",
                 column,
                 param_expr(field, schema, "value")
             );

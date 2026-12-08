@@ -49,3 +49,28 @@ model UniqueThing {
   @@unique([a, b])
   @@unique([a, b, c])
 }
+
+model Node {
+  id       Int    @id @default(autoincrement())
+  name     String
+  parentId Int?
+  parent   Node?  @relation("Tree", fields: [parentId], references: [id])
+  children Node[] @relation("Tree")
+}
+
+model TenantUser {
+  tenantId String
+  id       Int
+  name     String
+  roles    Role[]
+
+  @@id([tenantId, id])
+}
+
+model Role {
+  id       Int        @id @default(autoincrement())
+  tenantId String
+  userId   Int
+  name     String
+  user     TenantUser @relation(fields: [tenantId, userId], references: [tenantId, id])
+}
