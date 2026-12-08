@@ -125,8 +125,18 @@ fn cmd_init(args: &[String]) -> i32 {
     0
 }
 
+fn load_config() -> Result<Config, i32> {
+    Config::load(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))).map_err(|error| {
+        eprintln!("{error}");
+        2
+    })
+}
+
 fn cmd_generate(args: &[String]) -> i32 {
-    let config = Config::load(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
     let schema_path = config.schema_path(value_arg(args, "--schema").as_deref());
     let schema = match load_schema(&schema_path) {
         Ok(schema) => schema,
@@ -147,10 +157,22 @@ fn cmd_generate(args: &[String]) -> i32 {
         eprintln!("cannot create {}: {error}", out.display());
         return 2;
     }
-    for (name, content) in files {
+    let mut staged = Vec::with_capacity(files.len());
+    for (name, content) in &files {
         let path = out.join(name);
-        if let Err(error) = fs::write(&path, content) {
-            eprintln!("cannot write {}: {error}", path.display());
+        let temp = path.with_extension("rs.tmp");
+        if let Err(error) = fs::write(&temp, content) {
+            for (temp, _) in &staged {
+                let _ = fs::remove_file(temp);
+            }
+            eprintln!("cannot write {}: {error}", temp.display());
+            return 2;
+        }
+        staged.push((temp, path));
+    }
+    for (temp, path) in staged {
+        if let Err(error) = fs::rename(&temp, &path) {
+            eprintln!("cannot replace {}: {error}", path.display());
             return 2;
         }
         println!("wrote {}", path.display());
@@ -159,7 +181,10 @@ fn cmd_generate(args: &[String]) -> i32 {
 }
 
 fn cmd_fmt(args: &[String]) -> i32 {
-    let config = Config::load(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
     let path = config.schema_path(value_arg(args, "--schema").as_deref());
     let check = has_flag(args, "--check");
     let files = if path.is_dir() {
@@ -215,7 +240,10 @@ fn cmd_fmt(args: &[String]) -> i32 {
 }
 
 fn cmd_check(args: &[String]) -> i32 {
-    let config = Config::load(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
     let path = config.schema_path(value_arg(args, "--schema").as_deref());
     let source = match fs::read_to_string(&path) {
         Ok(source) => source,
@@ -272,7 +300,10 @@ fn cmd_migrate(args: &[String]) -> i32 {
         return 2;
     };
     let rest = &args[1..];
-    let config = Config::load(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
     let schema_path = config.schema_path(value_arg(rest, "--schema").as_deref());
     let url = value_arg(rest, "--database-url").or_else(|| config.url.clone());
     let Some(url) = url else {
@@ -291,7 +322,7 @@ fn cmd_migrate(args: &[String]) -> i32 {
             "dev" => migrate_dev(&config, &schema_path, &url, rest).await,
             "deploy" => migrate_deploy(&config, &url).await,
             "status" => migrate_status(&config, &url).await,
-            "reset" => migrate_reset(&url, rest).await,
+            "reset" => migrate_reset(&config, &url, rest).await,
             other => {
                 eprintln!("unknown migrate subcommand `{other}`");
                 2
@@ -306,7 +337,7 @@ async fn migrate_dev(config: &Config, schema_path: &Path, url: &str, args: &[Str
         Err(code) => return code,
     };
     let provider = schema.provider().unwrap_or(Provider::Sqlite);
-    let client = match rusma::Client::connect(url).await {
+    let client = match rusma::Client::connect_with(url, config.client_options()).await {
         Ok(client) => client,
         Err(error) => {
             eprintln!("cannot connect: {error}");
@@ -355,7 +386,7 @@ async fn migrate_dev(config: &Config, schema_path: &Path, url: &str, args: &[Str
 }
 
 async fn migrate_deploy(config: &Config, url: &str) -> i32 {
-    let client = match rusma::Client::connect(url).await {
+    let client = match rusma::Client::connect_with(url, config.client_options()).await {
         Ok(client) => client,
         Err(error) => {
             eprintln!("cannot connect: {error}");
@@ -405,7 +436,7 @@ async fn migrate_deploy(config: &Config, url: &str) -> i32 {
 }
 
 async fn migrate_status(config: &Config, url: &str) -> i32 {
-    let client = match rusma::Client::connect(url).await {
+    let client = match rusma::Client::connect_with(url, config.client_options()).await {
         Ok(client) => client,
         Err(error) => {
             eprintln!("cannot connect: {error}");
@@ -430,12 +461,12 @@ async fn migrate_status(config: &Config, url: &str) -> i32 {
     0
 }
 
-async fn migrate_reset(url: &str, args: &[String]) -> i32 {
+async fn migrate_reset(config: &Config, url: &str, args: &[String]) -> i32 {
     if !has_flag(args, "--yes") {
         eprintln!("refusing to drop tables without --yes");
         return 2;
     }
-    let client = match rusma::Client::connect(url).await {
+    let client = match rusma::Client::connect_with(url, config.client_options()).await {
         Ok(client) => client,
         Err(error) => {
             eprintln!("cannot connect: {error}");
@@ -495,7 +526,10 @@ fn cmd_db(args: &[String]) -> i32 {
         return 2;
     };
     let rest = &args[1..];
-    let config = Config::load(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
     let schema_path = config.schema_path(value_arg(rest, "--schema").as_deref());
     let url = value_arg(rest, "--database-url").or_else(|| config.url.clone());
     let Some(url) = url else {
@@ -511,8 +545,8 @@ fn cmd_db(args: &[String]) -> i32 {
     };
     runtime.block_on(async {
         match subcommand {
-            "push" => db_push(&schema_path, &url).await,
-            "pull" => db_pull(&schema_path, &url).await,
+            "push" => db_push(&config, &schema_path, &url).await,
+            "pull" => db_pull(&config, &schema_path, &url).await,
             other => {
                 eprintln!("unknown db subcommand `{other}`");
                 2
@@ -521,13 +555,13 @@ fn cmd_db(args: &[String]) -> i32 {
     })
 }
 
-async fn db_push(schema_path: &Path, url: &str) -> i32 {
+async fn db_push(config: &Config, schema_path: &Path, url: &str) -> i32 {
     let schema = match load_schema(schema_path) {
         Ok(schema) => schema,
         Err(code) => return code,
     };
     let provider = schema.provider().unwrap_or(Provider::Sqlite);
-    let client = match rusma::Client::connect(url).await {
+    let client = match rusma::Client::connect_with(url, config.client_options()).await {
         Ok(client) => client,
         Err(error) => {
             eprintln!("cannot connect: {error}");
@@ -572,8 +606,8 @@ async fn db_push(schema_path: &Path, url: &str) -> i32 {
     0
 }
 
-async fn db_pull(schema_path: &Path, url: &str) -> i32 {
-    let client = match rusma::Client::connect(url).await {
+async fn db_pull(config: &Config, schema_path: &Path, url: &str) -> i32 {
+    let client = match rusma::Client::connect_with(url, config.client_options()).await {
         Ok(client) => client,
         Err(error) => {
             eprintln!("cannot connect: {error}");
@@ -630,7 +664,10 @@ fn cmd_import(args: &[String]) -> i32 {
         "sqlite"
     };
     let generated = rusma_schema::import::to_prisma_schema(&tables, provider);
-    let config = Config::load(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
     let out = value_arg(args, "--out")
         .map(|value| config.root.join(value))
         .unwrap_or_else(|| config.schema.clone());

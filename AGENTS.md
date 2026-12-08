@@ -49,7 +49,7 @@ Keep dependencies that carry real value: `sqlx`, `chrono`, `uuid`, `serde_json`,
 
 - Drop an existing Prisma `schema.prisma` into a project and have it work with the Prisma LSP.
 - A query API close to Prisma Client: typed per-model inputs and `include`.
-- Faster than SeaORM in query overhead, memory use, and binary size.
+- Comparable read overhead to SeaORM with matched pool settings; smaller memory use and binary size.
 - No hand-written model definitions.
 - One binary for init, generate, fmt, check, migrate, db pull, and import.
 
@@ -199,6 +199,10 @@ Supported operations: `find_many`/`findMany`, `find_first`/`findFirst`, `find_un
 
 Supported clauses: `where` (including `AND`, `OR`, `NOT`, `some`, `every`, `none`, string operators, comparison operators, `in`, `notIn`, `isNull`), `orderBy`, `take`, `skip`, `include` (one level), `select`, `omit`, `data`, `create`, `update`.
 
+`count` also accepts `take` and `skip`; the result is the number of rows after slicing, not the whole table.
+
+String filters escape `%`, `_`, and `\`, so `contains: "50%"` matches a literal percent sign. Prisma treats those characters as wildcards; this is an intentional difference that keeps user input from changing the pattern.
+
 `select`/`omit` return a generated local struct with only the requested fields. They work on `find_many`, `find_first`, and `find_unique`, and cannot be combined with `include` yet.
 
 Not supported by the macro yet: `distinct`, `cursor`, `groupBy`, `aggregate`, nested includes, nested writes, and to-one relation filters.
@@ -250,7 +254,7 @@ Method names are snake_case. Prisma's camelCase names are accepted by the macro.
 
 `find_many`, `find_first`, `find_unique`, `create`, `create_many`, `update`, `update_many`, `upsert`, `delete`, `delete_many`, `count`.
 
-Relations use `Option<Vec<T>>` or `Option<Box<T>>`. `include` supports one level. A relation that was not included is `None`.
+Relations use `Option<Vec<T>>` or `Option<Box<T>>`. `include` supports one level. A relation that was not included is `None`. Included children come back in database order and `include` cannot limit them yet.
 
 ### Errors
 
@@ -258,7 +262,7 @@ Relations use `Option<Vec<T>>` or `Option<Box<T>>`. `include` supports one level
 
 ### Client-side defaults
 
-`@default(uuid())`, `@default(cuid())`, `@default(cuid(2))`, `@default(nanoid())`, and `@default(nanoid(n))` are generated in Rust. No database default is required. `autoincrement()`, `now()`, literals, and `dbgenerated()` use database defaults.
+`@default(uuid())`, `@default(uuid(7))`, `@default(cuid())`, `@default(cuid(2))`, `@default(nanoid())`, and `@default(nanoid(n))` are generated in Rust. No database default is required. `autoincrement()`, `now()`, literals, and `dbgenerated()` use database defaults. JSON values are stored and bound as JSONB; `@db.Json` is created as JSONB so reads and writes stay consistent.
 
 ## CLI
 
@@ -276,9 +280,10 @@ rusma db pull
 rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 ```
 
-- `generate` validates first and writes all files only after code generation succeeds.
+- `generate` validates first and writes all files only after code generation succeeds. Files are staged as `.tmp` and renamed into place.
 - `check` runs syntax, semantics, and formatting. Exit code 3 for schema errors, 1 for formatting.
 - Database commands take `--database-url` or use `DATABASE_URL`.
+- Pool settings come from `[database]` in `rusma.toml`: `max_connections`, `acquire_timeout_secs`, and `test_before_acquire`.
 - Destructive commands require `--yes`.
 
 ## Migrations
@@ -286,17 +291,17 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - SQL lives in `prisma/migrations/<UTC timestamp>_<name>/migration.sql`.
 - History lives in `_rusma_migrations`.
 - `migrate dev` introspects the live database, diffs the schema, writes SQL, and applies it in a transaction.
-- `migrate deploy` applies pending migration directories.
-- `db push` applies the diff without history.
-- The diff creates missing tables, columns, and indexes. It never drops objects.
+- `migrate deploy` checks the stored checksum of applied migrations and refuses to run when a file changed.
+- `db push` applies the diff in one transaction without history.
+- The diff creates missing tables, columns, and indexes. It never drops objects, and it prints a warning for changes it cannot apply yet: unique constraints on existing tables, new foreign keys, primary key, type, nullability, and default changes.
 - PostgreSQL and SQLite both apply migrations transactionally.
 - There is no shadow database in v0.1.
 
 ## Import and introspection
 
-- `rusma import sql` parses `CREATE TABLE` and `CREATE INDEX` statements for the PostgreSQL and SQLite subsets.
+- `rusma import sql` parses `CREATE TABLE` and `CREATE INDEX` statements for the PostgreSQL and SQLite subsets, including `::` casts, single-quoted defaults, and index `DESC`/operator-class clauses.
 - `rusma db pull` introspects `sqlite_master` or `information_schema` and writes `schema.prisma`.
-- Foreign keys become relation fields, including back-relations.
+- Foreign keys become relation fields, including back-relations; nullable foreign keys produce optional relation fields.
 - Tables without a primary or unique key get `@@unique` over all columns so the schema validates.
 - PostgreSQL enum types are imported as `String`.
 
@@ -306,6 +311,7 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - Identifiers are quoted, and embedded quotes are doubled. Tests include a table and column name containing `"; DROP TABLE "User"; --`.
 - LIKE patterns escape `%`, `_`, and `\`.
 - Raw SQL is explicitly marked with `sqlx::AssertSqlSafe`. Users must not interpolate values into the SQL string.
+- `dbgenerated("...")` content is emitted into the DDL as-is and executed by migrations. Treat imported SQL defaults as code.
 - `rusma import sql` never executes imported SQL.
 - Migration statements are built from schema identifiers and quoted before execution.
 
@@ -313,6 +319,7 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 
 - `cargo test --workspace`.
 - SQLite integration: CRUD, filters, sorting, pagination, include, relation filters, `AND`/`OR`/`NOT`, composite unique, mapped columns, cascade delete, transactions, upsert, identifier quoting, held connections.
+- Relations: composite foreign keys, self-references, and include matching on every key column.
 - `rusma::query!`: Prisma-shaped reads, writes, and `select`/`omit` through the macro.
 - Drizzle-shaped column filters, logical conditions, ordering, relation filters, and includes.
 - Behavior: missing rows, invalid inputs, empty batches, zero limits, pagination, nullable update semantics, defaults, typed FK/unique errors, raw queries, transaction read-your-writes, concurrent pool queries.

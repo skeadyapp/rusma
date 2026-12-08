@@ -35,7 +35,9 @@ docker run -d --name rusma-pg \
 | count | 964-988 q/s | 938-956 q/s | 1,016-1,070 q/s | 1.01-1.05x |
 | insert 1000 | 94,909-102,811 rows/s | 10,519-18,972 rows/s | 19,805-119,224 rows/s | 5.0-9.8x |
 
-The first version of this benchmark used sqlx's default pool. sqlx calls `test_before_acquire` on every checkout by default, which adds a full network round trip before each query. Changing it to `test_before_acquire(false)` with a ping only after 60 seconds idle produced the table below.
+The benchmark now gives SeaORM the same pool settings as Rusma and raw sqlx: `test_before_acquire(false)` with a ping only after 60 seconds idle. With matched settings the three libraries are within a few percent on reads (the table above).
+
+The first version left SeaORM on its default per-acquire ping. That produced the table below.
 
 | Scenario | Rusma | SeaORM 2.0.4 (default pool) | raw sqlx (no-test pool) | Rusma / SeaORM |
 |---|---:|---:|---:|---:|
@@ -43,6 +45,8 @@ The first version of this benchmark used sqlx's default pool. sqlx calls `test_b
 | filter + limit 10 | 2,718 q/s | 1,671 q/s | 2,990 q/s | 1.63x |
 | count | 1,979 q/s | 1,360 q/s | 1,829 q/s | 1.46x |
 | insert 1000 | 105,920 rows/s | 10,613 rows/s | 122,272 rows/s | 9.98x |
+
+Those ratios measure pool tuning, not ORM overhead. Do not cite 1.96x as an ORM comparison. Warm-up now runs 100 identical selects per library, and the insert timer covers building the input values for all three, so the comparison stays symmetric.
 
 A held connection (`db.connection()`) on a current-thread runtime reached about 4.4k q/s for point selects. That is close to Bun.sql's 4.7k q/s.
 
@@ -100,10 +104,10 @@ Links:
 
 ## Reading
 
-- Rusma reads are within roughly 10% of raw sqlx with the same pool setting, and faster than SeaORM's default pool.
-- Rusma is much faster than SeaORM for PostgreSQL batch inserts in these runs.
+- Rusma reads are within roughly 10% of raw sqlx with the same pool setting, and comparable to SeaORM once SeaORM gets the same pool settings.
+- Rusma is much faster than SeaORM for PostgreSQL batch inserts in these runs, because the insert strategies differ (`UNNEST` vs multi-row `VALUES`). That is a strategy difference, not ORM overhead.
 - PostgreSQL batch inserts are array-based (`UNNEST`), not a thousand-row `VALUES` list.
-- The biggest single win was disabling sqlx's per-acquire health check. It roughly doubled read throughput before any query-level work.
+- The biggest single win was disabling sqlx's per-acquire health check. It roughly doubled read throughput before any query-level work, and the same setting explains the earlier 1.96x gap to SeaORM.
 - Bun.sql is still top for single-client reads. Holding a connection and using a current-thread runtime gets Rusma within about 10% of it.
 - Bun.sql is the fastest client here, but it is a driver, not an ORM. It does not generate models, filter inputs, or relation loading.
 - Published numbers differ by 5-10x because of hardware, network, query shape, and concurrency. The only trustworthy comparison is same-machine, same-query.

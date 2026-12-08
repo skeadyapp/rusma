@@ -146,9 +146,9 @@ RUSMA_TEST_PG_URL=postgresql://postgres:postgres@localhost:5433/rusma \
 Results and methodology are in [`docs/benchmarks/README.md`](docs/benchmarks/README.md).
 
 - SQLite in-memory: about 135k-167k point selects/s and 619k-764k inserted rows/s.
-- PostgreSQL, same machine: Rusma reads reached about 3.3k q/s with the pool, and about 4.4k q/s with a held connection on a current-thread runtime. Bun.sql reached 4.7k q/s. SeaORM 2.0.4 with its default pool was around 1.4-1.7k q/s.
-- PostgreSQL `create_many` uses `UNNEST` and reached about 95k-106k rows/s, roughly ten times SeaORM's batch insert in the same runs.
-- The gap to Bun.sql is mostly its native driver and automatic pipelining. Pipelining does not help a single awaited query; holding one connection and removing sqlx's per-acquire health check closed most of the practical gap.
+- PostgreSQL, same machine: Rusma reads reached about 3.3k q/s with the pool, and about 4.4k q/s with a held connection on a current-thread runtime. Bun.sql reached 4.7k q/s. With the same pool settings, SeaORM lands within a few percent of Rusma on reads; earlier 1.4-1.7k q/s SeaORM numbers used its default per-acquire ping.
+- PostgreSQL `create_many` uses `UNNEST` and reached about 95k-106k rows/s. SeaORM's batch insert uses multi-row `VALUES`, so the gap is mostly the insert strategy.
+- The gap to Bun.sql is mostly its native driver and automatic pipelining. Holding one connection and removing sqlx's per-acquire health check closed most of the practical gap.
 
 For latency-sensitive sequential loops, hold one connection:
 

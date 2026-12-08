@@ -38,7 +38,7 @@ const SELECT_ITERATIONS: usize = 10_000;
 const FILTER_ITERATIONS: usize = 1_000;
 const COUNT_ITERATIONS: usize = 1_000;
 const INSERT_ROWS: usize = 1_000;
-const RUNS: usize = 3;
+const RUNS: usize = 5;
 
 fn median(values: &mut [f64]) -> f64 {
     values.sort_by(|left, right| left.total_cmp(right));
@@ -208,6 +208,7 @@ async fn bench_insert(rusma: &Client, sea: &DatabaseConnection, pool: &PgPool) -
     let mut sea_runs = Vec::new();
     let mut sqlx_runs = Vec::new();
     for run in 0..RUNS {
+        let start = Instant::now();
         let rows: Vec<UserCreateInput> = (0..INSERT_ROWS)
             .map(|index| UserCreateInput {
                 email: format!("bench_rusma_{run}_{index}@example.com"),
@@ -215,7 +216,6 @@ async fn bench_insert(rusma: &Client, sea: &DatabaseConnection, pool: &PgPool) -
                 ..Default::default()
             })
             .collect();
-        let start = Instant::now();
         rusma
             .user()
             .create_many(rows)
@@ -225,6 +225,7 @@ async fn bench_insert(rusma: &Client, sea: &DatabaseConnection, pool: &PgPool) -
         rusma_runs.push(qps(INSERT_ROWS, start.elapsed()));
         cleanup(pool).await;
 
+        let start = Instant::now();
         let models: Vec<user::ActiveModel> = (0..INSERT_ROWS)
             .map(|index| user::ActiveModel {
                 id: sea_orm::NotSet,
@@ -233,7 +234,6 @@ async fn bench_insert(rusma: &Client, sea: &DatabaseConnection, pool: &PgPool) -
                 created_at: Set(chrono::Utc::now()),
             })
             .collect();
-        let start = Instant::now();
         user::Entity::insert_many(models)
             .exec(sea)
             .await
@@ -241,11 +241,11 @@ async fn bench_insert(rusma: &Client, sea: &DatabaseConnection, pool: &PgPool) -
         sea_runs.push(qps(INSERT_ROWS, start.elapsed()));
         cleanup(pool).await;
 
+        let start = Instant::now();
         let emails: Vec<String> = (0..INSERT_ROWS)
             .map(|index| format!("bench_sqlx_{run}_{index}@example.com"))
             .collect();
         let names: Vec<String> = (0..INSERT_ROWS).map(|_| "Bench".to_string()).collect();
-        let start = Instant::now();
         sqlx::query("INSERT INTO \"User\" (\"email\", \"name\") SELECT * FROM UNNEST($1::text[], $2::text[])")
             .bind(&emails)
             .bind(&names)
@@ -279,25 +279,35 @@ async fn main() {
     let url = std::env::var("RUSMA_BENCH_PG_URL")
         .unwrap_or_else(|_| "postgresql://postgres:postgres@localhost:5433/rusma".to_string());
     let rusma = Client::new(&url).await.expect("rusma connect");
-    let sea = Database::connect(&url).await.expect("sea-orm connect");
+    let mut sea_options = sea_orm::ConnectOptions::new(url.clone());
+    sea_options
+        .max_connections(10)
+        .acquire_timeout(Duration::from_secs(30))
+        .test_before_acquire(false)
+        .test_before_acquire_if_idle_for(Duration::from_secs(60));
+    let sea = Database::connect(sea_options)
+        .await
+        .expect("sea-orm connect");
     let pool = PgPoolOptions::new()
         .max_connections(10)
+        .acquire_timeout(Duration::from_secs(30))
         .test_before_acquire(false)
         .connect(&url)
         .await
         .expect("sqlx connect");
     seed(&pool).await;
 
-    // Warm up.
-    let _ = rusma
-        .user()
-        .find_unique(UserWhereUniqueInput::id(1))
-        .exec()
-        .await;
-    let _ = user::Entity::find_by_id(1).one(&sea).await;
+    // Warm up every library with the same query and the same count.
     for _ in 0..100 {
-        let _: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM \"User\"")
-            .fetch_one(&pool)
+        let _ = rusma
+            .user()
+            .find_unique(UserWhereUniqueInput::id(1))
+            .exec()
+            .await;
+        let _ = user::Entity::find_by_id(1).one(&sea).await;
+        let _: Option<(i32,)> = sqlx::query_as("SELECT \"id\" FROM \"User\" WHERE \"id\" = $1")
+            .bind(1)
+            .fetch_optional(&pool)
             .await
             .expect("warmup");
     }

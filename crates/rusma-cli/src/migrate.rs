@@ -133,13 +133,21 @@ fn table_from_model(model: &Model, schema: &Schema, provider: Provider) -> Resul
         if columns.is_empty() {
             continue;
         }
-        let name = attribute
+        let mut name = attribute
             .arg_value("map")
             .and_then(|value| match value {
                 Expr::String(value) => Some(value.clone()),
                 _ => None,
             })
             .unwrap_or_else(|| format!("{}_{}_idx", model.db_name(), columns.join("_")));
+        if provider == Provider::Postgresql && name.len() > 63 {
+            // PostgreSQL identifiers are limited to 63 bytes. Keep a readable
+            // prefix and a stable hash so the name stays unique.
+            let hash = checksum(&name);
+            name = truncate_bytes(name, 54);
+            name.push('_');
+            name.push_str(&hash[..8]);
+        }
         indexes.push(Index {
             name,
             columns,
@@ -171,8 +179,9 @@ fn column_type(field: &Field, schema: &Schema, provider: Provider) -> ColumnType
             "Text" | "VarChar" | "Char" | "Citext" | "Xml" | "Inet" | "Cidr" | "MacAddr" => {
                 ColumnType::Text
             }
-            "Json" => ColumnType::Json,
-            "JsonB" => ColumnType::Jsonb,
+            // Rusma binds JSON values as JSONB, so `@db.Json` is stored as
+            // JSONB too. Mixing the two would fail on insert.
+            "Json" | "JsonB" => ColumnType::Jsonb,
             "ByteA" => ColumnType::Bytes,
             "Timestamp" | "Timestamptz" => ColumnType::DateTime,
             "Date" => ColumnType::Date,
@@ -247,7 +256,8 @@ async fn introspect_sqlite(client: &Client) -> Result<Vec<Table>, String> {
     let rows: Vec<(String, Option<String>)> = client
         .query_raw(
             "SELECT name, sql FROM sqlite_master \
-             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_rusma_%'",
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+             AND name NOT LIKE '\\_rusma\\_%' ESCAPE '\\'",
         )
         .fetch_all()
         .await
@@ -807,6 +817,13 @@ pub fn write_migration(root: &Path, name: &str, statements: &[String]) -> Result
     fs::write(directory.join("migration.sql"), format!("{sql}\n"))
         .map_err(|error| error.to_string())?;
     Ok(id)
+}
+
+fn truncate_bytes(mut value: String, max: usize) -> String {
+    while value.len() > max {
+        value.pop();
+    }
+    value
 }
 
 pub fn checksum(sql: &str) -> String {
