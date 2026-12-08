@@ -1,0 +1,196 @@
+//! Prisma-shaped queries through `rusma::query!`.
+
+use rusma::{SortOrder, StringFilter};
+use rusma_e2e::generated::*;
+
+async fn database() -> Client {
+    let db = Client::new("sqlite::memory:").await.expect("connect");
+    db.execute_raw(
+        r#"
+        CREATE TABLE "User" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "email" TEXT NOT NULL UNIQUE,
+            "name" TEXT,
+            "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE "Post" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "title" TEXT NOT NULL,
+            "body" TEXT,
+            "published" BOOLEAN NOT NULL DEFAULT 0,
+            "authorId" INTEGER NOT NULL REFERENCES "User"("id") ON DELETE CASCADE
+        );
+        CREATE TABLE "memberships" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "user_id" INTEGER NOT NULL,
+            "group_id" INTEGER NOT NULL,
+            "role" TEXT NOT NULL,
+            UNIQUE ("user_id", "group_id")
+        );
+        CREATE TABLE "weird""table" (
+            "id""; DROP TABLE ""User""; --" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "val""ue" TEXT NOT NULL
+        );
+        "#,
+    )
+    .await
+    .expect("schema");
+    db
+}
+
+#[tokio::test]
+async fn prisma_style_reads() {
+    let db = database().await;
+    for (index, name) in ["Alice", "Bob", "Carol"].iter().enumerate() {
+        db.user()
+            .create(UserCreateInput {
+                email: format!("user{index}@example.com"),
+                name: Some((*name).into()),
+                ..Default::default()
+            })
+            .exec()
+            .await
+            .unwrap();
+    }
+    db.post()
+        .create(PostCreateInput {
+            title: "Hello".into(),
+            author_id: 1,
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+
+    let users = rusma::query!(db.user.find_many {
+        where: {
+            email: { contains: "@example.com" },
+            or: [
+                { name: { equals: "Alice" } },
+                { name: { startsWith: "B" } },
+            ],
+        },
+        orderBy: { createdAt: desc },
+        take: 10,
+        include: { posts: true },
+    })
+    .await
+    .expect("find_many");
+    assert_eq!(users.len(), 2);
+    assert!(
+        users
+            .iter()
+            .all(|user| user.email.ends_with("@example.com"))
+    );
+
+    let alice = rusma::query!(db.user.find_unique {
+        where: { email: "user0@example.com" },
+    })
+    .await
+    .expect("find_unique")
+    .expect("alice");
+    assert_eq!(alice.name.as_deref(), Some("Alice"));
+
+    let count = rusma::query!(db.user.count {
+        where: { name: { isNull: false } },
+    })
+    .await
+    .expect("count");
+    assert_eq!(count, 3);
+
+    let first = rusma::query!(db.user.find_first {
+        where: { name: { startsWith: "C" } },
+    })
+    .await
+    .expect("find_first")
+    .expect("carol");
+    assert_eq!(first.name.as_deref(), Some("Carol"));
+
+    let not_bob = rusma::query!(db.user.find_many {
+        where: { not: { name: { equals: "Bob" } } },
+        orderBy: { id: asc },
+    })
+    .await
+    .expect("not");
+    assert_eq!(not_bob.len(), 2);
+
+    let and_filter = rusma::query!(db.user.find_many {
+        where: {
+            and: [
+                { email: { endsWith: "@example.com" } },
+                { name: { in: ["Alice", "Carol"] } },
+            ],
+        },
+        orderBy: { name: "asc" },
+    })
+    .await
+    .expect("and");
+    assert_eq!(and_filter.len(), 2);
+}
+
+#[tokio::test]
+async fn prisma_style_writes() {
+    let db = database().await;
+    let user = rusma::query!(db.user.create {
+        data: { email: "macro@example.com", name: "Macro" },
+    })
+    .await
+    .expect("create");
+    assert_eq!(user.name.as_deref(), Some("Macro"));
+
+    let updated = rusma::query!(db.user.update {
+        where: { id: user.id },
+        data: { name: "Updated" },
+    })
+    .await
+    .expect("update");
+    assert_eq!(updated.name.as_deref(), Some("Updated"));
+
+    let upserted = rusma::query!(db.user.upsert {
+        where: { email: "macro@example.com" },
+        create: { email: "macro@example.com", name: "New" },
+        update: { name: "Existing" },
+    })
+    .await
+    .expect("upsert");
+    assert_eq!(upserted.name.as_deref(), Some("Existing"));
+    assert_eq!(db.user().count().exec().await.unwrap(), 1);
+
+    rusma::query!(db.user.create_many {
+        data: [
+            { email: "many1@example.com" },
+            { email: "many2@example.com" },
+        ],
+    })
+    .await
+    .expect("create_many");
+    assert_eq!(db.user().count().exec().await.unwrap(), 3);
+
+    let updated_many = rusma::query!(db.user.update_many {
+        where: { email: { startsWith: "many" } },
+        data: { name: "Bulk" },
+    })
+    .await
+    .expect("update_many");
+    assert_eq!(updated_many, 2);
+
+    let deleted = rusma::query!(db.user.delete_many {
+        where: { email: { startsWith: "many" } },
+    })
+    .await
+    .expect("delete_many");
+    assert_eq!(deleted, 2);
+
+    rusma::query!(db.user.delete {
+        where: { id: user.id },
+    })
+    .await
+    .expect("delete");
+    assert_eq!(db.user().count().exec().await.unwrap(), 0);
+}
+
+#[test]
+fn macro_accepts_prisma_style_filters_as_values() {
+    let _ = StringFilter::contains("x");
+    let _ = SortOrder::Asc;
+}

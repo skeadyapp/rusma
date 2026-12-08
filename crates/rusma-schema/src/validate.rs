@@ -1,0 +1,789 @@
+//! Semantic validation for parsed Prisma schemas.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{
+    Arity, AttrLevel, Attribute, Expr, Field, Model, Provider, Schema, Span, TypeIndex, is_scalar,
+};
+use crate::diagnostic::Diagnostic;
+
+pub fn validate(schema: &Schema) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let index = TypeIndex::build(schema);
+    check_datasource(schema, &mut diags);
+    let provider = schema.provider();
+    check_type_names(schema, &mut diags);
+    for model in schema.models() {
+        check_model(model, schema, &index, provider, &mut diags);
+    }
+    for en in schema.enums() {
+        check_enum(en, &mut diags);
+    }
+    check_mapped_names(schema, &mut diags);
+    diags
+}
+
+fn push(diags: &mut Vec<Diagnostic>, code: &'static str, message: impl Into<String>, span: Span) {
+    diags.push(Diagnostic::new(code, message, span.line, span.col));
+}
+
+fn check_datasource(schema: &Schema, diags: &mut Vec<Diagnostic>) {
+    let datasources: Vec<_> = schema
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            crate::ast::Item::Datasource(ds) => Some(ds),
+            _ => None,
+        })
+        .collect();
+    if datasources.is_empty() {
+        push(
+            diags,
+            "RUS0100",
+            "a schema needs exactly one datasource block",
+            Span::default(),
+        );
+        return;
+    }
+    if datasources.len() > 1 {
+        for ds in datasources.iter().skip(1) {
+            push(
+                diags,
+                "RUS0100",
+                "only one datasource block is allowed",
+                ds.span,
+            );
+        }
+    }
+    let datasource = datasources[0];
+    let Some(provider) = datasource.entry("provider") else {
+        push(
+            diags,
+            "RUS0101",
+            "datasource is missing `provider`",
+            datasource.span,
+        );
+        return;
+    };
+    match &provider.value {
+        Expr::String(value) => {
+            if Provider::parse(value).is_none() {
+                push(
+                    diags,
+                    "RUS0101",
+                    format!("unsupported provider `{value}`; use `postgresql` or `sqlite`"),
+                    provider.span,
+                );
+            }
+        }
+        _ => push(
+            diags,
+            "RUS0101",
+            "`provider` must be a string",
+            provider.span,
+        ),
+    }
+    for entry in &datasource.entries {
+        if entry.key == "url" || entry.key == "directUrl" || entry.key == "shadowDatabaseUrl" {
+            // Prisma 7 deprecates these. Accept them for now, but do not use them.
+            continue;
+        }
+    }
+}
+
+fn check_type_names(schema: &Schema, diags: &mut Vec<Diagnostic>) {
+    let mut seen: HashMap<&str, Span> = HashMap::new();
+    for item in &schema.items {
+        let (name, span) = match item {
+            crate::ast::Item::Model(model) => (model.name.as_str(), model.span),
+            crate::ast::Item::Enum(en) => (en.name.as_str(), en.span),
+            crate::ast::Item::View(view) => (view.name.as_str(), view.span),
+            crate::ast::Item::Composite(composite) => (composite.name.as_str(), composite.span),
+            _ => continue,
+        };
+        if let Some(previous) = seen.insert(name, span) {
+            push(
+                diags,
+                "RUS0102",
+                format!(
+                    "type `{name}` is declared more than once (first at {}:{})",
+                    previous.line, previous.col
+                ),
+                span,
+            );
+        }
+    }
+}
+
+fn check_model(
+    model: &Model,
+    schema: &Schema,
+    index: &TypeIndex,
+    provider: Option<Provider>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut names = HashSet::new();
+    for field in &model.fields {
+        if !names.insert(field.name.as_str()) {
+            push(
+                diags,
+                "RUS0103",
+                format!("field `{}` is declared more than once", field.name),
+                field.span,
+            );
+        }
+    }
+
+    for field in &model.fields {
+        check_attributes(field, provider, diags);
+        check_field_type(field, model, schema, index, provider, diags);
+        check_default(field, model, schema, index, diags);
+        check_updated_at(field, diags);
+        if field.has_attribute("relation") {
+            check_relation(field, model, schema, index, diags);
+        } else if let Some(target) = schema.model(&field.ty.base) {
+            check_unannotated_relation(field, model, target, diags);
+        }
+    }
+
+    check_unique_criterion(model, diags);
+}
+
+fn check_attributes(field: &Field, provider: Option<Provider>, diags: &mut Vec<Diagnostic>) {
+    for attribute in &field.attributes {
+        if attribute.level != AttrLevel::Field {
+            push(
+                diags,
+                "RUS0104",
+                "block attributes (`@@`) are not allowed on a field",
+                attribute.span,
+            );
+            continue;
+        }
+        if attribute.name.starts_with("db.") {
+            continue;
+        }
+        if !field_attribute_allowed(&attribute.name) {
+            push(
+                diags,
+                "RUS0105",
+                format!("unknown field attribute `@{}`", attribute.name),
+                attribute.span,
+            );
+        }
+        if attribute.name == "id" && (field.is_optional() || field.is_list()) {
+            push(
+                diags,
+                "RUS0106",
+                "`@id` must be on a required, non-list field",
+                attribute.span,
+            );
+        }
+        if attribute.name == "updatedAt" && field.ty.base != "DateTime" {
+            push(
+                diags,
+                "RUS0107",
+                "`@updatedAt` is only valid on DateTime fields",
+                attribute.span,
+            );
+        }
+        if attribute.name == "map" && attribute.first_string().is_none() {
+            push(
+                diags,
+                "RUS0108",
+                "`@map` needs a string argument",
+                attribute.span,
+            );
+        }
+    }
+    for attribute in &field.attributes {
+        if attribute.name == "db." {
+            continue;
+        }
+        if let Some(native) = attribute.name.strip_prefix("db.") {
+            check_native_type(field, native, attribute, provider, diags);
+        }
+    }
+}
+
+fn field_attribute_allowed(name: &str) -> bool {
+    matches!(
+        name,
+        "id" | "default" | "unique" | "relation" | "map" | "updatedAt" | "ignore"
+    )
+}
+
+fn check_native_type(
+    field: &Field,
+    native: &str,
+    attribute: &Attribute,
+    provider: Option<Provider>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let is_pg = !matches!(provider, Some(Provider::Sqlite));
+    let known = if is_pg {
+        matches!(
+            native,
+            "Text"
+                | "Char"
+                | "VarChar"
+                | "Bit"
+                | "VarBit"
+                | "Uuid"
+                | "Xml"
+                | "Inet"
+                | "Citext"
+                | "Boolean"
+                | "Integer"
+                | "SmallInt"
+                | "BigInt"
+                | "Real"
+                | "DoublePrecision"
+                | "Decimal"
+                | "Money"
+                | "Timestamp"
+                | "Timestamptz"
+                | "Date"
+                | "Time"
+                | "Timetz"
+                | "Json"
+                | "JsonB"
+                | "ByteA"
+                | "Oid"
+                | "Cidr"
+                | "MacAddr"
+                | "Int2"
+                | "Int4"
+                | "Int8"
+                | "Float4"
+                | "Float8"
+                | "Numeric"
+        )
+    } else {
+        matches!(
+            native,
+            "Text"
+                | "Integer"
+                | "Real"
+                | "Blob"
+                | "Boolean"
+                | "DateTime"
+                | "Decimal"
+                | "Json"
+                | "Uuid"
+                | "Bytes"
+                | "Int"
+                | "BigInt"
+                | "Float"
+                | "Double"
+                | "String"
+        )
+    };
+    if !known {
+        push(
+            diags,
+            "RUS0109",
+            format!("unknown native type `@db.{native}`"),
+            attribute.span,
+        );
+    }
+    if native == "Uuid" && field.ty.base != "String" && field.ty.base != "Uuid" {
+        push(
+            diags,
+            "RUS0110",
+            "`@db.Uuid` is only valid on String or Uuid fields",
+            attribute.span,
+        );
+    }
+}
+
+fn check_field_type(
+    field: &Field,
+    model: &Model,
+    schema: &Schema,
+    index: &TypeIndex,
+    provider: Option<Provider>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if field.ty.unsupported {
+        return;
+    }
+    if is_scalar(&field.ty.base) {
+        if provider == Some(Provider::Sqlite) && field.is_list() {
+            push(
+                diags,
+                "RUS0111",
+                "SQLite does not support scalar lists",
+                field.span,
+            );
+        }
+        if field.ty.base == "Json" && field.is_list() && provider == Some(Provider::Sqlite) {
+            push(
+                diags,
+                "RUS0111",
+                "SQLite does not support Json lists",
+                field.span,
+            );
+        }
+        return;
+    }
+    if index.is_enum(&field.ty.base) {
+        if provider == Some(Provider::Sqlite) {
+            push(
+                diags,
+                "RUS0112",
+                "SQLite does not support enums",
+                field.span,
+            );
+        }
+        return;
+    }
+    if index.is_model(&field.ty.base) {
+        return;
+    }
+    if index.is_composite(&field.ty.base) || index.views.contains_key(&field.ty.base) {
+        push(
+            diags,
+            "RUS0113",
+            format!(
+                "type `{}` is not supported as a field type by Rusma",
+                field.ty.base
+            ),
+            field.span,
+        );
+        return;
+    }
+    let _ = (model, schema);
+    push(
+        diags,
+        "RUS0114",
+        format!("unknown field type `{}`", field.ty.base),
+        field.span,
+    );
+}
+
+fn check_default(
+    field: &Field,
+    model: &Model,
+    schema: &Schema,
+    index: &TypeIndex,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let Some(attribute) = field.attribute("default") else {
+        return;
+    };
+    if field.is_list() {
+        push(
+            diags,
+            "RUS0115",
+            "`@default` is not allowed on list fields",
+            attribute.span,
+        );
+        return;
+    }
+    let Some(value) = attribute.args.first().map(|arg| &arg.value) else {
+        push(diags, "RUS0115", "`@default` needs a value", attribute.span);
+        return;
+    };
+    if index.is_model(&field.ty.base) {
+        push(
+            diags,
+            "RUS0116",
+            "`@default` is not allowed on relation fields",
+            attribute.span,
+        );
+        return;
+    }
+    let ok = if let Expr::Func(name, args) = value {
+        match name.as_str() {
+            "autoincrement" => matches!(field.ty.base.as_str(), "Int" | "BigInt"),
+            "now" => field.ty.base == "DateTime",
+            "uuid" => field.ty.base == "String" || field.ty.base == "Uuid",
+            "cuid" => {
+                (field.ty.base == "String" || field.ty.base == "Uuid")
+                    && (args.is_empty()
+                        || matches!(args.as_slice(), [Expr::Number(value)] if value == "2"))
+            }
+            "nanoid" => {
+                (field.ty.base == "String" || field.ty.base == "Uuid")
+                    && (args.is_empty() || matches!(args.as_slice(), [Expr::Number(_)]))
+            }
+            "dbgenerated" => true,
+            _ => false,
+        }
+    } else {
+        match field.ty.base.as_str() {
+            "String" => matches!(value, Expr::String(_)),
+            "Boolean" => matches!(value, Expr::Bool(_)),
+            "Int" | "BigInt" | "Float" | "Decimal" => matches!(value, Expr::Number(_)),
+            "DateTime" => matches!(value, Expr::String(_)),
+            "Json" => matches!(value, Expr::String(_)),
+            "Bytes" => matches!(value, Expr::String(_)),
+            other => {
+                if let Some(en) = schema.enum_def(other) {
+                    match value {
+                        Expr::Ident(value) => en.values().any(|candidate| candidate == value),
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+    };
+    if !ok {
+        push(
+            diags,
+            "RUS0117",
+            format!(
+                "default value does not match field type `{}`",
+                field.ty.base
+            ),
+            attribute.span,
+        );
+    }
+    let _ = model;
+}
+
+fn check_updated_at(field: &Field, diags: &mut Vec<Diagnostic>) {
+    if field.has_attribute("updatedAt") && field.is_list() {
+        push(
+            diags,
+            "RUS0107",
+            "`@updatedAt` is not allowed on list fields",
+            field.span,
+        );
+    }
+}
+
+fn check_relation(
+    field: &Field,
+    model: &Model,
+    schema: &Schema,
+    index: &TypeIndex,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let Some(target) = schema.model(&field.ty.base) else {
+        push(
+            diags,
+            "RUS0118",
+            format!(
+                "`@relation` is only valid on model fields, not `{}`",
+                field.ty.base
+            ),
+            field.span,
+        );
+        return;
+    };
+    let attribute = field.attribute("relation").unwrap();
+    let fields = relation_field_names(attribute, "fields");
+    let references = relation_field_names(attribute, "references");
+    let has_fields = fields.is_some();
+    if fields.is_some() != references.is_some() {
+        push(
+            diags,
+            "RUS0119",
+            "`fields` and `references` must be used together",
+            attribute.span,
+        );
+        return;
+    }
+    if field.is_list() && fields.is_some() {
+        push(
+            diags,
+            "RUS0120",
+            "a list relation cannot define `fields`",
+            attribute.span,
+        );
+    }
+    if let (Some(fields), Some(references)) = (fields, references) {
+        if fields.len() != references.len() {
+            push(
+                diags,
+                "RUS0121",
+                "`fields` and `references` must have the same length",
+                attribute.span,
+            );
+        }
+        for (left, right) in fields.iter().zip(references.iter()) {
+            let Some(local) = model.field(left) else {
+                push(
+                    diags,
+                    "RUS0122",
+                    format!(
+                        "relation scalar `{left}` does not exist on `{}`",
+                        model.name
+                    ),
+                    attribute.span,
+                );
+                continue;
+            };
+            if index.is_model(&local.ty.base) || index.is_enum(&local.ty.base) {
+                push(
+                    diags,
+                    "RUS0123",
+                    format!("relation scalar `{left}` must be a scalar field"),
+                    local.span,
+                );
+            }
+            let Some(remote) = target.field(right) else {
+                push(
+                    diags,
+                    "RUS0124",
+                    format!(
+                        "referenced field `{right}` does not exist on `{}`",
+                        target.name
+                    ),
+                    attribute.span,
+                );
+                continue;
+            };
+            if local.ty.base != remote.ty.base {
+                push(
+                    diags,
+                    "RUS0125",
+                    format!(
+                        "relation field type mismatch: `{left}` is `{}` but `{}` is `{}`",
+                        local.ty.base, right, remote.ty.base
+                    ),
+                    attribute.span,
+                );
+            }
+        }
+        let unique = target.unique_criteria().into_iter().any(|criterion| {
+            criterion.len() == references.len()
+                && criterion
+                    .iter()
+                    .zip(references.iter())
+                    .all(|(field, name)| field.name == *name)
+        });
+        if !unique {
+            push(
+                diags,
+                "RUS0126",
+                format!(
+                    "referenced fields on `{}` must form a unique criterion",
+                    target.name
+                ),
+                attribute.span,
+            );
+        }
+    }
+    for action in ["onDelete", "onUpdate"] {
+        if let Some(value) = attribute.arg_value(action) {
+            let valid = match value {
+                Expr::Ident(value) => matches!(
+                    value.as_str(),
+                    "Cascade" | "Restrict" | "NoAction" | "SetNull" | "SetDefault"
+                ),
+                _ => false,
+            };
+            if !valid {
+                push(
+                    diags,
+                    "RUS0127",
+                    format!("invalid `{action}` referential action"),
+                    attribute.span,
+                );
+            }
+        }
+    }
+    if !target.fields.is_empty() && !field.is_list() && !has_fields {
+        // The virtual side of a relation is allowed, but it must have a
+        // matching relation field on the other model. A full bidirectional
+        // check is intentionally left to `rusma check` warnings later.
+    }
+}
+
+fn check_unannotated_relation(
+    field: &Field,
+    model: &Model,
+    target: &Model,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if field.is_list() {
+        return;
+    }
+    if field.is_optional() {
+        return;
+    }
+    if target.fields.is_empty() {
+        push(
+            diags,
+            "RUS0128",
+            format!(
+                "relation field `{}.{}` has no `@relation` attribute",
+                model.name, field.name
+            ),
+            field.span,
+        );
+    }
+}
+
+fn relation_field_names(attribute: &Attribute, name: &str) -> Option<Vec<String>> {
+    match attribute.arg_value(name) {
+        Some(Expr::Array(items)) => Some(
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    Expr::Ident(value) => Some(value.clone()),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn check_unique_criterion(model: &Model, diags: &mut Vec<Diagnostic>) {
+    if model.unique_criteria().is_empty() {
+        push(
+            diags,
+            "RUS0129",
+            format!(
+                "model `{}` needs a unique criterion (`@id`, `@@id`, `@unique`, or `@@unique`)",
+                model.name
+            ),
+            model.span,
+        );
+    }
+    for attribute in &model.attributes {
+        if attribute.level != AttrLevel::Block {
+            push(
+                diags,
+                "RUS0130",
+                "field attributes (`@`) are not allowed on a model block",
+                attribute.span,
+            );
+            continue;
+        }
+        if !matches!(
+            attribute.name.as_str(),
+            "id" | "unique" | "index" | "map" | "ignore" | "schema" | "fulltext"
+        ) {
+            push(
+                diags,
+                "RUS0131",
+                format!("unknown model attribute `@@{}`", attribute.name),
+                attribute.span,
+            );
+        }
+        if matches!(
+            attribute.name.as_str(),
+            "id" | "unique" | "index" | "fulltext"
+        ) {
+            let Some(Expr::Array(items)) = attribute.fields_arg() else {
+                push(
+                    diags,
+                    "RUS0132",
+                    format!("`@@{}` needs a `fields` array", attribute.name),
+                    attribute.span,
+                );
+                continue;
+            };
+            for item in items {
+                match item {
+                    Expr::Ident(name) => {
+                        if model.field(name).is_none() {
+                            push(
+                                diags,
+                                "RUS0133",
+                                format!("field `{name}` does not exist on `{}`", model.name),
+                                attribute.span,
+                            );
+                        }
+                    }
+                    _ => push(
+                        diags,
+                        "RUS0132",
+                        "`fields` must contain field names",
+                        attribute.span,
+                    ),
+                }
+            }
+        }
+    }
+}
+
+fn check_enum(en: &crate::ast::EnumDef, diags: &mut Vec<Diagnostic>) {
+    if en.variants.is_empty() {
+        push(
+            diags,
+            "RUS0134",
+            format!("enum `{}` must have at least one value", en.name),
+            en.span,
+        );
+    }
+    let mut seen = HashSet::new();
+    for variant in &en.variants {
+        if !seen.insert(variant.name.as_str()) {
+            push(
+                diags,
+                "RUS0135",
+                format!("enum value `{}` is declared more than once", variant.name),
+                variant.span,
+            );
+        }
+        for attribute in &variant.attributes {
+            if attribute.name != "map" {
+                push(
+                    diags,
+                    "RUS0136",
+                    format!("unknown enum value attribute `@{}`", attribute.name),
+                    attribute.span,
+                );
+            }
+        }
+    }
+    for attribute in &en.attributes {
+        if !matches!(attribute.name.as_str(), "map" | "schema") {
+            push(
+                diags,
+                "RUS0137",
+                format!("unknown enum attribute `@@{}`", attribute.name),
+                attribute.span,
+            );
+        }
+    }
+}
+
+fn check_mapped_names(schema: &Schema, diags: &mut Vec<Diagnostic>) {
+    let mut models: HashMap<&str, Span> = HashMap::new();
+    for model in schema.models() {
+        if let Some(previous) = models.insert(model.db_name(), model.span) {
+            push(
+                diags,
+                "RUS0138",
+                format!(
+                    "database table name `{}` is used more than once (first at {}:{})",
+                    model.db_name(),
+                    previous.line,
+                    previous.col
+                ),
+                model.span,
+            );
+        }
+        let mut fields: HashMap<&str, Span> = HashMap::new();
+        for field in &model.fields {
+            if let Some(previous) = fields.insert(field.db_name(), field.span) {
+                push(
+                    diags,
+                    "RUS0139",
+                    format!(
+                        "database column name `{}` is used more than once on `{}` (first at {}:{})",
+                        field.db_name(),
+                        model.name,
+                        previous.line,
+                        previous.col
+                    ),
+                    field.span,
+                );
+            }
+        }
+    }
+}
+
+/// Returns true when `arity` describes a list.
+pub fn is_list_arity(arity: Arity) -> bool {
+    matches!(arity, Arity::List | Arity::OptionalList)
+}

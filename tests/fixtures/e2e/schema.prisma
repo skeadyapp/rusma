@@ -1,0 +1,39 @@
+datasource db {
+  provider = "sqlite"
+}
+
+model User {
+  id        Int      @id @default(autoincrement())
+  email     String   @unique
+  name      String?
+  createdAt DateTime @default(now())
+  posts     Post[]
+}
+
+model Post {
+  id        Int     @id @default(autoincrement())
+  title     String
+  body      String?
+  published Boolean @default(false)
+  author    User    @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  authorId  Int
+
+  @@index([authorId])
+}
+
+model Membership {
+  id      Int    @id @default(autoincrement())
+  userId  Int    @map("user_id")
+  groupId Int    @map("group_id")
+  role    String
+
+  @@unique([userId, groupId])
+  @@map("memberships")
+}
+
+model Weird {
+  id    Int    @id @default(autoincrement()) @map("id\"; DROP TABLE \"User\"; --")
+  value String @map("val\"ue")
+
+  @@map("weird\"table")
+}

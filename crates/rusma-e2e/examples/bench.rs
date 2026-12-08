@@ -1,0 +1,107 @@
+//! A small, dependency-free benchmark for the hot path.
+//!
+//! Run with `cargo run --release -p rusma-e2e --example bench`.
+
+use std::time::Instant;
+
+use rusma_e2e::generated::*;
+
+#[tokio::main]
+async fn main() {
+    let db = Client::new("sqlite::memory:").await.expect("connect");
+    db.execute_raw(
+        r#"CREATE TABLE "User" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "email" TEXT NOT NULL UNIQUE,
+            "name" TEXT,
+            "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )"#,
+    )
+    .await
+    .expect("schema");
+
+    let rows: Vec<UserCreateInput> = (0..1_000)
+        .map(|index| UserCreateInput {
+            email: format!("user{index}@example.com"),
+            name: Some(format!("User {index}")),
+            ..Default::default()
+        })
+        .collect();
+    let start = Instant::now();
+    db.user().create_many(rows).exec().await.expect("insert");
+    let insert_elapsed = start.elapsed();
+    println!(
+        "insert 1000 rows: {:?} ({:.0} rows/s)",
+        insert_elapsed,
+        1000.0 / insert_elapsed.as_secs_f64()
+    );
+
+    let start = Instant::now();
+    for index in 0..10_000 {
+        db.user()
+            .find_unique(UserWhereUniqueInput::id((index % 1_000) + 1))
+            .exec()
+            .await
+            .expect("find");
+    }
+    let find_elapsed = start.elapsed();
+    println!(
+        "find_unique x10000: {:?} ({:.0} queries/s)",
+        find_elapsed,
+        10_000.0 / find_elapsed.as_secs_f64()
+    );
+
+    let start = Instant::now();
+    for index in 0..10_000 {
+        let _row: Option<(i32, String, Option<String>, rusma::DateTime<rusma::Utc>)> = db
+            .query_raw(
+                "SELECT \"id\", \"email\", \"name\", \"createdAt\" FROM \"User\" WHERE \"id\" = ?",
+            )
+            .bind((index % 1_000) + 1)
+            .fetch_one()
+            .await
+            .expect("raw find");
+    }
+    let raw_find_elapsed = start.elapsed();
+    println!(
+        "raw find_unique x10000: {:?} ({:.0} queries/s)",
+        raw_find_elapsed,
+        10_000.0 / raw_find_elapsed.as_secs_f64()
+    );
+    println!(
+        "ORM overhead vs raw: {:.1}x",
+        find_elapsed.as_secs_f64() / raw_find_elapsed.as_secs_f64()
+    );
+
+    let start = Instant::now();
+    for _ in 0..1_000 {
+        db.user()
+            .find_many()
+            .where_(UserWhereInput {
+                email: Some(rusma::StringFilter::contains("@example.com")),
+                ..Default::default()
+            })
+            .take(10)
+            .exec()
+            .await
+            .expect("find many");
+    }
+    let filter_elapsed = start.elapsed();
+    println!(
+        "filtered find_many x1000: {:?} ({:.0} queries/s)",
+        filter_elapsed,
+        1_000.0 / filter_elapsed.as_secs_f64()
+    );
+
+    let start = Instant::now();
+    for _ in 0..10_000 {
+        let _ = rusma::id::cuid2();
+        let _ = rusma::id::nanoid();
+    }
+    let id_elapsed = start.elapsed();
+    println!(
+        "cuid2+nanoid x10000: {:?} ({:.0} ids/s)",
+        id_elapsed,
+        20_000.0 / id_elapsed.as_secs_f64()
+    );
+}

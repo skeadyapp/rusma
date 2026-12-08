@@ -1,0 +1,1087 @@
+//! SQL DDL importer and Prisma schema emitter.
+
+use std::collections::HashMap;
+use std::fmt::Write;
+
+use crate::ddl::{Column, ColumnType, ForeignKey, Index, Table};
+use crate::formatter::quote_string;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Word(String),
+    QuotedIdent(String),
+    Str(String),
+    Number(String),
+    Sym(char),
+}
+
+impl Tok {
+    fn word(&self) -> Option<&str> {
+        match self {
+            Tok::Word(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn ident(&self) -> Option<&str> {
+        match self {
+            Tok::Word(value) | Tok::QuotedIdent(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+pub fn parse_sql(input: &str) -> Result<Vec<Table>, String> {
+    let tokens = lex(input)?;
+    let mut tables: Vec<Table> = Vec::new();
+    let mut indexes: Vec<(String, Index)> = Vec::new();
+    let mut position = 0;
+    while position < tokens.len() {
+        match tokens.get(position) {
+            Some(Tok::Word(keyword)) if keyword.eq_ignore_ascii_case("CREATE") => {
+                position += 1;
+                if matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("TABLE"))
+                {
+                    let (table, next) = parse_create_table(&tokens, position + 1)?;
+                    tables.push(table);
+                    position = next;
+                } else if matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("UNIQUE") || value.eq_ignore_ascii_case("INDEX"))
+                {
+                    let unique = matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("UNIQUE"));
+                    if unique {
+                        position += 1;
+                    }
+                    let (table, index, next) = parse_create_index(&tokens, position + 1, unique)?;
+                    if let Some(table) = table {
+                        indexes.push((table, index));
+                    }
+                    position = next;
+                } else {
+                    position = skip_statement(&tokens, position);
+                }
+            }
+            Some(_) => position += 1,
+            None => break,
+        }
+    }
+    for (table_name, index) in indexes {
+        if let Some(table) = tables.iter_mut().find(|table| table.name == table_name) {
+            table.indexes.push(index);
+        }
+    }
+    Ok(tables)
+}
+
+fn parse_create_table(tokens: &[Tok], mut position: usize) -> Result<(Table, usize), String> {
+    if matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("IF")) {
+        position += 1;
+        if matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("NOT"))
+        {
+            position += 1;
+        }
+        if matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("EXISTS"))
+        {
+            position += 1;
+        }
+    }
+    let name = tokens
+        .get(position)
+        .and_then(Tok::ident)
+        .ok_or_else(|| "CREATE TABLE needs a name".to_string())?
+        .to_string();
+    position += 1;
+    if !matches!(tokens.get(position), Some(Tok::Sym('('))) {
+        return Err(format!("CREATE TABLE {name} is missing `(`"));
+    }
+    position += 1;
+    let mut table = Table {
+        name,
+        columns: Vec::new(),
+        primary_key: Vec::new(),
+        unique: Vec::new(),
+        foreign_keys: Vec::new(),
+        indexes: Vec::new(),
+    };
+    let mut depth = 0usize;
+    let mut definition = Vec::new();
+    while let Some(token) = tokens.get(position) {
+        match token {
+            Tok::Sym('(') => {
+                depth += 1;
+                definition.push(token.clone());
+            }
+            Tok::Sym(')') if depth == 0 => {
+                if !definition.is_empty() {
+                    parse_definition(&definition, &mut table)?;
+                }
+                position += 1;
+                break;
+            }
+            Tok::Sym(')') => {
+                depth -= 1;
+                definition.push(token.clone());
+            }
+            Tok::Sym(',') if depth == 0 => {
+                parse_definition(&definition, &mut table)?;
+                definition.clear();
+            }
+            other => definition.push(other.clone()),
+        }
+        position += 1;
+    }
+    while matches!(tokens.get(position), Some(Tok::Sym(';'))) {
+        position += 1;
+    }
+    Ok((table, position))
+}
+
+fn parse_create_index(
+    tokens: &[Tok],
+    mut position: usize,
+    unique: bool,
+) -> Result<(Option<String>, Index, usize), String> {
+    if matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("IF")) {
+        position += 2;
+        if matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("EXISTS"))
+        {
+            position += 1;
+        }
+    }
+    let name = tokens
+        .get(position)
+        .and_then(Tok::ident)
+        .ok_or_else(|| "CREATE INDEX needs a name".to_string())?
+        .to_string();
+    position += 1;
+    if !matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("ON")) {
+        return Err(format!("CREATE INDEX {name} is missing ON"));
+    }
+    position += 1;
+    let table = tokens
+        .get(position)
+        .and_then(Tok::ident)
+        .ok_or_else(|| "CREATE INDEX needs a table".to_string())?
+        .to_string();
+    position += 1;
+    if !matches!(tokens.get(position), Some(Tok::Sym('('))) {
+        return Err(format!("CREATE INDEX {name} is missing a column list"));
+    }
+    position += 1;
+    let mut columns = Vec::new();
+    let mut depth = 0usize;
+    while let Some(token) = tokens.get(position) {
+        match token {
+            Tok::Sym('(') => depth += 1,
+            Tok::Sym(')') if depth == 0 => {
+                position += 1;
+                break;
+            }
+            Tok::Sym(')') => depth -= 1,
+            Tok::Sym(',') if depth == 0 => {}
+            Tok::Word(_) | Tok::QuotedIdent(_) if depth == 0 => {
+                if let Some(value) = token.ident() {
+                    columns.push(value.to_string());
+                }
+            }
+            _ => {}
+        }
+        position += 1;
+    }
+    while matches!(tokens.get(position), Some(Tok::Sym(';'))) {
+        position += 1;
+    }
+    Ok((
+        Some(table),
+        Index {
+            name,
+            columns,
+            unique,
+        },
+        position,
+    ))
+}
+
+fn skip_statement(tokens: &[Tok], mut position: usize) -> usize {
+    while let Some(token) = tokens.get(position) {
+        position += 1;
+        if matches!(token, Tok::Sym(';')) {
+            break;
+        }
+    }
+    position
+}
+
+fn parse_definition(tokens: &[Tok], table: &mut Table) -> Result<(), String> {
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    let mut position = 0;
+    if matches!(tokens.get(position).and_then(Tok::word), Some(value) if value.eq_ignore_ascii_case("CONSTRAINT"))
+    {
+        position += 2;
+    }
+    if let Some(first) = tokens.get(position).and_then(Tok::word) {
+        if first.eq_ignore_ascii_case("PRIMARY") {
+            if let Some(columns) = parenthesized_idents(tokens, position + 2) {
+                table.primary_key = columns;
+            }
+            return Ok(());
+        }
+        if first.eq_ignore_ascii_case("UNIQUE") {
+            if let Some(columns) = parenthesized_idents(tokens, position + 1) {
+                table.unique.push(columns);
+            }
+            return Ok(());
+        }
+        if first.eq_ignore_ascii_case("FOREIGN") {
+            return parse_foreign_key(tokens, position, table);
+        }
+        if first.eq_ignore_ascii_case("CHECK") || first.eq_ignore_ascii_case("EXCLUDE") {
+            return Ok(());
+        }
+    }
+    parse_column(tokens, table)
+}
+
+fn parse_foreign_key(tokens: &[Tok], position: usize, table: &mut Table) -> Result<(), String> {
+    let columns = parenthesized_idents(tokens, position + 2)
+        .ok_or_else(|| format!("FOREIGN KEY on {} is missing columns", table.name))?;
+    let mut cursor = position + 3;
+    while cursor < tokens.len() {
+        if matches!(tokens.get(cursor).and_then(Tok::word), Some(value) if value.eq_ignore_ascii_case("REFERENCES"))
+        {
+            cursor += 1;
+            break;
+        }
+        cursor += 1;
+    }
+    let ref_table = tokens
+        .get(cursor)
+        .and_then(Tok::ident)
+        .ok_or_else(|| format!("FOREIGN KEY on {} is missing a target", table.name))?
+        .to_string();
+    cursor += 1;
+    let ref_columns = parenthesized_idents(tokens, cursor).unwrap_or_default();
+    let on_delete = find_action(tokens, cursor, "DELETE");
+    table.foreign_keys.push(ForeignKey {
+        columns,
+        ref_table,
+        ref_columns,
+        on_delete,
+    });
+    Ok(())
+}
+
+fn find_action(tokens: &[Tok], start: usize, action: &str) -> Option<String> {
+    let mut position = start;
+    while position + 2 < tokens.len() {
+        if matches!(tokens.get(position).and_then(Tok::word), Some(value) if value.eq_ignore_ascii_case("ON"))
+            && matches!(tokens.get(position + 1).and_then(Tok::word), Some(value) if value.eq_ignore_ascii_case(action))
+        {
+            let value = tokens.get(position + 2).and_then(Tok::word)?;
+            let value = if value.eq_ignore_ascii_case("SET") {
+                if let Some(next) = tokens.get(position + 3).and_then(Tok::word) {
+                    format!("{value} {next}")
+                } else {
+                    value.to_string()
+                }
+            } else {
+                value.to_string()
+            };
+            return Some(match value.to_ascii_lowercase().as_str() {
+                "cascade" => "Cascade".into(),
+                "restrict" => "Restrict".into(),
+                "set null" => "SetNull".into(),
+                "set default" => "SetDefault".into(),
+                "no action" => "NoAction".into(),
+                _ => value,
+            });
+        }
+        position += 1;
+    }
+    None
+}
+
+fn parse_column(tokens: &[Tok], table: &mut Table) -> Result<(), String> {
+    let name = tokens
+        .first()
+        .and_then(Tok::ident)
+        .ok_or_else(|| format!("column in {} has no name", table.name))?
+        .to_string();
+    let mut position = 1;
+    let mut type_words = Vec::new();
+    while let Some(token) = tokens.get(position) {
+        match token {
+            Tok::Word(value) if is_constraint_word(value) => break,
+            Tok::Word(value) => type_words.push(value.clone()),
+            Tok::Sym('(') => {
+                let mut inner = String::from("(");
+                position += 1;
+                while let Some(inner_token) = tokens.get(position) {
+                    match inner_token {
+                        Tok::Sym(')') => {
+                            inner.push(')');
+                            break;
+                        }
+                        Tok::Number(value) => inner.push_str(value),
+                        Tok::Sym(',') => inner.push(','),
+                        Tok::Word(value) => inner.push_str(value),
+                        _ => {}
+                    }
+                    position += 1;
+                }
+                type_words.push(inner);
+            }
+            Tok::QuotedIdent(value) => type_words.push(value.clone()),
+            _ => break,
+        }
+        position += 1;
+    }
+    let type_sql = type_words.join(" ");
+    let mut column = Column {
+        name,
+        ty: map_sql_type(&type_sql),
+        nullable: true,
+        default: None,
+        auto_increment: type_sql.to_ascii_lowercase().contains("serial"),
+    };
+    let mut primary = false;
+    while position < tokens.len() {
+        match tokens.get(position) {
+            Some(Tok::Word(value)) if value.eq_ignore_ascii_case("NOT") => {
+                if matches!(tokens.get(position + 1).and_then(Tok::word), Some(next) if next.eq_ignore_ascii_case("NULL"))
+                {
+                    column.nullable = false;
+                    position += 2;
+                    continue;
+                }
+            }
+            Some(Tok::Word(value)) if value.eq_ignore_ascii_case("NULL") => {
+                column.nullable = true;
+            }
+            Some(Tok::Word(value)) if value.eq_ignore_ascii_case("PRIMARY") => {
+                primary = true;
+                column.nullable = false;
+                position += 2;
+                continue;
+            }
+            Some(Tok::Word(value)) if value.eq_ignore_ascii_case("UNIQUE") => {
+                table.unique.push(vec![column.name.clone()]);
+            }
+            Some(Tok::Word(value))
+                if value.eq_ignore_ascii_case("AUTOINCREMENT")
+                    || value.eq_ignore_ascii_case("AUTO_INCREMENT") =>
+            {
+                column.auto_increment = true;
+            }
+            Some(Tok::Word(value)) if value.eq_ignore_ascii_case("DEFAULT") => {
+                position += 1;
+                let start = position;
+                let mut depth = 0usize;
+                while position < tokens.len() {
+                    match tokens.get(position) {
+                        Some(Tok::Sym('(')) => depth += 1,
+                        Some(Tok::Sym(')')) if depth > 0 => depth -= 1,
+                        Some(Tok::Word(value)) if depth == 0 && is_constraint_word(value) => break,
+                        _ => {}
+                    }
+                    position += 1;
+                }
+                column.default = Some(format_default(&tokens[start..position]));
+                continue;
+            }
+            Some(Tok::Word(value)) if value.eq_ignore_ascii_case("REFERENCES") => {
+                position += 1;
+                let ref_table = tokens
+                    .get(position)
+                    .and_then(Tok::ident)
+                    .unwrap_or_default()
+                    .to_string();
+                position += 1;
+                let ref_columns = parenthesized_idents(tokens, position).unwrap_or_default();
+                table.foreign_keys.push(ForeignKey {
+                    columns: vec![column.name.clone()],
+                    ref_table,
+                    ref_columns,
+                    on_delete: find_action(tokens, position, "DELETE"),
+                });
+                continue;
+            }
+            _ => {}
+        }
+        position += 1;
+    }
+    if primary {
+        table.primary_key = vec![column.name.clone()];
+    }
+    table.columns.push(column);
+    Ok(())
+}
+
+fn parenthesized_idents(tokens: &[Tok], start: usize) -> Option<Vec<String>> {
+    let mut position = start;
+    while position < tokens.len() && !matches!(tokens.get(position), Some(Tok::Sym('('))) {
+        position += 1;
+    }
+    if position >= tokens.len() {
+        return None;
+    }
+    position += 1;
+    let mut values = Vec::new();
+    while let Some(token) = tokens.get(position) {
+        match token {
+            Tok::Sym(')') => break,
+            Tok::Sym(',') => {}
+            Tok::Word(_) | Tok::QuotedIdent(_) => {
+                if let Some(value) = token.ident() {
+                    values.push(value.to_string());
+                }
+            }
+            _ => {}
+        }
+        position += 1;
+    }
+    Some(values)
+}
+
+fn is_constraint_word(value: &str) -> bool {
+    [
+        "PRIMARY",
+        "NOT",
+        "NULL",
+        "UNIQUE",
+        "DEFAULT",
+        "REFERENCES",
+        "CHECK",
+        "GENERATED",
+        "AUTOINCREMENT",
+        "AUTO_INCREMENT",
+        "COLLATE",
+        "CONSTRAINT",
+        "COMMENT",
+    ]
+    .iter()
+    .any(|candidate| value.eq_ignore_ascii_case(candidate))
+}
+
+pub fn map_sql_type(value: &str) -> ColumnType {
+    let lower = value.to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or(&lower).trim();
+    if base.contains("serial") || base.contains("int8") || base == "bigint" {
+        return ColumnType::BigInt;
+    }
+    if base.contains("int") {
+        return ColumnType::Integer;
+    }
+    if base.contains("char")
+        || base.contains("text")
+        || base.contains("clob")
+        || base.contains("citext")
+    {
+        return ColumnType::Text;
+    }
+    if base.contains("double") || base.contains("float8") {
+        return ColumnType::Double;
+    }
+    if base.contains("real") || base.contains("float4") || base.contains("float") {
+        return ColumnType::Real;
+    }
+    if base.contains("numeric") || base.contains("decimal") || base.contains("money") {
+        return ColumnType::Decimal;
+    }
+    if base.contains("bool") {
+        return ColumnType::Boolean;
+    }
+    if base.contains("timestamp") || base.contains("datetime") {
+        return ColumnType::DateTime;
+    }
+    if base == "date" {
+        return ColumnType::Date;
+    }
+    if base.starts_with("time") {
+        return ColumnType::Time;
+    }
+    if base.contains("jsonb") {
+        return ColumnType::Jsonb;
+    }
+    if base.contains("json") {
+        return ColumnType::Json;
+    }
+    if base.contains("blob") || base.contains("bytea") || base.contains("binary") {
+        return ColumnType::Bytes;
+    }
+    if base.contains("uuid") {
+        return ColumnType::Uuid;
+    }
+    ColumnType::Unsupported(value.to_string())
+}
+
+fn format_default(tokens: &[Tok]) -> String {
+    let mut out = String::new();
+    for token in tokens {
+        match token {
+            Tok::Str(value) => {
+                out.push('\'');
+                out.push_str(&value.replace('\'', "''"));
+                out.push('\'');
+            }
+            Tok::Word(value) if value.eq_ignore_ascii_case("CURRENT_TIMESTAMP") => {
+                out.push_str("CURRENT_TIMESTAMP");
+            }
+            Tok::Word(value) | Tok::Number(value) => {
+                if !out.is_empty() && !out.ends_with('(') {
+                    out.push(' ');
+                }
+                out.push_str(value);
+            }
+            Tok::Sym('(') => out.push('('),
+            Tok::Sym(')') => out.push(')'),
+            Tok::Sym(',') => out.push(','),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn lex(input: &str) -> Result<Vec<Tok>, String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut tokens = Vec::new();
+    let mut position = 0;
+    while position < chars.len() {
+        let ch = chars[position];
+        if ch.is_whitespace() {
+            position += 1;
+            continue;
+        }
+        if ch == '-' && chars.get(position + 1) == Some(&'-') {
+            while position < chars.len() && chars[position] != '\n' {
+                position += 1;
+            }
+            continue;
+        }
+        if ch == '/' && chars.get(position + 1) == Some(&'*') {
+            position += 2;
+            while position + 1 < chars.len()
+                && !(chars[position] == '*' && chars[position + 1] == '/')
+            {
+                position += 1;
+            }
+            position = (position + 2).min(chars.len());
+            continue;
+        }
+        match ch {
+            '"' | '`' => {
+                let quote = ch;
+                position += 1;
+                let mut value = String::new();
+                while position < chars.len() {
+                    if chars[position] == quote {
+                        if chars.get(position + 1) == Some(&quote) {
+                            value.push(quote);
+                            position += 2;
+                            continue;
+                        }
+                        position += 1;
+                        break;
+                    }
+                    value.push(chars[position]);
+                    position += 1;
+                }
+                tokens.push(Tok::QuotedIdent(value));
+            }
+            '[' => {
+                position += 1;
+                let mut value = String::new();
+                while position < chars.len() && chars[position] != ']' {
+                    value.push(chars[position]);
+                    position += 1;
+                }
+                position += 1;
+                tokens.push(Tok::QuotedIdent(value));
+            }
+            '\'' => {
+                position += 1;
+                let mut value = String::new();
+                while position < chars.len() {
+                    if chars[position] == '\'' {
+                        if chars.get(position + 1) == Some(&'\'') {
+                            value.push('\'');
+                            position += 2;
+                            continue;
+                        }
+                        position += 1;
+                        break;
+                    }
+                    value.push(chars[position]);
+                    position += 1;
+                }
+                tokens.push(Tok::Str(value));
+            }
+            '(' | ')' | ',' | ';' | '.' | '=' => {
+                tokens.push(Tok::Sym(ch));
+                position += 1;
+            }
+            _ if ch.is_ascii_digit()
+                || (ch == '-'
+                    && chars
+                        .get(position + 1)
+                        .is_some_and(|next| next.is_ascii_digit())) =>
+            {
+                let mut value = String::new();
+                if ch == '-' {
+                    value.push('-');
+                    position += 1;
+                }
+                while position < chars.len()
+                    && (chars[position].is_ascii_digit() || chars[position] == '.')
+                {
+                    value.push(chars[position]);
+                    position += 1;
+                }
+                tokens.push(Tok::Number(value));
+            }
+            _ if ch.is_alphabetic() || ch == '_' || ch == '$' => {
+                let mut value = String::new();
+                while position < chars.len()
+                    && (chars[position].is_alphanumeric()
+                        || chars[position] == '_'
+                        || chars[position] == '$')
+                {
+                    value.push(chars[position]);
+                    position += 1;
+                }
+                tokens.push(Tok::Word(value));
+            }
+            _ => {
+                return Err(format!("unexpected character `{ch}` in SQL"));
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+struct RelationMeta {
+    child_table: String,
+    target_table: String,
+    child_field: String,
+    parent_field: String,
+    relation_name: Option<String>,
+    fk_columns: Vec<String>,
+    ref_columns: Vec<String>,
+    on_delete: Option<String>,
+}
+
+pub fn to_prisma_schema(tables: &[Table], provider: &str) -> String {
+    let mut model_names: HashMap<String, String> = HashMap::new();
+    let mut used_names: HashMap<String, usize> = HashMap::new();
+    for table in tables {
+        let base = pascal_case(&singularize(&table.name));
+        let count = used_names.entry(base.clone()).or_insert(0);
+        let name = if *count == 0 {
+            base.clone()
+        } else {
+            format!("{base}{}", *count + 1)
+        };
+        *count += 1;
+        model_names.insert(table.name.clone(), name);
+    }
+
+    let mut relation_metas: Vec<RelationMeta> = Vec::new();
+    for table in tables {
+        let mut per_target: HashMap<&str, usize> = HashMap::new();
+        for foreign_key in &table.foreign_keys {
+            *per_target
+                .entry(foreign_key.ref_table.as_str())
+                .or_insert(0) += 1;
+        }
+        for foreign_key in &table.foreign_keys {
+            if !model_names.contains_key(&foreign_key.ref_table) {
+                continue;
+            }
+            let count = per_target
+                .get(foreign_key.ref_table.as_str())
+                .copied()
+                .unwrap_or(1);
+            let mut child_field = prisma_ident(&singularize(&foreign_key.ref_table));
+            let mut parent_field = prisma_ident(&pluralize(&table.name));
+            let relation_name = if count > 1 {
+                let suffix = prisma_ident(&foreign_key.columns.join("_"));
+                child_field = format!("{child_field}_{suffix}");
+                parent_field = format!("{parent_field}_{suffix}");
+                Some(format!(
+                    "{}_{}",
+                    model_names.get(&table.name).cloned().unwrap_or_default(),
+                    foreign_key.columns.join("_")
+                ))
+            } else {
+                None
+            };
+            relation_metas.push(RelationMeta {
+                child_table: table.name.clone(),
+                target_table: foreign_key.ref_table.clone(),
+                child_field,
+                parent_field,
+                relation_name,
+                fk_columns: foreign_key.columns.clone(),
+                ref_columns: foreign_key.ref_columns.clone(),
+                on_delete: foreign_key.on_delete.clone(),
+            });
+        }
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "datasource db {{");
+    let _ = writeln!(out, "  provider = \"{provider}\"");
+    let _ = writeln!(out, "}}\n");
+
+    for table in tables {
+        let model = model_names.get(&table.name).unwrap();
+        let _ = writeln!(out, "model {model} {{");
+        let mut field_names: HashMap<String, String> = HashMap::new();
+        let mut used_fields: Vec<String> = Vec::new();
+        for column in &table.columns {
+            let mut field = prisma_ident(&column.name);
+            let mut suffix = 2;
+            while used_fields.contains(&field) {
+                field = format!("{}_{suffix}", prisma_ident(&column.name));
+                suffix += 1;
+            }
+            used_fields.push(field.clone());
+            field_names.insert(column.name.clone(), field.clone());
+            let ty = prisma_type(&column.ty, provider);
+            let optional = column.nullable && !table.primary_key.contains(&column.name);
+            let mut annotations = Vec::new();
+            if table.primary_key.len() == 1 && table.primary_key[0] == column.name {
+                annotations.push("@id".to_string());
+            }
+            if column.auto_increment {
+                annotations.push("@default(autoincrement())".to_string());
+            } else if let Some(default) = &column.default
+                && let Some(value) = prisma_default(default)
+            {
+                annotations.push(format!("@default({value})"));
+            }
+            if table
+                .unique
+                .iter()
+                .any(|unique| unique.len() == 1 && unique[0] == column.name)
+            {
+                annotations.push("@unique".to_string());
+            }
+            if field != column.name {
+                annotations.push(format!("@map({})", quote_string(&column.name)));
+            }
+            let type_suffix = if optional { "?" } else { "" };
+            let _ = writeln!(
+                out,
+                "  {field} {ty}{type_suffix}{}",
+                if annotations.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", annotations.join(" "))
+                }
+            );
+        }
+
+        for relation in relation_metas
+            .iter()
+            .filter(|relation| relation.child_table == table.name)
+        {
+            let target_model = model_names.get(&relation.target_table).unwrap();
+            let mut field = relation.child_field.clone();
+            while used_fields.contains(&field) {
+                field.push('_');
+            }
+            used_fields.push(field.clone());
+            let fields = relation
+                .fk_columns
+                .iter()
+                .map(|column| {
+                    field_names
+                        .get(column)
+                        .cloned()
+                        .unwrap_or_else(|| prisma_ident(column))
+                })
+                .collect::<Vec<_>>();
+            let references = relation
+                .ref_columns
+                .iter()
+                .map(|column| prisma_ident(column))
+                .collect::<Vec<_>>();
+            let name = relation
+                .relation_name
+                .as_ref()
+                .map(|name| format!("{name:?}, "))
+                .unwrap_or_default();
+            let action = relation
+                .on_delete
+                .as_ref()
+                .map(|action| format!(", onDelete: {action}"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  {field} {target_model} @relation({name}fields: [{}], references: [{}]{action})",
+                fields.join(", "),
+                references.join(", ")
+            );
+        }
+
+        for relation in relation_metas
+            .iter()
+            .filter(|relation| relation.target_table == table.name)
+        {
+            let child_model = model_names.get(&relation.child_table).unwrap();
+            let mut field = relation.parent_field.clone();
+            while used_fields.contains(&field) {
+                field.push('_');
+            }
+            used_fields.push(field.clone());
+            let name = relation
+                .relation_name
+                .as_ref()
+                .map(|name| format!("({name:?})"))
+                .unwrap_or_default();
+            let _ = writeln!(out, "  {field} {child_model}[] @relation{name}");
+        }
+
+        if table.primary_key.len() > 1 {
+            let fields = table
+                .primary_key
+                .iter()
+                .map(|column| {
+                    field_names
+                        .get(column)
+                        .cloned()
+                        .unwrap_or_else(|| prisma_ident(column))
+                })
+                .collect::<Vec<_>>();
+            let _ = writeln!(out, "  @@id([{}])", fields.join(", "));
+        }
+        for unique in &table.unique {
+            if unique.len() > 1 {
+                let fields = unique
+                    .iter()
+                    .map(|column| {
+                        field_names
+                            .get(column)
+                            .cloned()
+                            .unwrap_or_else(|| prisma_ident(column))
+                    })
+                    .collect::<Vec<_>>();
+                let _ = writeln!(out, "  @@unique([{}])", fields.join(", "));
+            }
+        }
+        for index in &table.indexes {
+            let fields = index
+                .columns
+                .iter()
+                .map(|column| {
+                    field_names
+                        .get(column)
+                        .cloned()
+                        .unwrap_or_else(|| prisma_ident(column))
+                })
+                .collect::<Vec<_>>();
+            let _ = writeln!(out, "  @@index([{}])", fields.join(", "));
+        }
+        if table.primary_key.is_empty() && table.unique.is_empty() {
+            let fields = table
+                .columns
+                .iter()
+                .map(|column| {
+                    field_names
+                        .get(&column.name)
+                        .cloned()
+                        .unwrap_or_else(|| prisma_ident(&column.name))
+                })
+                .collect::<Vec<_>>();
+            let _ = writeln!(out, "  @@unique([{}])", fields.join(", "));
+        }
+        if model != &table.name {
+            let _ = writeln!(out, "  @@map({})", quote_string(&table.name));
+        }
+        let _ = writeln!(out, "}}\n");
+    }
+    out
+}
+
+fn prisma_type(ty: &ColumnType, provider: &str) -> String {
+    match ty {
+        ColumnType::Text => "String".into(),
+        ColumnType::Integer => "Int".into(),
+        ColumnType::BigInt => "BigInt".into(),
+        ColumnType::Real | ColumnType::Double => "Float".into(),
+        ColumnType::Boolean => "Boolean".into(),
+        ColumnType::DateTime | ColumnType::Date | ColumnType::Time => "DateTime".into(),
+        ColumnType::Json | ColumnType::Jsonb => "Json".into(),
+        ColumnType::Bytes => "Bytes".into(),
+        ColumnType::Uuid => {
+            if provider == "postgresql" {
+                "String @db.Uuid".into()
+            } else {
+                "String".into()
+            }
+        }
+        ColumnType::Decimal => "Decimal".into(),
+        ColumnType::Array(inner) => format!("{}[]", prisma_type(inner, provider)),
+        ColumnType::Unsupported(_) => "String".into(),
+    }
+}
+
+fn prisma_default(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("NULL") {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+        || trimmed.eq_ignore_ascii_case("now()")
+        || trimmed.to_ascii_lowercase().contains("datetime('now')")
+    {
+        return Some("now()".into());
+    }
+    if trimmed.eq_ignore_ascii_case("gen_random_uuid()")
+        || trimmed.eq_ignore_ascii_case("uuid_generate_v4()")
+    {
+        return Some("uuid()".into());
+    }
+    if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+        return Some(trimmed.to_string());
+    }
+    if trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || ch == '.' || ch == '-')
+    {
+        return Some(trimmed.to_string());
+    }
+    Some(format!("dbgenerated({})", quote_string(trimmed)))
+}
+
+fn pascal_case(value: &str) -> String {
+    let mut out = String::new();
+    let mut capitalize = true;
+    for ch in value.chars() {
+        if ch.is_alphanumeric() {
+            if capitalize {
+                out.extend(ch.to_uppercase());
+                capitalize = false;
+            } else {
+                out.push(ch);
+            }
+        } else {
+            capitalize = true;
+        }
+    }
+    if out.is_empty() {
+        out.push_str("Model");
+    }
+    if out.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+fn singularize(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    if lower.ends_with("ies") && value.len() > 3 {
+        let mut out = value[..value.len() - 3].to_string();
+        out.push('y');
+        return out;
+    }
+    for suffix in ["sses", "shes", "ches", "xes", "zes"] {
+        if lower.ends_with(suffix) {
+            return value[..value.len() - 2].to_string();
+        }
+    }
+    if lower.ends_with('s') && !lower.ends_with("ss") && value.len() > 1 {
+        return value[..value.len() - 1].to_string();
+    }
+    value.to_string()
+}
+
+fn pluralize(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    if lower.ends_with('s') || lower.ends_with("sh") || lower.ends_with("ch") {
+        format!("{value}es")
+    } else if lower.ends_with('y')
+        && value.len() > 1
+        && !matches!(
+            value.chars().nth(value.len() - 2),
+            Some('a' | 'e' | 'i' | 'o' | 'u')
+        )
+    {
+        format!("{}ies", &value[..value.len() - 1])
+    } else {
+        format!("{value}s")
+    }
+}
+
+fn prisma_ident(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push('_');
+    }
+    if out.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sqlite_tables() {
+        let sql = r#"
+            CREATE TABLE "User" (
+                "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+                "email" TEXT NOT NULL UNIQUE,
+                "name" TEXT,
+                "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE "Post" (
+                "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+                "title" TEXT NOT NULL,
+                "authorId" INTEGER NOT NULL REFERENCES "User"("id") ON DELETE CASCADE
+            );
+            CREATE INDEX "Post_authorId_idx" ON "Post"("authorId");
+        "#;
+        let tables = parse_sql(sql).unwrap();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].columns.len(), 4);
+        assert_eq!(tables[0].primary_key, vec!["id"]);
+        assert_eq!(tables[1].foreign_keys.len(), 1);
+        assert_eq!(tables[1].indexes.len(), 1);
+    }
+
+    #[test]
+    fn emits_a_parseable_prisma_schema() {
+        let sql = r#"
+            CREATE TABLE "User" (
+                "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+                "email" TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE "Post" (
+                "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+                "title" TEXT NOT NULL,
+                "authorId" INTEGER NOT NULL REFERENCES "User"("id") ON DELETE CASCADE
+            );
+        "#;
+        let schema = to_prisma_schema(&parse_sql(sql).unwrap(), "sqlite");
+        let parsed = crate::parse_and_validate(&schema);
+        assert!(parsed.is_ok(), "{schema}\n{parsed:?}");
+    }
+}

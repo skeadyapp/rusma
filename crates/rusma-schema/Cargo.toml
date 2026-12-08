@@ -1,0 +1,9 @@
+[package]
+name = "rusma-schema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Prisma schema parser, formatter and validator for Rusma"
+
+[dependencies]

@@ -4,3 +4,8 @@
 *.db
 *.db-shm
 *.db-wal
+/benchmarks/compare/target
+/benchmarks/compare/Cargo.lock
+benchmarks/js/node_modules/
+benchmarks/js/generated/
+benchmarks/js/.env

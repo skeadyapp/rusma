@@ -1,8 +1,53 @@
-[package]
-name = "rusma"
+[workspace]
+resolver = "3"
+members = [
+    "crates/rusma",
+    "crates/rusma-schema",
+    "crates/rusma-sql",
+    "crates/rusma-codegen",
+    "crates/rusma-macros",
+    "crates/rusma-cli",
+    "crates/rusma-e2e",
+]
+exclude = ["benchmarks/compare", "benchmarks/js"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "A Prisma-like ORM for Rust driven by schema.prisma"
+rust-version = "1.94"
 
-[dependencies]
+[workspace.dependencies]
+rusma = { path = "crates/rusma", version = "0.1.0" }
+rusma-schema = { path = "crates/rusma-schema", version = "0.1.0" }
+rusma-sql = { path = "crates/rusma-sql", version = "0.1.0" }
+rusma-codegen = { path = "crates/rusma-codegen", version = "0.1.0" }
+rusma-macros = { path = "crates/rusma-macros", version = "0.1.0" }
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", default-features = false, features = [
+    "full",
+    "parsing",
+    "printing",
+    "clone-impls",
+    "proc-macro",
+] }
+
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "runtime-tokio",
+    "postgres",
+    "sqlite",
+    "chrono",
+    "uuid",
+    "json",
+    "rust_decimal",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+serde_json = "1"
+rust_decimal = { version = "1", features = ["serde"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

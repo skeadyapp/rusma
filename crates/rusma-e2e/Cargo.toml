@@ -1,0 +1,20 @@
+[package]
+name = "rusma-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[build-dependencies]
+rusma-schema.workspace = true
+rusma-codegen.workspace = true
+
+[dependencies]
+rusma.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

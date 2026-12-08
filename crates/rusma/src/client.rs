@@ -1,0 +1,520 @@
+//! Connection handling, query execution and transactions.
+
+use std::ops::Deref;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde_json::Value;
+use sqlx::AssertSqlSafe;
+use sqlx::postgres::{PgArguments, PgPool, PgPoolOptions};
+use sqlx::query::Query;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::{Postgres, Sqlite};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use rusma_sql::{Dialect, Param, SqlBuilder};
+
+use crate::error::Error;
+use crate::model::Model;
+use crate::row::{FromRusmaRow, Row};
+
+pub(crate) enum Conn {
+    Postgres(PgPool),
+    Sqlite(SqlitePool),
+    PostgresTx(Mutex<Option<sqlx::Transaction<'static, Postgres>>>),
+    SqliteTx(Mutex<Option<sqlx::Transaction<'static, Sqlite>>>),
+}
+
+#[derive(Clone)]
+pub struct Client {
+    pub(crate) conn: Arc<Conn>,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("dialect", &self.dialect())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Client {
+    pub async fn connect(url: &str) -> Result<Self, Error> {
+        let url = url.trim();
+        if url.is_empty() {
+            return Err(Error::Config("DATABASE_URL is empty".into()));
+        }
+        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            let pool = PgPoolOptions::new()
+                .max_connections(10)
+                .connect(url)
+                .await
+                .map_err(Error::from_sqlx)?;
+            return Ok(Self {
+                conn: Arc::new(Conn::Postgres(pool)),
+            });
+        }
+        if is_sqlite_url(url) {
+            let options = SqliteConnectOptions::from_str(url)
+                .map_err(|error| Error::Config(format!("invalid SQLite URL: {error}")))?
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let max_connections = if is_memory_sqlite(url) { 1 } else { 5 };
+            let pool = SqlitePoolOptions::new()
+                .max_connections(max_connections)
+                .connect_with(options)
+                .await
+                .map_err(Error::from_sqlx)?;
+            return Ok(Self {
+                conn: Arc::new(Conn::Sqlite(pool)),
+            });
+        }
+        Err(Error::Config(format!(
+            "unsupported database URL `{url}`; expected postgres:// or sqlite:"
+        )))
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        match &*self.conn {
+            Conn::Postgres(_) | Conn::PostgresTx(_) => Dialect::Postgres,
+            Conn::Sqlite(_) | Conn::SqliteTx(_) => Dialect::Sqlite,
+        }
+    }
+
+    pub fn is_transaction(&self) -> bool {
+        matches!(&*self.conn, Conn::PostgresTx(_) | Conn::SqliteTx(_))
+    }
+
+    pub async fn begin(&self) -> Result<Transaction, Error> {
+        let conn = match &*self.conn {
+            Conn::Postgres(pool) => Conn::PostgresTx(Mutex::new(Some(
+                pool.begin().await.map_err(Error::from_sqlx)?,
+            ))),
+            Conn::Sqlite(pool) => Conn::SqliteTx(Mutex::new(Some(
+                pool.begin().await.map_err(Error::from_sqlx)?,
+            ))),
+            _ => {
+                return Err(Error::InvalidQuery(
+                    "nested transactions are not supported".into(),
+                ));
+            }
+        };
+        Ok(Transaction {
+            client: Self {
+                conn: Arc::new(conn),
+            },
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn fetch_rows(
+        &self,
+        sql: &str,
+        params: Vec<Param>,
+    ) -> Result<Vec<Row>, Error> {
+        match &*self.conn {
+            Conn::Postgres(pool) => {
+                let query = bind_postgres(sql, params);
+                let rows = query.fetch_all(pool).await.map_err(Error::from_sqlx)?;
+                Ok(rows.into_iter().map(Row::Postgres).collect())
+            }
+            Conn::Sqlite(pool) => {
+                let query = bind_sqlite(sql, params);
+                let rows = query.fetch_all(pool).await.map_err(Error::from_sqlx)?;
+                Ok(rows.into_iter().map(Row::Sqlite).collect())
+            }
+            Conn::PostgresTx(tx) => {
+                let mut guard = tx.lock().await;
+                let tx = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("transaction has already finished".into())
+                })?;
+                let query = bind_postgres(sql, params);
+                let rows = query.fetch_all(&mut **tx).await.map_err(Error::from_sqlx)?;
+                Ok(rows.into_iter().map(Row::Postgres).collect())
+            }
+            Conn::SqliteTx(tx) => {
+                let mut guard = tx.lock().await;
+                let tx = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("transaction has already finished".into())
+                })?;
+                let query = bind_sqlite(sql, params);
+                let rows = query.fetch_all(&mut **tx).await.map_err(Error::from_sqlx)?;
+                Ok(rows.into_iter().map(Row::Sqlite).collect())
+            }
+        }
+    }
+
+    pub(crate) async fn execute_sql(&self, sql: &str, params: Vec<Param>) -> Result<u64, Error> {
+        match &*self.conn {
+            Conn::Postgres(pool) => {
+                let query = bind_postgres(sql, params);
+                let result = query.execute(pool).await.map_err(Error::from_sqlx)?;
+                Ok(result.rows_affected())
+            }
+            Conn::Sqlite(pool) => {
+                let query = bind_sqlite(sql, params);
+                let result = query.execute(pool).await.map_err(Error::from_sqlx)?;
+                Ok(result.rows_affected())
+            }
+            Conn::PostgresTx(tx) => {
+                let mut guard = tx.lock().await;
+                let tx = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("transaction has already finished".into())
+                })?;
+                let query = bind_postgres(sql, params);
+                let result = query.execute(&mut **tx).await.map_err(Error::from_sqlx)?;
+                Ok(result.rows_affected())
+            }
+            Conn::SqliteTx(tx) => {
+                let mut guard = tx.lock().await;
+                let tx = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("transaction has already finished".into())
+                })?;
+                let query = bind_sqlite(sql, params);
+                let result = query.execute(&mut **tx).await.map_err(Error::from_sqlx)?;
+                Ok(result.rows_affected())
+            }
+        }
+    }
+
+    pub async fn fetch_models<M: Model>(&self, builder: SqlBuilder) -> Result<Vec<M>, Error> {
+        let (sql, params) = builder.finish();
+        let rows = self.fetch_rows(&sql, params).await?;
+        rows.iter().map(M::from_row).collect()
+    }
+
+    pub(crate) async fn fetch_models_static<M: Model>(
+        &self,
+        sql: &'static str,
+        params: Vec<Param>,
+    ) -> Result<Vec<M>, Error> {
+        let rows = self.fetch_rows_static(sql, params).await?;
+        rows.iter().map(M::from_row).collect()
+    }
+
+    pub(crate) async fn fetch_one_model_static<M: Model>(
+        &self,
+        sql: &'static str,
+        params: Vec<Param>,
+    ) -> Result<Option<M>, Error> {
+        let mut rows = self.fetch_models_static::<M>(sql, params).await?;
+        Ok(rows.pop())
+    }
+
+    pub(crate) async fn fetch_one_scalar_i64_static(
+        &self,
+        sql: &'static str,
+        params: Vec<Param>,
+    ) -> Result<i64, Error> {
+        let rows = self.fetch_rows_static(sql, params).await?;
+        let row = rows.first().ok_or(Error::NotFound)?;
+        row.get_i64(0)
+    }
+
+    pub(crate) async fn fetch_rows_static(
+        &self,
+        sql: &'static str,
+        params: Vec<Param>,
+    ) -> Result<Vec<Row>, Error> {
+        match &*self.conn {
+            Conn::Postgres(pool) => {
+                let query = bind_postgres_static(sql, params);
+                let rows = query.fetch_all(pool).await.map_err(Error::from_sqlx)?;
+                Ok(rows.into_iter().map(Row::Postgres).collect())
+            }
+            Conn::Sqlite(pool) => {
+                let query = bind_sqlite_static(sql, params);
+                let rows = query.fetch_all(pool).await.map_err(Error::from_sqlx)?;
+                Ok(rows.into_iter().map(Row::Sqlite).collect())
+            }
+            Conn::PostgresTx(tx) => {
+                let mut guard = tx.lock().await;
+                let tx = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("transaction has already finished".into())
+                })?;
+                let query = bind_postgres_static(sql, params);
+                let rows = query.fetch_all(&mut **tx).await.map_err(Error::from_sqlx)?;
+                Ok(rows.into_iter().map(Row::Postgres).collect())
+            }
+            Conn::SqliteTx(tx) => {
+                let mut guard = tx.lock().await;
+                let tx = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("transaction has already finished".into())
+                })?;
+                let query = bind_sqlite_static(sql, params);
+                let rows = query.fetch_all(&mut **tx).await.map_err(Error::from_sqlx)?;
+                Ok(rows.into_iter().map(Row::Sqlite).collect())
+            }
+        }
+    }
+
+    pub async fn fetch_one_model<M: Model>(&self, builder: SqlBuilder) -> Result<Option<M>, Error> {
+        let mut rows = self.fetch_models::<M>(builder).await?;
+        Ok(rows.pop())
+    }
+
+    pub async fn fetch_one_scalar_i64(&self, builder: SqlBuilder) -> Result<i64, Error> {
+        let (sql, params) = builder.finish();
+        let rows = self.fetch_rows(&sql, params).await?;
+        let row = rows.first().ok_or(Error::NotFound)?;
+        row.get_i64(0)
+    }
+
+    pub async fn execute_builder(&self, builder: SqlBuilder) -> Result<u64, Error> {
+        let (sql, params) = builder.finish();
+        self.execute_sql(&sql, params).await
+    }
+
+    pub fn query_raw<'a>(&'a self, sql: &str) -> RawQuery<'a> {
+        RawQuery {
+            client: self,
+            sql: sql.to_string(),
+            params: Vec::new(),
+        }
+    }
+
+    /// Execute a statement that returns no rows. Useful for migrations.
+    pub async fn execute(&self, sql: &str) -> Result<u64, Error> {
+        self.execute_sql(sql, Vec::new()).await
+    }
+}
+
+pub struct Transaction {
+    client: Client,
+}
+
+impl Transaction {
+    pub fn client(&self) -> Client {
+        self.client.clone()
+    }
+
+    pub async fn commit(self) -> Result<(), Error> {
+        self.client.finish_transaction(true).await
+    }
+
+    pub async fn rollback(self) -> Result<(), Error> {
+        self.client.finish_transaction(false).await
+    }
+}
+
+impl Deref for Transaction {
+    type Target = Client;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl Client {
+    async fn finish_transaction(&self, commit: bool) -> Result<(), Error> {
+        match &*self.conn {
+            Conn::PostgresTx(tx) => {
+                let mut guard = tx.lock().await;
+                let tx = guard.take().ok_or_else(|| {
+                    Error::InvalidQuery("transaction has already finished".into())
+                })?;
+                if commit {
+                    tx.commit().await.map_err(Error::from_sqlx)
+                } else {
+                    tx.rollback().await.map_err(Error::from_sqlx)
+                }
+            }
+            Conn::SqliteTx(tx) => {
+                let mut guard = tx.lock().await;
+                let tx = guard.take().ok_or_else(|| {
+                    Error::InvalidQuery("transaction has already finished".into())
+                })?;
+                if commit {
+                    tx.commit().await.map_err(Error::from_sqlx)
+                } else {
+                    tx.rollback().await.map_err(Error::from_sqlx)
+                }
+            }
+            _ => Err(Error::InvalidQuery("not a transaction client".into())),
+        }
+    }
+}
+
+pub struct RawQuery<'a> {
+    client: &'a Client,
+    sql: String,
+    params: Vec<Param>,
+}
+
+impl<'a> RawQuery<'a> {
+    pub fn bind(mut self, value: impl IntoParam) -> Self {
+        self.params.push(value.into_param());
+        self
+    }
+
+    pub async fn fetch_all<T: FromRusmaRow>(self) -> Result<Vec<T>, Error> {
+        let rows = self.client.fetch_rows(&self.sql, self.params).await?;
+        rows.iter().map(T::from_rusma_row).collect()
+    }
+
+    pub async fn fetch_one<T: FromRusmaRow>(self) -> Result<Option<T>, Error> {
+        let mut rows = self.fetch_all::<T>().await?;
+        Ok(rows.pop())
+    }
+
+    pub async fn execute(self) -> Result<u64, Error> {
+        self.client.execute_sql(&self.sql, self.params).await
+    }
+}
+
+pub trait IntoParam {
+    fn into_param(self) -> Param;
+}
+
+impl IntoParam for Param {
+    fn into_param(self) -> Param {
+        self
+    }
+}
+
+macro_rules! impl_into_param {
+    ($ty:ty, $variant:ident) => {
+        impl IntoParam for $ty {
+            fn into_param(self) -> Param {
+                Param::$variant(self)
+            }
+        }
+    };
+}
+
+impl_into_param!(bool, Bool);
+impl_into_param!(i32, I32);
+impl_into_param!(i64, I64);
+impl_into_param!(f64, F64);
+impl_into_param!(String, Text);
+impl_into_param!(Vec<u8>, Bytes);
+impl_into_param!(DateTime<Utc>, DateTime);
+impl_into_param!(Decimal, Decimal);
+impl_into_param!(Value, Json);
+impl_into_param!(Uuid, Uuid);
+impl_into_param!(Vec<String>, ArrayText);
+impl_into_param!(Vec<i32>, ArrayI32);
+impl_into_param!(Vec<i64>, ArrayI64);
+impl_into_param!(Vec<f64>, ArrayF64);
+impl_into_param!(Vec<bool>, ArrayBool);
+impl_into_param!(Vec<Uuid>, ArrayUuid);
+impl_into_param!(Vec<DateTime<Utc>>, ArrayDateTime);
+impl_into_param!(Vec<Decimal>, ArrayDecimal);
+impl_into_param!(Vec<Value>, ArrayJson);
+
+impl IntoParam for &str {
+    fn into_param(self) -> Param {
+        Param::Text(self.to_string())
+    }
+}
+
+impl<T: IntoParam> IntoParam for Option<T> {
+    fn into_param(self) -> Param {
+        match self {
+            Some(value) => value.into_param(),
+            None => Param::Null,
+        }
+    }
+}
+
+fn bind_postgres<'q>(sql: &'q str, params: Vec<Param>) -> Query<'q, Postgres, PgArguments> {
+    bind_postgres_params(sqlx::query(AssertSqlSafe(sql)), params)
+}
+
+fn bind_postgres_static(
+    sql: &'static str,
+    params: Vec<Param>,
+) -> Query<'static, Postgres, PgArguments> {
+    bind_postgres_params(sqlx::query(sql), params)
+}
+
+fn bind_postgres_params<'q>(
+    mut query: Query<'q, Postgres, PgArguments>,
+    params: Vec<Param>,
+) -> Query<'q, Postgres, PgArguments> {
+    for param in params {
+        query = match param {
+            Param::Null => query.bind(Option::<String>::None),
+            Param::Bool(value) => query.bind(value),
+            Param::I32(value) => query.bind(value),
+            Param::I64(value) => query.bind(value),
+            Param::F64(value) => query.bind(value),
+            Param::Text(value) => query.bind(value),
+            Param::Bytes(value) => query.bind(value),
+            Param::DateTime(value) => query.bind(value),
+            Param::Decimal(value) => query.bind(value),
+            Param::Json(value) => query.bind(value),
+            Param::Uuid(value) => query.bind(value),
+            Param::ArrayText(value) => query.bind(value),
+            Param::ArrayI32(value) => query.bind(value),
+            Param::ArrayI64(value) => query.bind(value),
+            Param::ArrayF64(value) => query.bind(value),
+            Param::ArrayBool(value) => query.bind(value),
+            Param::ArrayUuid(value) => query.bind(value),
+            Param::ArrayDateTime(value) => query.bind(value),
+            Param::ArrayDecimal(value) => query.bind(value),
+            Param::ArrayJson(value) => query.bind(value),
+        };
+    }
+    query
+}
+
+fn bind_sqlite<'q>(
+    sql: &'q str,
+    params: Vec<Param>,
+) -> Query<'q, Sqlite, sqlx::sqlite::SqliteArguments> {
+    bind_sqlite_params(sqlx::query(AssertSqlSafe(sql)), params)
+}
+
+fn bind_sqlite_static(
+    sql: &'static str,
+    params: Vec<Param>,
+) -> Query<'static, Sqlite, sqlx::sqlite::SqliteArguments> {
+    bind_sqlite_params(sqlx::query(sql), params)
+}
+
+fn bind_sqlite_params<'q>(
+    mut query: Query<'q, Sqlite, sqlx::sqlite::SqliteArguments>,
+    params: Vec<Param>,
+) -> Query<'q, Sqlite, sqlx::sqlite::SqliteArguments> {
+    for param in params {
+        query = match param {
+            Param::Null => query.bind(Option::<String>::None),
+            Param::Bool(value) => query.bind(value),
+            Param::I32(value) => query.bind(value),
+            Param::I64(value) => query.bind(value),
+            Param::F64(value) => query.bind(value),
+            Param::Text(value) => query.bind(value),
+            Param::Bytes(value) => query.bind(value),
+            Param::DateTime(value) => query.bind(value),
+            Param::Decimal(value) => query.bind(value.to_string()),
+            Param::Json(value) => query.bind(value.to_string()),
+            Param::Uuid(value) => query.bind(value),
+            Param::ArrayText(_)
+            | Param::ArrayI32(_)
+            | Param::ArrayI64(_)
+            | Param::ArrayF64(_)
+            | Param::ArrayBool(_)
+            | Param::ArrayUuid(_)
+            | Param::ArrayDateTime(_)
+            | Param::ArrayDecimal(_)
+            | Param::ArrayJson(_) => query.bind(Option::<String>::None),
+        };
+    }
+    query
+}
+
+fn is_sqlite_url(url: &str) -> bool {
+    url.starts_with("sqlite:")
+        || url == ":memory:"
+        || url.ends_with(".db")
+        || url.ends_with(".sqlite")
+        || url.ends_with(".sqlite3")
+}
+
+fn is_memory_sqlite(url: &str) -> bool {
+    url == ":memory:" || url.contains(":memory:") || url.contains("mode=memory")
+}

@@ -1,0 +1,36 @@
+// top comment
+datasource db {
+  provider = "postgresql"
+}
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated"
+}
+
+/// User docs
+model User {
+  id        Int      @id @default(autoincrement())
+  email     String   @unique
+  name      String?
+  role      Role     @default(USER)
+  posts     Post[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+enum Role {
+  USER
+  ADMIN
+}
+
+model Post {
+  id       Int      @id @default(autoincrement())
+  title    String
+  body     String?
+  tags     String[]
+  author   User     @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  authorId Int
+
+  @@index([authorId])
+}

@@ -1,0 +1,10 @@
+[package]
+name = "rusma-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Rust code generation for Rusma"
+
+[dependencies]
+rusma-schema.workspace = true

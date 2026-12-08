@@ -1,0 +1,19 @@
+[package]
+name = "rusma-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Command line interface for Rusma"
+
+[[bin]]
+name = "rusma"
+path = "src/main.rs"
+
+[dependencies]
+rusma.workspace = true
+rusma-schema.workspace = true
+rusma-codegen.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+chrono.workspace = true
