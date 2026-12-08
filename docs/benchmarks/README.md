@@ -30,12 +30,14 @@ docker run -d --name rusma-pg \
 
 | Scenario | Rusma | SeaORM 2.0.4 | raw sqlx 0.9.1 | Rusma / SeaORM |
 |---|---:|---:|---:|---:|
-| select by id | 1,462 q/s | 1,444 q/s | 1,483 q/s | 1.01x |
-| filter + limit 10 | 1,312 q/s | 1,329 q/s | 1,297 q/s | 0.99x |
-| count | 1,051 q/s | 995 q/s | 1,030 q/s | 1.06x |
-| insert 1000 | 19,653 rows/s | 19,372 rows/s | 97,162 rows/s | 1.01x |
+| select by id | 1,454-1,602 q/s | 1,448-1,574 q/s | 1,427-1,597 q/s | 1.00-1.02x |
+| filter + limit 10 | 1,257-1,294 q/s | 1,171-1,315 q/s | 1,222-1,333 q/s | 0.98-1.07x |
+| count | 964-988 q/s | 938-956 q/s | 1,016-1,070 q/s | 1.01-1.05x |
+| insert 1000 | 94,909-102,811 rows/s | 10,519-18,972 rows/s | 19,805-119,224 rows/s | 5.0-9.8x |
 
-Rusma and SeaORM are within noise of each other. Both are within roughly 5% of raw sqlx for reads. The raw insert uses `UNNEST` with array parameters; Rusma and SeaORM build a multi-row statement from typed inputs, which costs about 40 microseconds per 1,000 rows.
+Rusma and SeaORM are within noise of each other for reads. Both are within roughly 5% of raw sqlx.
+
+PostgreSQL `create_many` uses one `INSERT ... SELECT * FROM UNNEST($1::type[], ...)` statement with typed array parameters. It reached about 95k-103k rows/s across runs, five to ten times SeaORM's batch insert in this setup. The raw sqlx baseline uses the same `UNNEST` shape but its numbers varied from 20k to 119k rows/s between runs, so treat the insert ranking as directional rather than precise.
 
 ## PostgreSQL, Node.js and Bun
 
@@ -88,8 +90,8 @@ Links:
 ## Reading
 
 - Rusma adds little read overhead: within a few percent of raw sqlx in the same runtime.
-- Rusma is not meaningfully faster than SeaORM yet. It is at parity on reads and inserts in this setup.
-- The main insert cost is building typed inputs, not executing SQL. A raw `UNNEST` batch is about five times faster.
+- Rusma is at parity with SeaORM for reads and much faster for PostgreSQL batch inserts in these runs.
+- PostgreSQL batch inserts are array-based (`UNNEST`), not a thousand-row `VALUES` list, which is why the insert gap is large.
 - Bun.sql is the fastest client here, but it is a driver, not an ORM. It does not generate models, filter inputs, or relation loading.
 - Published numbers differ by 5-10x because of hardware, network, query shape, and concurrency. The only trustworthy comparison is same-machine, same-query.
 

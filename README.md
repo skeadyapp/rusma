@@ -105,7 +105,7 @@ RUSMA_TEST_PG_URL=postgresql://postgres:postgres@localhost:5433/rusma \
 Results and methodology are in [`docs/benchmarks/README.md`](docs/benchmarks/README.md).
 
 - SQLite in-memory: about 135k-167k point selects/s and 619k-764k inserted rows/s.
-- PostgreSQL, same machine: Rusma is within a few percent of raw sqlx on reads and at parity with SeaORM 2.0.4. Bun.sql is the fastest single-client driver in the Node/Bun comparison.
+- PostgreSQL, same machine: Rusma is within a few percent of raw sqlx and SeaORM 2.0.4 on reads. PostgreSQL `create_many` uses `UNNEST` and reached about 95k-103k rows/s, five to ten times SeaORM's batch insert in the same runs. Bun.sql is the fastest single-client driver in the Node/Bun comparison.
 - Published numbers from other projects differ by 5-10x because of hardware, network, and query shape. Only same-machine results are directly comparable.
 
 ```bash
