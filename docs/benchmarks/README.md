@@ -30,10 +30,12 @@ docker run -d --name rusma-pg \
 
 | Scenario | Rusma | SeaORM 2.0.4 | raw sqlx 0.9.1 | Rusma / SeaORM |
 |---|---:|---:|---:|---:|
-| select by id | 1,454-1,602 q/s | 1,448-1,574 q/s | 1,427-1,597 q/s | 1.00-1.02x |
-| filter + limit 10 | 1,257-1,294 q/s | 1,171-1,315 q/s | 1,222-1,333 q/s | 0.98-1.07x |
-| count | 964-988 q/s | 938-956 q/s | 1,016-1,070 q/s | 1.01-1.05x |
-| insert 1000 | 94,909-102,811 rows/s | 10,519-18,972 rows/s | 19,805-119,224 rows/s | 5.0-9.8x |
+| select by id | 3,031 q/s | 2,991 q/s | 3,183 q/s | 1.01x |
+| filter + limit 10 | 3,400 q/s | 3,389 q/s | 3,382 q/s | 1.00x |
+| count | 2,023 q/s | 2,087 q/s | 1,975 q/s | 0.97x |
+| insert 1000 | 29,037 rows/s | 19,255 rows/s | 112,320 rows/s | 1.51x |
+
+The insert row now times building the input values plus the insert for all three libraries. Earlier tables built the values outside the timer, which made Rusma's number look higher and SeaORM's unchanged.
 
 The benchmark now gives SeaORM the same pool settings as Rusma and raw sqlx: `test_before_acquire(false)` with a ping only after 60 seconds idle. With matched settings the three libraries are within a few percent on reads (the table above).
 
@@ -73,12 +75,12 @@ Pipelining batches work when multiple queries are in flight. It does not remove 
 
 `cargo run --release -p rusma-e2e --example bench`
 
-| Scenario | Rusma | raw rusma query | Note |
-|---|---:|---:|---|
-| create 1000 | 619k-764k rows/s | - | one multi-row insert |
-| find_unique | 135k-167k q/s | 115k-164k q/s | ORM ~1.0x raw |
-| filtered find_many | 21k-32k q/s | - | `LIKE '%@example.com%'`, 1,000 rows |
-| cuid2 + nanoid | ~2.0M ids/s | - | 20,000 IDs |
+| Scenario | Rusma | raw rusma query | sqlx `query_as` | Note |
+|---|---:|---:|---:|---|
+| create 1000 | 685k-790k rows/s | - | - | one multi-row insert |
+| find_unique | 168k-198k q/s | 166k-171k q/s | 179k q/s | ORM 1.0-1.1x raw/sqlx |
+| filtered find_many | 29k-31k q/s | - | - | `LIKE '%@example.com%'`, 1,000 rows |
+| cuid2 + nanoid | ~2.2M ids/s | - | - | 20,000 IDs |
 
 SQLite is in-process, so these numbers show the query-building and decoding ceiling, not production throughput.
 
