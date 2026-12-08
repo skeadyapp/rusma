@@ -1,0 +1,371 @@
+//! Behavioral edge cases across the runtime, not just unique constraints.
+
+use rusma::Error;
+use rusma_e2e::generated::*;
+
+async fn database() -> Client {
+    let db = Client::new("sqlite::memory:").await.expect("connect");
+    db.execute_raw(
+        r#"
+        CREATE TABLE "User" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "email" TEXT NOT NULL UNIQUE,
+            "name" TEXT,
+            "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE "Post" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "title" TEXT NOT NULL,
+            "body" TEXT,
+            "published" BOOLEAN NOT NULL DEFAULT 0,
+            "authorId" INTEGER NOT NULL REFERENCES "User"("id") ON DELETE CASCADE
+        );
+        "#,
+    )
+    .await
+    .expect("schema");
+    db
+}
+
+fn user(email: &str, name: Option<&str>) -> UserCreateInput {
+    UserCreateInput {
+        email: email.into(),
+        name: name.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn missing_rows_are_none_and_delete_is_not_found() {
+    let db = database().await;
+    let missing = db
+        .user()
+        .find_unique(UserWhereUniqueInput::id(999))
+        .exec()
+        .await
+        .expect("find");
+    assert!(missing.is_none());
+
+    let error = db
+        .user()
+        .delete(UserWhereUniqueInput::id(999))
+        .exec()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotFound), "{error:?}");
+}
+
+#[tokio::test]
+async fn invalid_write_inputs_fail_before_sql() {
+    let db = database().await;
+    let user = db
+        .user()
+        .create(user("a@example.com", None))
+        .exec()
+        .await
+        .unwrap();
+
+    let error = db
+        .user()
+        .update(UserWhereUniqueInput::id(user.id))
+        .exec()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidQuery(_)), "{error:?}");
+
+    let error = db
+        .user()
+        .find_unique(UserWhereUniqueInput::default())
+        .exec()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidQuery(_)), "{error:?}");
+
+    let error = db
+        .user()
+        .create_many(vec![
+            UserCreateInput {
+                email: "first@example.com".into(),
+                name: Some("First".into()),
+                ..Default::default()
+            },
+            UserCreateInput {
+                email: "second@example.com".into(),
+                ..Default::default()
+            },
+        ])
+        .exec()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidQuery(_)), "{error:?}");
+    assert_eq!(db.user().count().exec().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn empty_batches_and_zero_limits() {
+    let db = database().await;
+    assert_eq!(db.user().create_many(Vec::new()).exec().await.unwrap(), 0);
+    assert_eq!(db.user().count().exec().await.unwrap(), 0);
+
+    for index in 0..3 {
+        db.user()
+            .create(user(&format!("user{index}@example.com"), None))
+            .exec()
+            .await
+            .unwrap();
+    }
+    let none = db.user().find_many().take(0).exec().await.unwrap();
+    assert!(none.is_empty());
+}
+
+#[tokio::test]
+async fn pagination_and_multiple_order_keys() {
+    let db = database().await;
+    for (email, name) in [
+        ("c@example.com", "Same"),
+        ("a@example.com", "Same"),
+        ("b@example.com", "Alpha"),
+    ] {
+        db.user()
+            .create(user(email, Some(name)))
+            .exec()
+            .await
+            .unwrap();
+    }
+
+    let ordered = db
+        .user()
+        .find_many()
+        .order_by(UserOrderByInput::name(rusma::SortOrder::Asc))
+        .order_by(UserOrderByInput::email(rusma::SortOrder::Asc))
+        .exec()
+        .await
+        .unwrap();
+    let names = ordered
+        .iter()
+        .map(|user| user.name.as_deref().unwrap_or(""))
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec!["Alpha", "Same", "Same"]);
+    assert_eq!(ordered[1].email, "a@example.com");
+    assert_eq!(ordered[2].email, "c@example.com");
+
+    let page = db
+        .user()
+        .find_many()
+        .order_by(UserOrderByInput::id(rusma::SortOrder::Asc))
+        .skip(1)
+        .take(1)
+        .exec()
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].email, "a@example.com");
+
+    let offset_without_limit = db
+        .user()
+        .find_many()
+        .order_by(UserOrderByInput::id(rusma::SortOrder::Asc))
+        .skip(1)
+        .exec()
+        .await
+        .unwrap();
+    assert_eq!(offset_without_limit.len(), 2);
+    assert_eq!(offset_without_limit[0].email, "a@example.com");
+}
+
+#[tokio::test]
+async fn nullable_updates_distinguish_skip_from_set_null() {
+    let db = database().await;
+    let user = db
+        .user()
+        .create(user("nullable@example.com", Some("Name")))
+        .exec()
+        .await
+        .unwrap();
+
+    let unchanged = db
+        .user()
+        .update(UserWhereUniqueInput::id(user.id))
+        .data(UserUpdateInput {
+            email: Some("nullable+changed@example.com".into()),
+            name: None,
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    assert_eq!(unchanged.name.as_deref(), Some("Name"));
+    assert_eq!(unchanged.email, "nullable+changed@example.com");
+
+    let cleared = db
+        .user()
+        .update(UserWhereUniqueInput::id(user.id))
+        .data(UserUpdateInput {
+            name: Some(None),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    assert!(cleared.name.is_none());
+
+    let restored = db
+        .user()
+        .update(UserWhereUniqueInput::id(user.id))
+        .data(UserUpdateInput {
+            name: Some(Some("Restored".into())),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    assert_eq!(restored.name.as_deref(), Some("Restored"));
+}
+
+#[tokio::test]
+async fn database_defaults_are_applied() {
+    let db = database().await;
+    let user = db
+        .user()
+        .create(user("defaults@example.com", None))
+        .exec()
+        .await
+        .unwrap();
+    assert!(user.id > 0);
+    assert!(user.created_at.timestamp() > 0);
+
+    let post = db
+        .post()
+        .create(PostCreateInput {
+            title: "Defaults".into(),
+            author_id: user.id,
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    assert!(!post.published);
+    assert!(post.body.is_none());
+}
+
+#[tokio::test]
+async fn foreign_key_and_unique_errors_are_typed() {
+    let db = database().await;
+    let error = db
+        .post()
+        .create(PostCreateInput {
+            title: "Orphan".into(),
+            author_id: 9999,
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::ForeignKeyConstraint { .. }),
+        "{error:?}"
+    );
+
+    db.user()
+        .create(user("unique@example.com", None))
+        .exec()
+        .await
+        .unwrap();
+    let error = db
+        .user()
+        .create(user("unique@example.com", None))
+        .exec()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::UniqueConstraint { .. }), "{error:?}");
+}
+
+#[tokio::test]
+async fn include_without_children_returns_empty_collections() {
+    let db = database().await;
+    db.user()
+        .create(user("empty@example.com", None))
+        .exec()
+        .await
+        .unwrap();
+    let users = db
+        .user()
+        .find_many()
+        .include(UserInclude::posts())
+        .exec()
+        .await
+        .unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].posts.as_ref().map(Vec::len), Some(0));
+}
+
+#[tokio::test]
+async fn raw_queries_return_none_and_affected_rows() {
+    let db = database().await;
+    db.user()
+        .create(user("raw@example.com", None))
+        .exec()
+        .await
+        .unwrap();
+
+    let missing: Option<(i64, String)> = db
+        .query_raw("SELECT \"id\", \"email\" FROM \"User\" WHERE \"id\" = ?")
+        .bind(999_i64)
+        .fetch_one()
+        .await
+        .unwrap();
+    assert!(missing.is_none());
+
+    let affected = db
+        .query_raw("UPDATE \"User\" SET \"name\" = ? WHERE \"email\" = ?")
+        .bind("Raw")
+        .bind("raw@example.com")
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(affected, 1);
+}
+
+#[tokio::test]
+async fn transaction_reads_its_own_writes_and_rolls_back() {
+    let db = database().await;
+    let result: rusma::Result<()> = db
+        .transaction(|tx| async move {
+            tx.user()
+                .create(user("tx@example.com", None))
+                .exec()
+                .await?;
+            let inside = tx
+                .user()
+                .find_unique(UserWhereUniqueInput::email("tx@example.com"))
+                .exec()
+                .await?
+                .expect("inside transaction");
+            assert_eq!(inside.email, "tx@example.com");
+            Err(Error::InvalidQuery("rollback".into()))
+        })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(db.user().count().exec().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn concurrent_pool_queries_complete() {
+    let db = database().await;
+    for index in 0..5 {
+        db.user()
+            .create(user(&format!("pool{index}@example.com"), None))
+            .exec()
+            .await
+            .unwrap();
+    }
+
+    let (users, posts, count) = tokio::join!(
+        db.user().find_many().exec(),
+        db.post().find_many().exec(),
+        db.user().count().exec()
+    );
+    assert_eq!(users.unwrap().len(), 5);
+    assert!(posts.unwrap().is_empty());
+    assert_eq!(count.unwrap(), 5);
+}

@@ -1,0 +1,213 @@
+//! Drizzle-shaped column API tests.
+
+use rusma::{and, not, or};
+use rusma_e2e::generated::*;
+
+async fn database() -> Client {
+    let db = Client::new("sqlite::memory:").await.expect("connect");
+    db.execute_raw(
+        r#"
+        CREATE TABLE "User" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "email" TEXT NOT NULL UNIQUE,
+            "name" TEXT,
+            "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE "Post" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "title" TEXT NOT NULL,
+            "body" TEXT,
+            "published" BOOLEAN NOT NULL DEFAULT 0,
+            "authorId" INTEGER NOT NULL REFERENCES "User"("id") ON DELETE CASCADE
+        );
+        CREATE TABLE "memberships" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "user_id" INTEGER NOT NULL,
+            "group_id" INTEGER NOT NULL,
+            "role" TEXT NOT NULL,
+            UNIQUE ("user_id", "group_id")
+        );
+        "#,
+    )
+    .await
+    .expect("schema");
+    db
+}
+
+async fn seed(db: &Client) {
+    let alice = db
+        .user()
+        .create(UserCreateInput {
+            email: "alice@example.com".into(),
+            name: Some("Alice".into()),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    let bob = db
+        .user()
+        .create(UserCreateInput {
+            email: "bob@example.com".into(),
+            name: Some("Bob".into()),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    let carol = db
+        .user()
+        .create(UserCreateInput {
+            email: "carol@example.com".into(),
+            name: None,
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    db.post()
+        .create(PostCreateInput {
+            title: "Published".into(),
+            published: Some(true),
+            author_id: alice.id,
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    db.post()
+        .create(PostCreateInput {
+            title: "Draft".into(),
+            published: Some(false),
+            author_id: bob.id,
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    let _ = carol;
+}
+
+#[tokio::test]
+async fn columns_filters_ordering_and_include() {
+    let db = database().await;
+    seed(&db).await;
+
+    let users = db
+        .user()
+        .find_many()
+        .filter(user::email().contains("@example.com"))
+        .filter(user::posts().some(post::published().eq(true)))
+        .order_by(user::created_at().desc())
+        .take(10)
+        .include(user::posts())
+        .exec()
+        .await
+        .expect("filtered users");
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].email, "alice@example.com");
+    assert_eq!(users[0].posts.as_ref().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn columns_logical_operators() {
+    let db = database().await;
+    seed(&db).await;
+
+    let selected = db
+        .user()
+        .find_many()
+        .filter(and([
+            user::email().ends_with("@example.com"),
+            or([user::name().eq("Alice"), user::name().eq("Bob")]),
+        ]))
+        .order_by(user::id().asc())
+        .exec()
+        .await
+        .expect("and/or");
+    assert_eq!(selected.len(), 2);
+
+    let excluded = db
+        .user()
+        .find_many()
+        .filter(not(user::name().eq("Alice")))
+        .filter(user::name().is_not_null())
+        .exec()
+        .await
+        .expect("not");
+    assert_eq!(excluded.len(), 1);
+    assert_eq!(excluded[0].name.as_deref(), Some("Bob"));
+
+    let null = db
+        .user()
+        .find_many()
+        .filter(user::name().is_null())
+        .exec()
+        .await
+        .expect("null");
+    assert_eq!(null.len(), 1);
+    assert_eq!(null[0].email, "carol@example.com");
+}
+
+#[tokio::test]
+async fn columns_count_update_and_delete() {
+    let db = database().await;
+    seed(&db).await;
+
+    let count = db
+        .user()
+        .count()
+        .filter(user::email().starts_with("b"))
+        .exec()
+        .await
+        .expect("count");
+    assert_eq!(count, 1);
+
+    let updated = db
+        .user()
+        .update_many()
+        .filter(user::name().is_null())
+        .data(UserUpdateInput {
+            name: Some(Some("Unknown".into())),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("update");
+    assert_eq!(updated, 1);
+
+    let deleted = db
+        .user()
+        .delete_many()
+        .filter(user::email().eq("carol@example.com"))
+        .exec()
+        .await
+        .expect("delete");
+    assert_eq!(deleted, 1);
+    assert_eq!(db.user().count().exec().await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn columns_mapped_columns_and_in() {
+    let db = database().await;
+    db.membership()
+        .create(MembershipCreateInput {
+            user_id: 10,
+            group_id: 20,
+            role: "admin".into(),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    let found = db
+        .membership()
+        .find_many()
+        .filter(membership::user_id().eq(10))
+        .filter(membership::group_id().in_([20, 30]))
+        .exec()
+        .await
+        .expect("mapped columns");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].role, "admin");
+}

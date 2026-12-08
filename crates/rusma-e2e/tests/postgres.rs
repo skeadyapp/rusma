@@ -32,6 +32,8 @@ async fn reset(db: &Client) {
         "CREATE TABLE \"Post\" (\"id\" SERIAL PRIMARY KEY, \"title\" TEXT NOT NULL, \"body\" TEXT, \"published\" BOOLEAN NOT NULL DEFAULT false, \"authorId\" INTEGER NOT NULL REFERENCES \"User\"(\"id\") ON DELETE CASCADE)",
         "CREATE INDEX \"Post_authorId_idx\" ON \"Post\"(\"authorId\")",
         "CREATE TABLE \"memberships\" (\"id\" SERIAL PRIMARY KEY, \"user_id\" INTEGER NOT NULL, \"group_id\" INTEGER NOT NULL, \"role\" TEXT NOT NULL, UNIQUE (\"user_id\", \"group_id\"))",
+        "DROP TABLE IF EXISTS \"UniqueThing\"",
+        "CREATE TABLE \"UniqueThing\" (\"id\" SERIAL PRIMARY KEY, \"code\" TEXT NOT NULL UNIQUE, \"email\" TEXT UNIQUE, \"a\" INTEGER NOT NULL, \"b\" INTEGER NOT NULL, \"c\" TEXT NOT NULL, UNIQUE (\"a\", \"b\"), UNIQUE (\"a\", \"b\", \"c\"))",
     ] {
         db.execute_raw(statement).await.expect(statement);
     }
@@ -204,6 +206,98 @@ async fn postgres_select_omit_and_dedicated_connection() {
     .expect("omit")
     .expect("row");
     assert_eq!(omitted.name.as_deref(), Some("User 0"));
+}
+
+#[tokio::test]
+async fn postgres_unique_constraints() {
+    let _guard = exclusive().await;
+    let Some(db) = connect().await else {
+        eprintln!("skipping: RUSMA_TEST_PG_URL is not set");
+        return;
+    };
+    reset(&db).await;
+
+    let make = |code: &str, email: Option<&str>, a: i32, b: i32, c: &str| UniqueThingCreateInput {
+        code: code.into(),
+        email: email.map(str::to_string),
+        a,
+        b,
+        c: c.into(),
+        ..Default::default()
+    };
+
+    db.unique_thing()
+        .create(make("one", None, 1, 1, "x"))
+        .exec()
+        .await
+        .unwrap();
+    let error = db
+        .unique_thing()
+        .create(make("one", None, 2, 2, "y"))
+        .exec()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, rusma::Error::UniqueConstraint { .. }),
+        "{error:?}"
+    );
+
+    let error = db
+        .unique_thing()
+        .create(make("two", None, 1, 1, "z"))
+        .exec()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, rusma::Error::UniqueConstraint { .. }),
+        "{error:?}"
+    );
+
+    for (index, code) in ["null-1", "null-2", "null-3"].iter().enumerate() {
+        db.unique_thing()
+            .create(make(code, None, 10, index as i32, "x"))
+            .exec()
+            .await
+            .unwrap();
+    }
+    let error = db
+        .unique_thing()
+        .create_many(vec![
+            make("batch-1", None, 20, 20, "x"),
+            make("one", None, 21, 21, "x"),
+        ])
+        .exec()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, rusma::Error::UniqueConstraint { .. }),
+        "{error:?}"
+    );
+    assert_eq!(db.unique_thing().count().exec().await.unwrap(), 4);
+
+    let upserted = db
+        .unique_thing()
+        .upsert(
+            UniqueThingWhereUniqueInput::a_b(1, 1),
+            make("ignored", None, 1, 1, "ignored"),
+            UniqueThingUpdateInput {
+                c: Some("upserted".into()),
+                ..Default::default()
+            },
+        )
+        .exec()
+        .await
+        .unwrap();
+    assert_eq!(upserted.c, "upserted");
+
+    let found = db
+        .unique_thing()
+        .find_unique(UniqueThingWhereUniqueInput::a_b_c(1, 1, "upserted"))
+        .exec()
+        .await
+        .unwrap()
+        .expect("triple");
+    assert_eq!(found.code, "one");
 }
 
 #[tokio::test]
