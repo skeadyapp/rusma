@@ -212,6 +212,49 @@ fn param_expr(field: &Field, schema: &Schema, value: &str) -> String {
     }
 }
 
+/// Same as [`param_expr`] but consumes an owned value instead of borrowing it,
+/// so `String`, `Json`, and `Bytes` move into the parameter without a copy.
+fn param_expr_owned(field: &Field, schema: &Schema, value: &str) -> String {
+    if is_enum(field, schema) {
+        return format!("rusma::Param::Text(({value}).as_str().to_string())");
+    }
+    if field.is_list() {
+        let variant = if field.ty.base == "String" && is_uuid(field) {
+            "ArrayUuid"
+        } else {
+            match field.ty.base.as_str() {
+                "String" => "ArrayText",
+                "Boolean" => "ArrayBool",
+                "Int" => "ArrayI32",
+                "BigInt" => "ArrayI64",
+                "Float" => "ArrayF64",
+                "Decimal" => "ArrayDecimal",
+                "DateTime" => "ArrayDateTime",
+                "Json" => "ArrayJson",
+                "Uuid" => "ArrayUuid",
+                _ => "ArrayText",
+            }
+        };
+        return format!("rusma::Param::{variant}({value})");
+    }
+    if field.ty.base == "String" && is_uuid(field) {
+        return format!("rusma::Param::Uuid({value})");
+    }
+    match field.ty.base.as_str() {
+        "String" => format!("rusma::Param::Text({value})"),
+        "Boolean" => format!("rusma::Param::Bool({value})"),
+        "Int" => format!("rusma::Param::I32({value})"),
+        "BigInt" => format!("rusma::Param::I64({value})"),
+        "Float" => format!("rusma::Param::F64({value})"),
+        "Decimal" => format!("rusma::Param::Decimal({value})"),
+        "DateTime" => format!("rusma::Param::DateTime({value})"),
+        "Json" => format!("rusma::Param::Json({value})"),
+        "Bytes" => format!("rusma::Param::Bytes({value})"),
+        "Uuid" => format!("rusma::Param::Uuid({value})"),
+        _ => format!("rusma::Param::Text({value})"),
+    }
+}
+
 fn getter_expr(field: &Field, schema: &Schema, index: usize) -> String {
     let optional = field.is_optional();
     if field.is_list() {
@@ -852,6 +895,66 @@ fn gen_include_assign_grouped(out: &mut String, plan: &RelationPlan) {
     }
 }
 
+/// Hash the children by the full composite key instead of scanning them once
+/// per row.
+fn gen_include_assign_tuple(out: &mut String, plan: &RelationPlan) {
+    let item_key = tuple_key(plan, "item", true);
+    let row_key = tuple_key(plan, "row", false);
+    let _ = writeln!(
+        out,
+        "                    let mut grouped: std::collections::HashMap<_, Vec<{}>> = std::collections::HashMap::new();",
+        plan.target_name
+    );
+    let _ = writeln!(out, "                    for item in related {{");
+    let _ = writeln!(
+        out,
+        "                        grouped.entry({item_key}).or_default().push(item);"
+    );
+    let _ = writeln!(out, "                    }}");
+    if plan.list {
+        let _ = writeln!(
+            out,
+            "                    for row in rows.iter_mut() {{ row.{}.replace(grouped.remove(&({row_key})).unwrap_or_default()); }}",
+            plan.relation_field
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "                    for row in rows.iter_mut() {{ row.{} = grouped.remove(&({row_key})).and_then(|mut items| items.pop()).map(Box::new); }}",
+            plan.relation_field
+        );
+    }
+}
+
+/// Build `(Some(a), b.clone(), ...)` for one side of a composite key. Both
+/// sides normalize to `Option<T>` so a nullable key still matches.
+fn tuple_key(plan: &RelationPlan, prefix: &str, target_side: bool) -> String {
+    let parts = plan
+        .keys
+        .iter()
+        .map(|key| {
+            let (field, optional) = if target_side {
+                (&key.target_field, key.target_optional)
+            } else {
+                (&key.parent_field, key.parent_optional)
+            };
+            if optional {
+                format!("{prefix}.{field}.clone()")
+            } else {
+                format!("Some({prefix}.{field}.clone())")
+            }
+        })
+        .collect::<Vec<_>>();
+    format!("({})", parts.join(", "))
+}
+
+/// Composite keys are hashable unless a part is a float or JSON value.
+fn keys_hashable(plan: &RelationPlan) -> bool {
+    plan.keys
+        .iter()
+        .all(|key| !matches!(key.parent_type.as_str(), "f64" | "rusma::Json"))
+}
+
 fn gen_include_empty(out: &mut String, plan: &RelationPlan) {
     if plan.list {
         let _ = writeln!(
@@ -917,7 +1020,14 @@ fn gen_include_block(
             "                    let related = db.{}().find_many().where_({target_where} {{ {}: Some({filter}), ..Default::default() }}).exec().await?;",
             plan.target_delegate, key.target_field
         );
-        gen_include_assign_grouped(out, &plan);
+        // Only hash keys that implement `Eq + Hash`; float and JSON keys fall
+        // back to a linear scan.
+        let grouped = !matches!(key.parent_type.as_str(), "f64" | "rusma::Json");
+        if grouped {
+            gen_include_assign_grouped(out, &plan);
+        } else {
+            gen_include_assign(out, &plan);
+        }
         let _ = writeln!(out, "                }} else {{");
         gen_include_empty(out, &plan);
         let _ = writeln!(out, "                }}");
@@ -952,7 +1062,11 @@ fn gen_include_block(
             "                    let related = db.{}().find_many().where_({target_where} {{ or: Some(clauses), ..Default::default() }}).exec().await?;",
             plan.target_delegate
         );
-        gen_include_assign(out, &plan);
+        if keys_hashable(&plan) {
+            gen_include_assign_tuple(out, &plan);
+        } else {
+            gen_include_assign(out, &plan);
+        }
         let _ = writeln!(out, "                }} else {{");
         gen_include_empty(out, &plan);
         let _ = writeln!(out, "                }}");
@@ -972,7 +1086,7 @@ fn gen_inputs(schema: &Schema) -> Result<String, String> {
         gen_unique_input(&mut out, model, schema)?;
         gen_order_input(&mut out, model, schema)?;
         gen_include_input(&mut out, model, schema)?;
-        gen_create_input(&mut out, model, schema);
+        gen_create_input(&mut out, model, schema)?;
         gen_update_input(&mut out, model, schema);
     }
     Ok(out)
@@ -1069,7 +1183,7 @@ fn gen_list_relation_filter(out: &mut String, model: &Model, field: &Field, plan
         correlation.push_str("        builder.push(\" = \");\n");
         let _ = writeln!(
             correlation,
-            "        builder.push_qualified_raw({parent_table}, {:?});",
+            "        builder.push_qualified_name(&parent, {:?});",
             key.parent_column
         );
     }
@@ -1078,6 +1192,10 @@ fn gen_list_relation_filter(out: &mut String, model: &Model, field: &Field, plan
     out.push_str("    if let Some(condition) = &filter.some {\n");
     out.push_str("        builder.begin_condition();\n");
     out.push_str("        builder.push(\"EXISTS (SELECT 1 FROM \");\n");
+    let _ = writeln!(
+        out,
+        "        let parent = builder.current_name({parent_table});"
+    );
     let _ = writeln!(out, "        let alias = builder.open_alias({fk_table});");
     let _ = writeln!(out, "        builder.push_ident({fk_table});");
     out.push_str("        builder.push(\" AS \");\n        builder.push_ident(&alias);\n");
@@ -1092,6 +1210,10 @@ fn gen_list_relation_filter(out: &mut String, model: &Model, field: &Field, plan
     out.push_str("    if let Some(condition) = &filter.none {\n");
     out.push_str("        builder.begin_condition();\n");
     out.push_str("        builder.push(\"NOT EXISTS (SELECT 1 FROM \");\n");
+    let _ = writeln!(
+        out,
+        "        let parent = builder.current_name({parent_table});"
+    );
     let _ = writeln!(out, "        let alias = builder.open_alias({fk_table});");
     let _ = writeln!(out, "        builder.push_ident({fk_table});");
     out.push_str("        builder.push(\" AS \");\n        builder.push_ident(&alias);\n");
@@ -1108,6 +1230,10 @@ fn gen_list_relation_filter(out: &mut String, model: &Model, field: &Field, plan
     out.push_str("        let mark = builder.checkpoint();\n");
     out.push_str("        builder.begin_condition();\n");
     out.push_str("        builder.push(\"NOT EXISTS (SELECT 1 FROM \");\n");
+    let _ = writeln!(
+        out,
+        "        let parent = builder.current_name({parent_table});"
+    );
     let _ = writeln!(out, "        let alias = builder.open_alias({fk_table});");
     let _ = writeln!(out, "        builder.push_ident({fk_table});");
     out.push_str("        builder.push(\" AS \");\n        builder.push_ident(&alias);\n");
@@ -1441,13 +1567,20 @@ fn default_value(field: &Field, schema: &Schema) -> String {
     }
 }
 
-fn gen_create_input(out: &mut String, model: &Model, schema: &Schema) {
+fn gen_create_input(out: &mut String, model: &Model, schema: &Schema) -> Result<(), String> {
     let name = type_ident(&model.name);
     let fields: Vec<&Field> = model
         .fields
         .iter()
         .filter(|field| !is_relation(field, schema))
         .collect();
+    if fields.len() > 128 {
+        return Err(format!(
+            "model `{}` has {} insertable fields; create input supports at most 128",
+            model.name,
+            fields.len()
+        ));
+    }
     let _ = writeln!(out, "pub struct {name}CreateInput {{");
     for field in &fields {
         let optional = create_optional(field);
@@ -1480,39 +1613,56 @@ fn gen_create_input(out: &mut String, model: &Model, schema: &Schema) {
     }
     out.push_str("        }\n    }\n}\n\n");
     let _ = writeln!(out, "impl rusma::CreateInput for {name}CreateInput {{");
-    out.push_str(
-        "    fn values(&self) -> rusma::Result<Vec<(&'static str, rusma::Param)>> {\n        let mut values = Vec::new();\n",
+    let columns = fields
+        .iter()
+        .map(|field| format!("{:?}", field.db_name()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = writeln!(
+        out,
+        "    const COLUMNS: &'static [&'static str] = &[{columns}];\n"
     );
+    out.push_str("    fn mask(&self) -> u128 {\n        let mut mask = 0u128;\n");
+    for (index, field) in fields.iter().enumerate() {
+        let field_name = field_ident(&field.name);
+        let always = !create_optional(field) || client_default(field).is_some();
+        if always {
+            let _ = writeln!(out, "        mask |= 1u128 << {index};");
+        } else {
+            let _ = writeln!(
+                out,
+                "        if self.{field_name}.is_some() {{ mask |= 1u128 << {index}; }}"
+            );
+        }
+    }
+    out.push_str("        mask\n    }\n");
+    out.push_str("    fn push_values(self, out: &mut Vec<rusma::Param>) {\n");
     for field in &fields {
         let field_name = field_ident(&field.name);
-        let column = field.db_name();
         if !create_optional(field) {
             let _ = writeln!(
                 out,
-                "        values.push(({:?}, {}));",
-                column,
-                param_expr(field, schema, &format!("&self.{field_name}"))
+                "        out.push({});",
+                param_expr_owned(field, schema, &format!("self.{field_name}"))
             );
             continue;
         }
         if let Some(default) = client_default(field) {
             let _ = writeln!(
                 out,
-                "        if let Some(value) = &self.{field_name} {{ values.push(({:?}, {})); }} else {{ values.push(({:?}, {default})); }}",
-                column,
-                param_expr(field, schema, "value"),
-                column
+                "        match self.{field_name} {{ Some(value) => out.push({}), None => out.push({default}), }}",
+                param_expr_owned(field, schema, "value")
             );
         } else {
             let _ = writeln!(
                 out,
-                "        if let Some(value) = &self.{field_name} {{ values.push(({:?}, {})); }}",
-                column,
-                param_expr(field, schema, "value")
+                "        if let Some(value) = self.{field_name} {{ out.push({}); }}",
+                param_expr_owned(field, schema, "value")
             );
         }
     }
-    out.push_str("        Ok(values)\n    }\n}\n\n");
+    out.push_str("    }\n}\n\n");
+    Ok(())
 }
 
 fn gen_update_input(out: &mut String, model: &Model, schema: &Schema) {
@@ -1537,8 +1687,10 @@ fn gen_update_input(out: &mut String, model: &Model, schema: &Schema) {
     }
     out.push_str("}\n\n");
     let _ = writeln!(out, "impl rusma::UpdateInput for {name}UpdateInput {{");
-    out.push_str(
-        "    fn values(&self) -> rusma::Result<Vec<(&'static str, rusma::Param)>> {\n        let mut values = Vec::new();\n",
+    let _ = writeln!(
+        out,
+        "    fn values(self) -> rusma::Result<Vec<(&'static str, rusma::Param)>> {{\n        let mut values = Vec::with_capacity({});\n",
+        fields.len()
     );
     for field in &fields {
         let field_name = field_ident(&field.name);
@@ -1546,25 +1698,25 @@ fn gen_update_input(out: &mut String, model: &Model, schema: &Schema) {
         if field.has_attribute("updatedAt") {
             let _ = writeln!(
                 out,
-                "        if let Some(value) = &self.{field_name} {{ values.push(({:?}, {})); }} else {{ values.push(({:?}, rusma::Param::DateTime(rusma::Utc::now()))); }}",
+                "        if let Some(value) = self.{field_name} {{ values.push(({:?}, {})); }} else {{ values.push(({:?}, rusma::Param::DateTime(rusma::Utc::now()))); }}",
                 column,
-                param_expr(field, schema, "value"),
+                param_expr_owned(field, schema, "value"),
                 column
             );
         } else if field.is_optional() {
             let cy = value_type(field, schema);
             let _ = writeln!(
                 out,
-                "        if let Some(value) = &self.{field_name} {{\n            values.push(({:?}, match value {{ Some(value) => {}, None => <{cy} as rusma::IntoParam>::null_param() }}));\n        }}",
+                "        if let Some(value) = self.{field_name} {{\n            values.push(({:?}, match value {{ Some(value) => {}, None => <{cy} as rusma::IntoParam>::null_param() }}));\n        }}",
                 column,
-                param_expr(field, schema, "value")
+                param_expr_owned(field, schema, "value")
             );
         } else {
             let _ = writeln!(
                 out,
-                "        if let Some(value) = &self.{field_name} {{ values.push(({:?}, {})); }}",
+                "        if let Some(value) = self.{field_name} {{ values.push(({:?}, {})); }}",
                 column,
-                param_expr(field, schema, "value")
+                param_expr_owned(field, schema, "value")
             );
         }
     }

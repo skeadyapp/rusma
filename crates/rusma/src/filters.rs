@@ -138,7 +138,7 @@ fn push_in<T: IntoParam + Clone>(
             .iter()
             .map(|value| value.clone().into_param())
             .collect();
-        if let Some(array) = rusma_sql::array_param(&params) {
+        if let Some(array) = rusma_sql::into_array_param(params) {
             builder.push_any(column, array);
             return;
         }

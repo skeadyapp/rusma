@@ -32,11 +32,19 @@ pub trait OrderBy: Send + Sync {
 }
 
 pub trait CreateInput: Send + Sync {
-    fn values(&self) -> Result<Vec<(&'static str, Param)>, Error>;
+    /// Insertable columns in bind order.
+    const COLUMNS: &'static [&'static str];
+
+    /// Bitmask over [`Self::COLUMNS`] for the fields this input binds.
+    fn mask(&self) -> u128;
+
+    /// Push one parameter for every set bit, in `COLUMNS` order. The input is
+    /// consumed so owned fields move into the parameters.
+    fn push_values(self, out: &mut Vec<Param>);
 }
 
 pub trait UpdateInput: Send + Sync {
-    fn values(&self) -> Result<Vec<(&'static str, Param)>, Error>;
+    fn values(self) -> Result<Vec<(&'static str, Param)>, Error>;
 }
 
 pub trait Include: Default + Send + Sync {}
@@ -82,19 +90,15 @@ pub trait Model: Sized + Send + Sync + 'static {
 /// Build a single PostgreSQL `INSERT ... SELECT * FROM UNNEST(...)` statement.
 ///
 /// This turns 1,000 rows into one statement with one array parameter per
-/// column instead of thousands of scalar bind parameters. It falls back to the
-/// portable multi-row INSERT when a column has NULLs or mixed types.
-fn postgres_unnest_insert<M: Model>(columns: &[&'static str], rows: Vec<RowValues>) -> SqlBuilder {
-    let mut per_column: Vec<Vec<Param>> = (0..columns.len())
-        .map(|_| Vec::with_capacity(rows.len()))
-        .collect();
-    for row in rows {
-        for (index, (_, value)) in row.into_iter().enumerate() {
-            per_column[index].push(value);
-        }
-    }
-
-    let mut builder = SqlBuilder::with_capacity(Dialect::Postgres, 64 + columns.len() * 16);
+/// column instead of thousands of scalar bind parameters. The caller falls
+/// back to the portable multi-row INSERT when a column has NULLs or mixed
+/// types.
+fn postgres_unnest_insert<M: Model>(
+    columns: &[&'static str],
+    per_column: Vec<Vec<Param>>,
+) -> SqlBuilder {
+    let mut builder =
+        SqlBuilder::with_param_capacity(Dialect::Postgres, 64 + columns.len() * 16, columns.len());
     builder.push("INSERT INTO ");
     builder.push_ident(M::TABLE);
     builder.push(" (");
@@ -112,8 +116,8 @@ fn postgres_unnest_insert<M: Model>(columns: &[&'static str], rows: Vec<RowValue
         let cast = values
             .first()
             .and_then(rusma_sql::array_cast)
-            .expect("checked by unnest_supported");
-        let array = rusma_sql::into_array_param(values).expect("checked by unnest_supported");
+            .expect("checked by the caller");
+        let array = rusma_sql::into_array_param(values).expect("checked by the caller");
         builder.push_param(array);
         builder.push("::");
         builder.push(cast);
@@ -122,27 +126,14 @@ fn postgres_unnest_insert<M: Model>(columns: &[&'static str], rows: Vec<RowValue
     builder
 }
 
-/// Whether every row has the same scalar, non-NULL type in every column.
-fn unnest_supported(columns: &[&'static str], rows: &[RowValues]) -> bool {
-    if rows.is_empty() {
-        return false;
-    }
-    for index in 0..columns.len() {
-        let Some(first) = rows[0].get(index).map(|(_, value)| value) else {
-            return false;
-        };
-        if rusma_sql::array_cast(first).is_none() {
-            return false;
-        }
-        let kind = std::mem::discriminant(first);
-        if !rows.iter().all(|row| {
-            row.get(index)
-                .is_some_and(|(_, value)| std::mem::discriminant(value) == kind)
-        }) {
-            return false;
-        }
-    }
-    rows.iter().all(|row| row.len() == columns.len())
+/// The columns selected by a `CreateInput` mask, in bind order.
+fn columns_for<C: CreateInput>(mask: u128) -> Vec<&'static str> {
+    C::COLUMNS
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| mask & (1u128 << index) != 0)
+        .map(|(_, column)| *column)
+        .collect()
 }
 
 pub fn push_columns<M: Model>(builder: &mut SqlBuilder) {
@@ -157,7 +148,7 @@ pub fn push_columns<M: Model>(builder: &mut SqlBuilder) {
 fn push_filters<M, W: WhereInput>(
     builder: &mut SqlBuilder,
     where_input: Option<&W>,
-    conditions: &[Condition<M>],
+    conditions: Vec<Condition<M>>,
 ) -> Result<bool, Error> {
     let mark = builder.checkpoint();
     builder.push(" WHERE ");
@@ -257,7 +248,7 @@ impl<'a, M: Model> FindMany<'a, M> {
         }
         let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 128);
         builder.push(M::SELECT_ALL_SQL);
-        push_filters(&mut builder, self.where_input.as_ref(), &self.conditions)?;
+        push_filters(&mut builder, self.where_input.as_ref(), self.conditions)?;
         if !self.order_by.is_empty() {
             builder.push(" ORDER BY ");
             for (index, order) in self.order_by.iter().enumerate() {
@@ -307,7 +298,7 @@ impl<'a, M: Model> FindMany<'a, M> {
         }
         builder.push(" FROM ");
         builder.push_ident(M::TABLE);
-        push_filters(&mut builder, self.where_input.as_ref(), &self.conditions)?;
+        push_filters(&mut builder, self.where_input.as_ref(), self.conditions)?;
         if !self.order_by.is_empty() {
             builder.push(" ORDER BY ");
             for (index, order) in self.order_by.iter().enumerate() {
@@ -480,22 +471,25 @@ impl<'a, M: Model> Create<'a, M> {
     }
 
     pub async fn exec(self) -> Result<M, Error> {
-        let values = self.data.values()?;
-        if values.is_empty() {
+        let columns = columns_for::<M::CreateInput>(self.data.mask());
+        if columns.is_empty() {
             return Err(Error::InvalidQuery("create input has no fields".into()));
         }
-        let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 128);
+        let mut values = Vec::with_capacity(columns.len());
+        self.data.push_values(&mut values);
+        let mut builder =
+            SqlBuilder::with_param_capacity(self.client.dialect(), 128, columns.len());
         builder.push("INSERT INTO ");
         builder.push_ident(M::TABLE);
         builder.push(" (");
-        for (index, (column, _)) in values.iter().enumerate() {
+        for (index, column) in columns.iter().enumerate() {
             if index > 0 {
                 builder.push(", ");
             }
             builder.push_ident(column);
         }
         builder.push(") VALUES (");
-        for (index, (_, value)) in values.into_iter().enumerate() {
+        for (index, value) in values.into_iter().enumerate() {
             if index > 0 {
                 builder.push(", ");
             }
@@ -522,107 +516,195 @@ pub struct CreateMany<'a, M: Model> {
     data: Vec<M::CreateInput>,
 }
 
-type RowValues = Vec<(&'static str, Param)>;
-type ValueGroups = BTreeMap<Vec<&'static str>, Vec<RowValues>>;
-
 impl<'a, M: Model> CreateMany<'a, M> {
     pub fn new(client: &'a Client, data: Vec<M::CreateInput>) -> Self {
         Self { client, data }
     }
 
+    /// Insert every row. A batch that needs more than one statement runs in a
+    /// transaction, so a failure in the second statement does not leave the
+    /// first one committed. A client that already owns a transaction or a
+    /// dedicated connection is left alone: the caller controls atomicity there.
     pub async fn exec(self) -> Result<u64, Error> {
         if self.data.is_empty() {
             return Ok(0);
         }
-        let mut all: Vec<RowValues> = Vec::with_capacity(self.data.len());
-        let mut columns: Vec<&'static str> = Vec::new();
-        let mut mixed = false;
-        for input in &self.data {
-            let values = input.values()?;
-            if values.is_empty() {
-                return Err(Error::InvalidQuery("create input has no fields".into()));
-            }
-            if all.is_empty() {
-                columns = values.iter().map(|(column, _)| *column).collect();
-            } else if !values
-                .iter()
-                .map(|(column, _)| *column)
-                .eq(columns.iter().copied())
-            {
-                mixed = true;
-            }
-            all.push(values);
-        }
-
-        if !mixed {
-            return self.insert_chunked(&columns, all).await;
-        }
-
         // Rows may omit different optional fields, so group them by the
         // columns they actually set and let the database fill the rest.
-        let mut groups: ValueGroups = BTreeMap::new();
-        for values in all {
-            let columns = values.iter().map(|(column, _)| *column).collect();
-            groups.entry(columns).or_default().push(values);
+        let mut grouped: BTreeMap<u128, Vec<M::CreateInput>> = BTreeMap::new();
+        for input in self.data {
+            let mask = input.mask();
+            if mask == 0 {
+                return Err(Error::InvalidQuery("create input has no fields".into()));
+            }
+            grouped.entry(mask).or_default().push(input);
         }
+        let groups: Vec<(Vec<&'static str>, Vec<M::CreateInput>)> = grouped
+            .into_iter()
+            .map(|(mask, rows)| (columns_for::<M::CreateInput>(mask), rows))
+            .collect();
+
+        let dialect = self.client.dialect();
+        let statements: usize = groups
+            .iter()
+            .map(|(columns, rows)| rows.len().div_ceil(chunk_size(dialect, columns.len())))
+            .sum();
+
+        if statements <= 1 || self.client.is_transaction() || self.client.is_dedicated() {
+            let mut inserted = 0;
+            for (columns, rows) in groups {
+                inserted += insert_chunked::<M>(self.client, &columns, rows).await?;
+            }
+            return Ok(inserted);
+        }
+
+        let transaction = self.client.begin().await?;
         let mut inserted = 0;
         for (columns, rows) in groups {
-            inserted += self.insert_chunked(&columns, rows).await?;
+            inserted += insert_chunked::<M>(&transaction, &columns, rows).await?;
         }
+        transaction.commit().await?;
         Ok(inserted)
     }
+}
 
-    async fn insert_chunked(
-        &self,
-        columns: &[&'static str],
-        mut rows: Vec<RowValues>,
-    ) -> Result<u64, Error> {
-        let chunk = chunk_size(self.client.dialect(), columns.len());
-        let mut inserted = 0;
-        while !rows.is_empty() {
-            let take = chunk.min(rows.len());
-            let chunk_rows: Vec<RowValues> = rows.drain(..take).collect();
-            inserted += self.insert_rows(columns, chunk_rows).await?;
+async fn insert_chunked<M: Model>(
+    client: &Client,
+    columns: &[&'static str],
+    mut rows: Vec<M::CreateInput>,
+) -> Result<u64, Error> {
+    let chunk = chunk_size(client.dialect(), columns.len());
+    let mut inserted = 0;
+    while !rows.is_empty() {
+        // The common case is one statement, so hand the rows over whole
+        // instead of copying the tail into a new vector.
+        if rows.len() <= chunk {
+            inserted += insert_rows::<M>(client, columns, rows).await?;
+            break;
         }
-        Ok(inserted)
+        let rest = rows.split_off(chunk);
+        inserted += insert_rows::<M>(client, columns, rows).await?;
+        rows = rest;
+    }
+    Ok(inserted)
+}
+
+/// Gather one parameter vec per column. One `row_params` buffer is reused for
+/// every row, so a batch does not allocate per input.
+fn collect_columns<M: Model>(columns: usize, rows: Vec<M::CreateInput>) -> Vec<Vec<Param>> {
+    let mut per_column: Vec<Vec<Param>> = (0..columns)
+        .map(|_| Vec::with_capacity(rows.len()))
+        .collect();
+    let mut row_params = Vec::with_capacity(columns);
+    for input in rows {
+        row_params.clear();
+        input.push_values(&mut row_params);
+        debug_assert_eq!(row_params.len(), columns);
+        for (index, param) in row_params.drain(..).enumerate() {
+            per_column[index].push(param);
+        }
+    }
+    per_column
+}
+
+async fn insert_rows<M: Model>(
+    client: &Client,
+    columns: &[&'static str],
+    rows: Vec<M::CreateInput>,
+) -> Result<u64, Error> {
+    let row_count = rows.len();
+    let sql_capacity = 64 + row_count * columns.len() * 8;
+    let param_capacity = row_count * columns.len();
+
+    if client.dialect() == Dialect::Postgres {
+        let per_column = collect_columns::<M>(columns.len(), rows);
+        if per_column
+            .iter()
+            .all(|values| rusma_sql::array_ready(values))
+        {
+            let builder = postgres_unnest_insert::<M>(columns, per_column);
+            return client.execute_builder(builder).await;
+        }
+        return execute_values::<M>(
+            client,
+            columns,
+            per_column,
+            row_count,
+            sql_capacity,
+            param_capacity,
+        )
+        .await;
     }
 
-    async fn insert_rows(
-        &self,
-        columns: &[&'static str],
-        rows: Vec<RowValues>,
-    ) -> Result<u64, Error> {
-        if self.client.dialect() == Dialect::Postgres && unnest_supported(columns, &rows) {
-            let builder = postgres_unnest_insert::<M>(columns, rows);
-            return self.client.execute_builder(builder).await;
+    // SQLite binds scalar parameters, so build the statement in one pass with
+    // a single reused row buffer instead of staging a per-column copy.
+    let mut builder =
+        SqlBuilder::with_param_capacity(client.dialect(), sql_capacity, param_capacity);
+    push_insert_head::<M>(&mut builder, columns);
+    builder.push(" VALUES ");
+    let mut row_params = Vec::with_capacity(columns.len());
+    for (row_index, input) in rows.into_iter().enumerate() {
+        if row_index > 0 {
+            builder.push(", ");
         }
-        let mut builder =
-            SqlBuilder::with_capacity(self.client.dialect(), 64 + rows.len() * columns.len() * 8);
-        builder.push("INSERT INTO ");
-        builder.push_ident(M::TABLE);
-        builder.push(" (");
-        for (index, column) in columns.iter().enumerate() {
+        row_params.clear();
+        input.push_values(&mut row_params);
+        debug_assert_eq!(row_params.len(), columns.len());
+        builder.push("(");
+        for (index, value) in row_params.drain(..).enumerate() {
             if index > 0 {
                 builder.push(", ");
             }
-            builder.push_ident(column);
+            builder.push_param(value);
         }
-        builder.push(") VALUES ");
-        for (row_index, values) in rows.into_iter().enumerate() {
-            if row_index > 0 {
+        builder.push(")");
+    }
+    client.execute_builder(builder).await
+}
+
+fn push_insert_head<M: Model>(builder: &mut SqlBuilder, columns: &[&'static str]) {
+    builder.push("INSERT INTO ");
+    builder.push_ident(M::TABLE);
+    builder.push(" (");
+    for (index, column) in columns.iter().enumerate() {
+        if index > 0 {
+            builder.push(", ");
+        }
+        builder.push_ident(column);
+    }
+    builder.push(")");
+}
+
+async fn execute_values<M: Model>(
+    client: &Client,
+    columns: &[&'static str],
+    per_column: Vec<Vec<Param>>,
+    row_count: usize,
+    sql_capacity: usize,
+    param_capacity: usize,
+) -> Result<u64, Error> {
+    let mut builder =
+        SqlBuilder::with_param_capacity(client.dialect(), sql_capacity, param_capacity);
+    push_insert_head::<M>(&mut builder, columns);
+    builder.push(" VALUES ");
+    let mut column_params = per_column
+        .into_iter()
+        .map(Vec::into_iter)
+        .collect::<Vec<_>>();
+    for row_index in 0..row_count {
+        if row_index > 0 {
+            builder.push(", ");
+        }
+        builder.push("(");
+        for (index, values) in column_params.iter_mut().enumerate() {
+            if index > 0 {
                 builder.push(", ");
             }
-            builder.push("(");
-            for (index, (_, value)) in values.into_iter().enumerate() {
-                if index > 0 {
-                    builder.push(", ");
-                }
-                builder.push_param(value);
-            }
-            builder.push(")");
+            builder.push_param(values.next().expect("one value per column"));
         }
-        self.client.execute_builder(builder).await
+        builder.push(")");
     }
+    client.execute_builder(builder).await
 }
 
 /// Keep one INSERT below the database's bind-parameter ceiling.
@@ -756,7 +838,7 @@ impl<'a, M: Model> UpdateMany<'a, M> {
             builder.push(" = ");
             builder.push_param(value);
         }
-        push_filters(&mut builder, self.where_input.as_ref(), &self.conditions)?;
+        push_filters(&mut builder, self.where_input.as_ref(), self.conditions)?;
         self.client.execute_builder(builder).await
     }
 }
@@ -835,7 +917,7 @@ impl<'a, M: Model> DeleteMany<'a, M> {
         let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 64);
         builder.push("DELETE FROM ");
         builder.push_ident(M::TABLE);
-        push_filters(&mut builder, self.where_input.as_ref(), &self.conditions)?;
+        push_filters(&mut builder, self.where_input.as_ref(), self.conditions)?;
         self.client.execute_builder(builder).await
     }
 }
@@ -908,7 +990,7 @@ impl<'a, M: Model> Count<'a, M> {
             builder.push("SELECT COUNT(*) FROM (SELECT 1 FROM ");
             builder.push_ident(M::TABLE);
         }
-        push_filters(&mut builder, self.where_input.as_ref(), &self.conditions)?;
+        push_filters(&mut builder, self.where_input.as_ref(), self.conditions)?;
         if let Some(take) = self.take {
             builder.push(" LIMIT ");
             builder.push_param(Param::I64(take));
@@ -958,12 +1040,14 @@ impl<'a, M: Model> Upsert<'a, M> {
     }
 
     pub async fn exec(self) -> Result<M, Error> {
-        let create_values = self.create.values()?;
-        if create_values.is_empty() {
+        let create_columns = columns_for::<M::CreateInput>(self.create.mask());
+        if create_columns.is_empty() {
             return Err(Error::InvalidQuery(
                 "upsert create input has no fields".into(),
             ));
         }
+        let mut create_values = Vec::with_capacity(create_columns.len());
+        self.create.push_values(&mut create_values);
         let update_values = self.update.values()?;
         if update_values.is_empty() {
             return Err(Error::InvalidQuery(
@@ -976,18 +1060,19 @@ impl<'a, M: Model> Upsert<'a, M> {
                 "upsert requires at least one unique field".into(),
             ));
         }
-        let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 160);
+        let params = create_values.len() + update_values.len();
+        let mut builder = SqlBuilder::with_param_capacity(self.client.dialect(), 160, params);
         builder.push("INSERT INTO ");
         builder.push_ident(M::TABLE);
         builder.push(" (");
-        for (index, (column, _)) in create_values.iter().enumerate() {
+        for (index, column) in create_columns.iter().enumerate() {
             if index > 0 {
                 builder.push(", ");
             }
             builder.push_ident(column);
         }
         builder.push(") VALUES (");
-        for (index, (_, value)) in create_values.into_iter().enumerate() {
+        for (index, value) in create_values.into_iter().enumerate() {
             if index > 0 {
                 builder.push(", ");
             }

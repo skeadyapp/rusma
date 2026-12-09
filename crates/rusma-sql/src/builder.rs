@@ -163,6 +163,20 @@ pub fn into_array_param(values: Vec<Param>) -> Option<Param> {
     })
 }
 
+/// Whether every value can be bound as one array parameter.
+pub fn array_ready(values: &[Param]) -> bool {
+    let Some(first) = values.first() else {
+        return false;
+    };
+    if array_cast(first).is_none() {
+        return false;
+    }
+    let kind = std::mem::discriminant(first);
+    values
+        .iter()
+        .all(|value| std::mem::discriminant(value) == kind)
+}
+
 /// Typed array parameter built from borrowed values.
 pub fn array_param(values: &[Param]) -> Option<Param> {
     into_array_param(values.to_vec())
@@ -195,9 +209,16 @@ impl SqlBuilder {
     }
 
     pub fn with_capacity(dialect: Dialect, capacity: usize) -> Self {
+        Self::with_param_capacity(dialect, capacity, 4)
+    }
+
+    /// Reserve room for `params` bind values up front. A batch insert knows
+    /// its parameter count, so it avoids the repeated reallocation a growing
+    /// `Vec` would do.
+    pub fn with_param_capacity(dialect: Dialect, capacity: usize, params: usize) -> Self {
         Self {
             sql: String::with_capacity(capacity),
-            params: Vec::with_capacity(4),
+            params: Vec::with_capacity(params),
             dialect,
             next_param: 1,
             has_condition: false,
@@ -238,6 +259,28 @@ impl SqlBuilder {
     /// their inner condition refers to the aliased subquery table.
     pub fn push_qualified_raw(&mut self, table: &str, ident: &str) {
         write_quoted(&mut self.sql, table);
+        self.sql.push('.');
+        write_quoted(&mut self.sql, ident);
+    }
+
+    /// The name that refers to `table` in the current scope: its innermost
+    /// alias when one is open, otherwise the table name itself.
+    ///
+    /// A relation filter must resolve this *before* opening the alias for the
+    /// child, otherwise a self-reference would bind to the child instead of
+    /// the enclosing row.
+    pub fn current_name(&self, table: &str) -> String {
+        self.aliases
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == table)
+            .map(|(_, alias)| alias.clone())
+            .unwrap_or_else(|| table.to_string())
+    }
+
+    /// Write `name.ident`, where `name` already went through [`Self::current_name`].
+    pub fn push_qualified_name(&mut self, name: &str, ident: &str) {
+        write_quoted(&mut self.sql, name);
         self.sql.push('.');
         write_quoted(&mut self.sql, ident);
     }

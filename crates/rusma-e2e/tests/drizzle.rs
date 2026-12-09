@@ -234,6 +234,43 @@ async fn self_relation_filters_correlate_the_inner_row() {
         .expect("childless");
     assert_eq!(childless.len(), 2);
     assert_eq!(childless[0].id, child.id);
+
+    // The inner `children` filter runs inside the outer aliased subquery, so
+    // its correlation to the parent row must use the alias, not the table name.
+    let nested = db
+        .node()
+        .find_many()
+        .filter(node::children().some(node::children().some(node::name().eq("grandchild"))))
+        .exec()
+        .await
+        .expect("nested relation filter");
+    assert_eq!(nested.len(), 1);
+    assert_eq!(nested[0].id, root.id);
+
+    let nested_where = db
+        .node()
+        .find_many()
+        .where_(NodeWhereInput {
+            children: Some(rusma::ListRelationFilter {
+                some: Some(Box::new(NodeWhereInput {
+                    children: Some(rusma::ListRelationFilter {
+                        some: Some(Box::new(NodeWhereInput {
+                            name: Some(rusma::StringFilter::equals("grandchild")),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("nested where relation filter");
+    assert_eq!(nested_where.len(), 1);
+    assert_eq!(nested_where[0].id, root.id);
 }
 
 #[tokio::test]

@@ -435,13 +435,13 @@ impl<M> Condition<M> {
         Self::wrap(ConditionKind::Not(Box::new(self.kind)))
     }
 
-    pub fn push(&self, builder: &mut SqlBuilder) -> Result<bool, Error> {
+    pub fn push(self, builder: &mut SqlBuilder) -> Result<bool, Error> {
         self.kind.push(builder)
     }
 }
 
 impl ConditionKind {
-    fn push(&self, builder: &mut SqlBuilder) -> Result<bool, Error> {
+    fn push(self, builder: &mut SqlBuilder) -> Result<bool, Error> {
         match self {
             Self::Compare {
                 table,
@@ -452,7 +452,7 @@ impl ConditionKind {
                 builder.begin_condition();
                 builder.push_qualified(table, column);
                 builder.push(op);
-                builder.push_param(value.clone());
+                builder.push_param(value);
                 Ok(true)
             }
             Self::Null {
@@ -462,7 +462,7 @@ impl ConditionKind {
             } => {
                 builder.begin_condition();
                 builder.push_qualified(table, column);
-                builder.push(if *negate { " IS NOT NULL" } else { " IS NULL" });
+                builder.push(if negate { " IS NOT NULL" } else { " IS NULL" });
                 Ok(true)
             }
             Self::In {
@@ -473,31 +473,40 @@ impl ConditionKind {
             } => {
                 if values.is_empty() {
                     builder.begin_condition();
-                    builder.push(if *negate { "1 = 1" } else { "1 = 0" });
+                    builder.push(if negate { "1 = 1" } else { "1 = 0" });
                     return Ok(true);
                 }
-                if !*negate
+                if !negate
                     && values.len() >= 32
                     && builder.dialect() == Dialect::Postgres
-                    && let Some(array) = rusma_sql::array_param(values)
+                    && rusma_sql::array_ready(&values)
                 {
+                    let array =
+                        rusma_sql::into_array_param(values).expect("checked by array_ready");
                     builder.push_any_qualified(table, column, array);
                     return Ok(true);
                 }
                 builder.begin_condition();
                 if values.len() > 1_000 {
                     builder.push("(");
-                    for (index, chunk) in values.chunks(1_000).enumerate() {
-                        if index > 0 {
-                            builder.push(if *negate { " AND " } else { " OR " });
+                    let mut values = values.into_iter();
+                    let mut first = true;
+                    loop {
+                        let chunk: Vec<Param> = values.by_ref().take(1_000).collect();
+                        if chunk.is_empty() {
+                            break;
                         }
+                        if !first {
+                            builder.push(if negate { " AND " } else { " OR " });
+                        }
+                        first = false;
                         builder.push_qualified(table, column);
-                        builder.push(if *negate { " NOT IN (" } else { " IN (" });
-                        for (position, value) in chunk.iter().enumerate() {
+                        builder.push(if negate { " NOT IN (" } else { " IN (" });
+                        for (position, value) in chunk.into_iter().enumerate() {
                             if position > 0 {
                                 builder.push(", ");
                             }
-                            builder.push_param(value.clone());
+                            builder.push_param(value);
                         }
                         builder.push(")");
                     }
@@ -505,12 +514,12 @@ impl ConditionKind {
                     return Ok(true);
                 }
                 builder.push_qualified(table, column);
-                builder.push(if *negate { " NOT IN (" } else { " IN (" });
-                for (index, value) in values.iter().enumerate() {
+                builder.push(if negate { " NOT IN (" } else { " IN (" });
+                for (index, value) in values.into_iter().enumerate() {
                     if index > 0 {
                         builder.push(", ");
                     }
-                    builder.push_param(value.clone());
+                    builder.push_param(value);
                 }
                 builder.push(")");
                 Ok(true)
@@ -524,15 +533,15 @@ impl ConditionKind {
             } => {
                 builder.begin_condition();
                 builder.push_qualified(table, column);
-                let operator = if *case_insensitive && builder.dialect() == Dialect::Postgres {
-                    if *negate { " NOT ILIKE " } else { " ILIKE " }
-                } else if *negate {
+                let operator = if case_insensitive && builder.dialect() == Dialect::Postgres {
+                    if negate { " NOT ILIKE " } else { " ILIKE " }
+                } else if negate {
                     " NOT LIKE "
                 } else {
                     " LIKE "
                 };
                 builder.push(operator);
-                builder.push_param(Param::Text(pattern.clone()));
+                builder.push_param(Param::Text(pattern));
                 builder.push(" ESCAPE '\\'");
                 Ok(true)
             }
@@ -562,14 +571,14 @@ impl ConditionKind {
                 relation,
                 kind,
                 condition,
-            } => push_relation(builder, relation, *kind, condition),
+            } => push_relation(builder, relation, kind, *condition),
         }
     }
 }
 
 fn push_group(
     builder: &mut SqlBuilder,
-    conditions: &[ConditionKind],
+    conditions: Vec<ConditionKind>,
     separator: &str,
     negate: bool,
 ) -> Result<bool, Error> {
@@ -604,9 +613,9 @@ fn push_group(
 
 fn push_relation(
     builder: &mut SqlBuilder,
-    relation: &RelationData,
+    relation: RelationData,
     kind: RelationKind,
-    condition: &ConditionKind,
+    condition: ConditionKind,
 ) -> Result<bool, Error> {
     let mark = builder.checkpoint();
     builder.begin_condition();
@@ -623,6 +632,8 @@ fn push_relation(
             relation.parent_table, relation.target_table
         )));
     }
+    // Resolve the outer row before the child alias shadows the table name.
+    let parent_name = builder.current_name(relation.parent_table);
     let alias = builder.open_alias(relation.target_table);
     builder.push_ident(relation.target_table);
     builder.push(" AS ");
@@ -640,7 +651,7 @@ fn push_relation(
         }
         builder.push_qualified(&alias, target);
         builder.push(" = ");
-        builder.push_qualified_raw(relation.parent_table, parent);
+        builder.push_qualified_name(&parent_name, parent);
     }
     builder.set_has_condition(true);
 

@@ -376,6 +376,53 @@ async fn raw_queries_return_none_and_affected_rows() {
 }
 
 #[tokio::test]
+async fn read_only_sqlite_opens_without_touching_the_journal_mode() {
+    let path = std::env::temp_dir().join(format!(
+        "rusma-read-only-{}-{}.db",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&path);
+    let file = path.to_string_lossy().replace('\\', "/");
+
+    let writable = Client::new(&format!("sqlite:{file}"))
+        .await
+        .expect("writable connect");
+    writable
+        .execute_raw("CREATE TABLE \"t\" (\"name\" TEXT NOT NULL)")
+        .await
+        .unwrap();
+    writable
+        .execute_raw("INSERT INTO \"t\" (\"name\") VALUES ('kept')")
+        .await
+        .unwrap();
+
+    let read_only = Client::new(&format!("sqlite:{file}?mode=ro"))
+        .await
+        .expect("read-only connect");
+    let row: (String,) = read_only
+        .query_raw("SELECT \"name\" FROM \"t\"")
+        .fetch_one()
+        .await
+        .unwrap()
+        .expect("row");
+    assert_eq!(row.0, "kept");
+    assert!(
+        read_only
+            .execute_raw("INSERT INTO \"t\" (\"name\") VALUES ('nope')")
+            .await
+            .is_err(),
+        "a read-only connection must reject writes"
+    );
+
+    drop(read_only);
+    drop(writable);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+}
+
+#[tokio::test]
 async fn transaction_reads_its_own_writes_and_rolls_back() {
     let db = database().await;
     let result: rusma::Result<()> = db

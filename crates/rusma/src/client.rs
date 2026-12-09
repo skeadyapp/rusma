@@ -101,12 +101,15 @@ impl Client {
         }
         if is_sqlite_url(url) {
             let memory = is_memory_sqlite(url);
+            // A read-only open cannot switch the journal mode: the pragma
+            // needs to write to the database file.
+            let read_only = is_read_only_sqlite(url);
             let mut connect_options = SqliteConnectOptions::from_str(url)
                 .map_err(|error| Error::Config(format!("invalid SQLite URL: {error}")))?
-                .create_if_missing(true)
+                .create_if_missing(!read_only)
                 .foreign_keys(true)
                 .busy_timeout(Duration::from_secs(5));
-            if !memory {
+            if !memory && !read_only {
                 connect_options = connect_options.journal_mode(SqliteJournalMode::Wal);
             }
             let max_connections = if memory { 1 } else { options.max_connections };
@@ -469,15 +472,86 @@ impl Client {
         }
     }
 
+    /// Fetch at most one row. Used by `fetch_one` paths so a single-row read
+    /// does not decode the whole result set into a `Vec`.
+    pub(crate) async fn fetch_row(
+        &self,
+        sql: &str,
+        params: Vec<Param>,
+    ) -> Result<Option<Row>, Error> {
+        match &*self.conn {
+            Conn::Postgres(pool) => {
+                let query = bind_postgres(sql, params);
+                let row = query.fetch_optional(pool).await.map_err(Error::from_sqlx)?;
+                Ok(row.map(Row::Postgres))
+            }
+            Conn::Sqlite(pool) => {
+                let query = bind_sqlite(sql, params);
+                let row = query.fetch_optional(pool).await.map_err(Error::from_sqlx)?;
+                Ok(row.map(Row::Sqlite))
+            }
+            Conn::PostgresHeld(connection) => {
+                let mut guard = connection.lock().await;
+                let connection = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("connection has already been released".into())
+                })?;
+                let query = bind_postgres(sql, params);
+                let row = query
+                    .fetch_optional(&mut **connection)
+                    .await
+                    .map_err(Error::from_sqlx)?;
+                Ok(row.map(Row::Postgres))
+            }
+            Conn::SqliteHeld(connection) => {
+                let mut guard = connection.lock().await;
+                let connection = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("connection has already been released".into())
+                })?;
+                let query = bind_sqlite(sql, params);
+                let row = query
+                    .fetch_optional(&mut **connection)
+                    .await
+                    .map_err(Error::from_sqlx)?;
+                Ok(row.map(Row::Sqlite))
+            }
+            Conn::PostgresTx(tx) => {
+                let mut guard = tx.lock().await;
+                let tx = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("transaction has already finished".into())
+                })?;
+                let query = bind_postgres(sql, params);
+                let row = query
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(Error::from_sqlx)?;
+                Ok(row.map(Row::Postgres))
+            }
+            Conn::SqliteTx(tx) => {
+                let mut guard = tx.lock().await;
+                let tx = guard.as_mut().ok_or_else(|| {
+                    Error::InvalidQuery("transaction has already finished".into())
+                })?;
+                let query = bind_sqlite(sql, params);
+                let row = query
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(Error::from_sqlx)?;
+                Ok(row.map(Row::Sqlite))
+            }
+        }
+    }
+
     pub async fn fetch_one_model<M: Model>(&self, builder: SqlBuilder) -> Result<Option<M>, Error> {
-        let mut rows = self.fetch_models::<M>(builder).await?;
-        Ok(rows.pop())
+        let (sql, params) = builder.finish();
+        match self.fetch_row(&sql, params).await? {
+            Some(row) => Ok(Some(M::from_row(&row)?)),
+            None => Ok(None),
+        }
     }
 
     pub async fn fetch_one_scalar_i64(&self, builder: SqlBuilder) -> Result<i64, Error> {
         let (sql, params) = builder.finish();
-        let rows = self.fetch_rows(&sql, params).await?;
-        let row = rows.first().ok_or(Error::NotFound)?;
+        let row = self.fetch_row(&sql, params).await?.ok_or(Error::NotFound)?;
         row.get_i64(0)
     }
 
@@ -574,8 +648,10 @@ impl<'a> RawQuery<'a> {
     }
 
     pub async fn fetch_one<T: FromRusmaRow>(self) -> Result<Option<T>, Error> {
-        let mut rows = self.fetch_all::<T>().await?;
-        Ok(rows.pop())
+        match self.client.fetch_row(&self.sql, self.params).await? {
+            Some(row) => Ok(Some(T::from_rusma_row(&row)?)),
+            None => Ok(None),
+        }
     }
 
     pub async fn execute(self) -> Result<u64, Error> {
@@ -775,4 +851,13 @@ fn is_sqlite_url(url: &str) -> bool {
 
 fn is_memory_sqlite(url: &str) -> bool {
     url == ":memory:" || url.contains(":memory:") || url.contains("mode=memory")
+}
+
+/// `sqlite:data.db?mode=ro` opens the file without write access.
+fn is_read_only_sqlite(url: &str) -> bool {
+    url.split_once('?').is_some_and(|(_, query)| {
+        query.split('&').any(|pair| {
+            matches!(pair.split_once('='), Some(("mode", value)) if value.eq_ignore_ascii_case("ro"))
+        })
+    })
 }

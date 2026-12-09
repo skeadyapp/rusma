@@ -344,6 +344,25 @@ async fn create_many_is_atomic_on_unique_conflict() {
 }
 
 #[tokio::test]
+async fn create_many_is_atomic_across_chunks() {
+    let db = database().await;
+    let mut rows: Vec<UniqueThingCreateInput> = (0..1_000)
+        .map(|index| input(&format!("chunk{index}"), None, index, 0, "x"))
+        .collect();
+    // Land the duplicate in the second INSERT, past the 1,000-row chunk.
+    rows.push(input("chunk0", None, 2_000, 0, "x"));
+
+    let error = db
+        .unique_thing()
+        .create_many(rows)
+        .exec()
+        .await
+        .unwrap_err();
+    assert_unique(error);
+    assert_eq!(db.unique_thing().count().exec().await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn transaction_rolls_back_after_unique_conflict() {
     let db = database().await;
     db.unique_thing()
