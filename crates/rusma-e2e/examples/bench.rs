@@ -178,6 +178,54 @@ async fn main() {
     let insert_allocs = ALLOCS.load(Ordering::Relaxed) - before;
     println!("allocations per create_many(100): {insert_allocs}");
 
+    let bulk: Vec<UserCreateInput> = (0..1_000)
+        .map(|index| UserCreateInput {
+            email: format!("bulk{index}@example.com"),
+            name: Some("Bulk".into()),
+            ..Default::default()
+        })
+        .collect();
+    let before = ALLOCS.load(Ordering::Relaxed);
+    db.user()
+        .create_many(bulk)
+        .exec()
+        .await
+        .expect("allocation probe bulk insert");
+    let bulk_allocs = ALLOCS.load(Ordering::Relaxed) - before;
+    println!("allocations per create_many(1000): {bulk_allocs}");
+
+    let before = ALLOCS.load(Ordering::Relaxed);
+    let _ = db
+        .user()
+        .find_many()
+        .where_(UserWhereInput {
+            email: Some(rusma::StringFilter::contains("@example.com")),
+            ..Default::default()
+        })
+        .take(0)
+        .exec()
+        .await
+        .expect("zero row probe");
+    println!(
+        "allocations per find_many(take 0): {}",
+        ALLOCS.load(Ordering::Relaxed) - before
+    );
+
+    let before = ALLOCS.load(Ordering::Relaxed);
+    let _ = db
+        .user()
+        .find_unique(UserWhereUniqueInput {
+            id: Some(1),
+            email: None,
+        })
+        .exec()
+        .await
+        .expect("single row probe");
+    println!(
+        "allocations per find_unique: {}",
+        ALLOCS.load(Ordering::Relaxed) - before
+    );
+
     let start = Instant::now();
     for _ in 0..10_000 {
         let _ = rusma::id::cuid2();

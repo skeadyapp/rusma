@@ -145,10 +145,10 @@ RUSMA_TEST_PG_URL=postgresql://postgres:postgres@localhost:5433/rusma \
 
 Results and methodology are in [`docs/benchmarks/README.md`](docs/benchmarks/README.md).
 
-- SQLite in-memory: about 168k-198k point selects/s and 685k-790k inserted rows/s.
-- PostgreSQL, same machine: Rusma reads reached about 3.3k q/s with the pool, and about 4.4k q/s with a held connection on a current-thread runtime. Bun.sql reached 4.7k q/s. With the same pool settings, SeaORM lands within a few percent of Rusma on reads; earlier 1.4-1.7k q/s SeaORM numbers used its default per-acquire ping.
-- PostgreSQL `create_many` uses `UNNEST`. Timing input construction plus the insert, it reached about 29k rows/s against SeaORM's 19k in the same runs; raw sqlx with the same `UNNEST` statement reached 112k.
-- The gap to Bun.sql is mostly its native driver and automatic pipelining. Holding one connection and removing sqlx's per-acquire health check closed most of the practical gap.
+- SQLite in-memory: about 157k point selects/s (raw rusma 153k, sqlx `query_as` 156k) and 785k inserted rows/s.
+- PostgreSQL, same machine and dataset: Rusma reads reached about 2.4k q/s through the pool against sqlx's 2.6k, and 3.1k-3.5k q/s with a held connection. Bun.sql measured 3.3k-3.7k in the same runs, so the held-connection gap is within run-to-run noise. SeaORM with the same pool settings lands within a few percent of Rusma.
+- PostgreSQL `create_many` uses `UNNEST`. Timing input construction plus the insert, it reached about 110k rows/s against raw sqlx's 113k and Bun.sql's 20k.
+- The remaining gap to Bun.sql is pool checkout, which a held connection removes, and the driver itself. The client-side insert cost is now level with raw sqlx.
 
 For latency-sensitive sequential loops, hold one connection:
 
@@ -158,7 +158,8 @@ for id in ids {
     let user = conn.user().find_unique(UserWhereUniqueInput::id(id)).exec().await?;
 }
 ```
-- Published numbers from other projects differ by 5-10x because of hardware, network, and query shape. Only same-machine results are directly comparable.
+
+Published numbers from other projects differ by 5-10x because of hardware, network, and query shape. Only same-machine results are directly comparable.
 
 ```bash
 # SQLite microbenchmark

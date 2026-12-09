@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.94"
 publish = false
+default-run = "rusma-bench"
 
 [workspace]
 

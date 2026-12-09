@@ -333,7 +333,7 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 Benchmarks live outside the workspace so the core dependency graph stays small:
 
 - `cargo run --release -p rusma-e2e --example bench` for SQLite.
-- `cargo run --release --manifest-path benchmarks/compare/Cargo.toml` for Rusma vs SeaORM vs raw sqlx.
+- `cargo run --release --bin rusma-bench --manifest-path benchmarks/compare/Cargo.toml` for Rusma vs SeaORM vs raw sqlx.
 - `benchmarks/js` for Prisma, Drizzle, Knex, TypeORM, pg, and Bun.sql.
 - Results and caveats live in `docs/benchmarks/README.md`.
 
