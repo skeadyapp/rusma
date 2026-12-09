@@ -97,12 +97,13 @@ impl Row {
         match self {
             Row::Postgres(row) => row.try_get::<Uuid, _>(index).map_err(Error::from_sqlx),
             Row::Sqlite(row) => {
-                if let Ok(value) = row.try_get::<Uuid, _>(index) {
-                    return Ok(value);
+                // Rusma stores UUIDs as TEXT in SQLite. Read that first and
+                // only fall back to the BLOB form older databases used.
+                if let Ok(text) = row.try_get::<String, _>(index) {
+                    return Uuid::parse_str(&text)
+                        .map_err(|error| Error::InvalidQuery(format!("invalid uuid: {error}")));
                 }
-                let text: String = row.try_get(index).map_err(Error::from_sqlx)?;
-                Uuid::parse_str(&text)
-                    .map_err(|error| Error::InvalidQuery(format!("invalid uuid: {error}")))
+                row.try_get::<Uuid, _>(index).map_err(Error::from_sqlx)
             }
         }
     }
@@ -113,15 +114,17 @@ impl Row {
                 .try_get::<Option<Uuid>, _>(index)
                 .map_err(Error::from_sqlx),
             Row::Sqlite(row) => {
-                if let Ok(value) = row.try_get::<Option<Uuid>, _>(index) {
-                    return Ok(value);
+                if let Ok(text) = row.try_get::<Option<String>, _>(index) {
+                    return text
+                        .map(|value| {
+                            Uuid::parse_str(&value).map_err(|error| {
+                                Error::InvalidQuery(format!("invalid uuid: {error}"))
+                            })
+                        })
+                        .transpose();
                 }
-                let text: Option<String> = row.try_get(index).map_err(Error::from_sqlx)?;
-                text.map(|value| {
-                    Uuid::parse_str(&value)
-                        .map_err(|error| Error::InvalidQuery(format!("invalid uuid: {error}")))
-                })
-                .transpose()
+                row.try_get::<Option<Uuid>, _>(index)
+                    .map_err(Error::from_sqlx)
             }
         }
     }
