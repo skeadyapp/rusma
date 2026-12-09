@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use rusma::{Client, Dialect};
-use rusma_schema::ddl::{Column, ColumnType, ForeignKey, Index, Table, quote};
+use rusma_schema::ddl::{Column, ColumnType, ForeignKey, Index, IndexColumn, Table, quote};
 use rusma_schema::{Expr, Field, Model, Provider, Schema};
 
 pub fn tables_from_schema(schema: &Schema, provider: Provider) -> Result<Vec<Table>, String> {
@@ -14,6 +14,30 @@ pub fn tables_from_schema(schema: &Schema, provider: Provider) -> Result<Vec<Tab
         tables.push(table_from_model(model, schema, provider)?);
     }
     Ok(tables)
+}
+
+/// Read one `@@index` entry. Prisma allows `field(sort: Desc)` and
+/// `field(ops: raw(...))`; the sort direction reaches the DDL, the operator
+/// class is not modelled yet.
+fn index_column(model: &Model, item: &Expr) -> Option<IndexColumn> {
+    let (name, args) = match item {
+        Expr::Ident(name) => (name.as_str(), &[][..]),
+        Expr::Func(name, args) => (name.as_str(), args.as_slice()),
+        _ => return None,
+    };
+    let field = model.field(name)?;
+    let descending = args.iter().any(|arg| {
+        matches!(
+            arg,
+            Expr::Named(key, value)
+                if key == "sort"
+                    && matches!(&**value, Expr::Ident(direction) if direction.eq_ignore_ascii_case("Desc"))
+        )
+    });
+    Some(IndexColumn {
+        name: field.db_name().to_string(),
+        descending,
+    })
 }
 
 fn table_from_model(model: &Model, schema: &Schema, provider: Provider) -> Result<Table, String> {
@@ -123,23 +147,24 @@ fn table_from_model(model: &Model, schema: &Schema, provider: Provider) -> Resul
         let Some(Expr::Array(items)) = attribute.fields_arg() else {
             continue;
         };
-        let columns: Vec<String> = items
+        let columns: Vec<IndexColumn> = items
             .iter()
-            .filter_map(|item| match item {
-                Expr::Ident(name) => model.field(name).map(|field| field.db_name().to_string()),
-                _ => None,
-            })
+            .filter_map(|item| index_column(model, item))
             .collect();
         if columns.is_empty() {
             continue;
         }
+        let column_names = columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>();
         let mut name = attribute
             .arg_value("map")
             .and_then(|value| match value {
                 Expr::String(value) => Some(value.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| format!("{}_{}_idx", model.db_name(), columns.join("_")));
+            .unwrap_or_else(|| format!("{}_{}_idx", model.db_name(), column_names.join("_")));
         if provider == Provider::Postgresql && name.len() > 63 {
             // PostgreSQL identifiers are limited to 63 bytes. Keep a readable
             // prefix and a stable hash so the name stays unique.
@@ -451,7 +476,12 @@ pub fn diff(current: &[Table], desired: &[Table], dialect: &str) -> Diff {
                                     "SQLite cannot add the AUTOINCREMENT column `{}.{}`; the table has to be recreated",
                                     table.name, column.name
                                 ));
-                            } else if !column.nullable
+                                // Emitting `INTEGER NOT NULL` would add a
+                                // column without a default or a key, so leave
+                                // the table untouched until it is recreated.
+                                continue;
+                            }
+                            if !column.nullable
                                 && column.default.is_none()
                                 && !column.auto_increment
                             {
@@ -536,7 +566,13 @@ fn render_index(table: &Table, index: &Index) -> String {
     let columns = index
         .columns
         .iter()
-        .map(|column| quote(column))
+        .map(|column| {
+            if column.descending {
+                format!("{} DESC", quote(&column.name))
+            } else {
+                quote(&column.name)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     format!(
@@ -682,7 +718,9 @@ fn dollar_tag(chars: &[char], start: usize) -> Option<Vec<char>> {
 }
 
 fn looks_like_trigger(sql: &str) -> bool {
-    let upper = sql.trim_start().to_ascii_uppercase();
+    let upper = strip_leading_comments(sql)
+        .trim_start()
+        .to_ascii_uppercase();
     [
         "CREATE TRIGGER",
         "CREATE TEMP TRIGGER",
@@ -690,6 +728,30 @@ fn looks_like_trigger(sql: &str) -> bool {
     ]
     .iter()
     .any(|prefix| upper.starts_with(prefix))
+}
+
+/// Skip `--` and `/* */` comments before the first keyword, so a commented
+/// trigger body is still recognised as a trigger.
+fn strip_leading_comments(sql: &str) -> &str {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after
+                .split_once('\n')
+                .map(|(_, tail)| tail)
+                .unwrap_or("")
+                .trim_start();
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("/*") {
+            rest = match after.split_once("*/") {
+                Some((_, tail)) => tail.trim_start(),
+                None => "",
+            };
+            continue;
+        }
+        return rest;
+    }
 }
 
 fn ends_with_end(sql: &str) -> bool {
@@ -795,7 +857,11 @@ pub fn migration_dirs(root: &Path) -> Vec<(String, std::path::PathBuf)> {
     migrations
 }
 
-pub fn write_migration(root: &Path, name: &str, statements: &[String]) -> Result<String, String> {
+pub fn write_migration(
+    root: &Path,
+    name: &str,
+    statements: &[String],
+) -> Result<(String, String), String> {
     if name.is_empty()
         || !name
             .chars()
@@ -814,9 +880,9 @@ pub fn write_migration(root: &Path, name: &str, statements: &[String]) -> Result
         .map(|statement| format!("{};", statement.trim_end_matches(';')))
         .collect::<Vec<_>>()
         .join("\n\n");
-    fs::write(directory.join("migration.sql"), format!("{sql}\n"))
-        .map_err(|error| error.to_string())?;
-    Ok(id)
+    let contents = format!("{sql}\n");
+    fs::write(directory.join("migration.sql"), &contents).map_err(|error| error.to_string())?;
+    Ok((id, contents))
 }
 
 fn truncate_bytes(mut value: String, max: usize) -> String {
@@ -828,7 +894,9 @@ fn truncate_bytes(mut value: String, max: usize) -> String {
 
 pub fn checksum(sql: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in sql.bytes() {
+    // Trailing whitespace differs between an in-memory statement list and the
+    // file it was written to. Both sides hash the same trimmed text.
+    for byte in sql.trim_end().bytes() {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
@@ -874,6 +942,22 @@ mod tests {
     fn short_respects_char_boundaries() {
         let sql = "あ".repeat(100);
         assert_eq!(short(&sql).chars().count(), 80);
+    }
+
+    #[test]
+    fn split_sql_sees_a_trigger_behind_a_leading_comment() {
+        let sql = "-- created by hand\n/* keep */ CREATE TRIGGER t AFTER INSERT ON x \
+                   BEGIN UPDATE x SET a = 1; END; SELECT 1;";
+        let parts = split_sql(sql);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts[0].ends_with("END"), "{parts:?}");
+        assert_eq!(parts[1], "SELECT 1");
+    }
+
+    #[test]
+    fn checksum_ignores_trailing_whitespace() {
+        assert_eq!(checksum("SELECT 1;"), checksum("SELECT 1;\n\n"));
+        assert_ne!(checksum("SELECT 1;"), checksum("SELECT 2;"));
     }
 
     #[test]

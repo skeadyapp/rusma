@@ -369,14 +369,13 @@ async fn migrate_dev(config: &Config, schema_path: &Path, url: &str, args: &[Str
     }
     let statements = diff.statements;
     let name = value_arg(args, "--name").unwrap_or_else(|| "migration".to_string());
-    let id = match migrate::write_migration(&config.root, &name, &statements) {
-        Ok(id) => id,
+    let (id, sql) = match migrate::write_migration(&config.root, &name, &statements) {
+        Ok(migration) => migration,
         Err(error) => {
             eprintln!("cannot write migration: {error}");
             return 5;
         }
     };
-    let sql = statements.join(";\n\n");
     if let Err(error) = migrate::apply_migration(&client, &id, &sql).await {
         eprintln!("migration failed: {error}");
         return 5;

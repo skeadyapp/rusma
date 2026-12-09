@@ -125,9 +125,15 @@ pub struct ForeignKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexColumn {
+    pub name: String,
+    pub descending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Index {
     pub name: String,
-    pub columns: Vec<String>,
+    pub columns: Vec<IndexColumn>,
     pub unique: bool,
 }
 
@@ -254,7 +260,19 @@ impl Table {
             out.push_str(" ON ");
             out.push_str(&quote(&self.name));
             out.push_str(" (");
-            out.push_str(&quoted_list(&index.columns));
+            let columns = index
+                .columns
+                .iter()
+                .map(|column| {
+                    if column.descending {
+                        format!("{} DESC", quote(&column.name))
+                    } else {
+                        quote(&column.name)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&columns);
             out.push_str(");");
         }
         out

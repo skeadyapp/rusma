@@ -57,6 +57,12 @@ fn init_generate_migrate_and_check() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains("applied"));
 
+    // The SQL applied by `migrate dev` must hash to the same value as the
+    // file it wrote, so a later `migrate deploy` does not call it modified.
+    let output = run(&dir, &["migrate", "deploy"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("0 migration(s) applied"));
+
     let output = run(&dir, &["db", "pull"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let schema = fs::read_to_string(dir.join("prisma/schema.prisma")).unwrap();
@@ -108,6 +114,36 @@ fn import_sql_writes_schema() {
     let schema = fs::read_to_string(dir.join("out.prisma")).unwrap();
     assert!(schema.contains("model Tag"));
     assert!(schema.contains("@unique"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fmt_and_check_work_without_database_url() {
+    let dir = temp_dir("nodb");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"${RUSMA_TEST_MISSING_URL}\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("prisma/schema.prisma"),
+        "datasource db { provider = \"sqlite\" }\n\nmodel User {\n  id Int @id\n}\n",
+    )
+    .unwrap();
+
+    // No `.env`, and the URL variable is unset. Non-database commands must
+    // still work.
+    for command in ["fmt", "check"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rusma"))
+            .arg(command)
+            .current_dir(&dir)
+            .env_remove("RUSMA_TEST_MISSING_URL")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }
 

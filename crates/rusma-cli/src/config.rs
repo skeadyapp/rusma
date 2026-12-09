@@ -81,23 +81,28 @@ fn apply_toml(config: &mut Config, text: &str) -> Result<(), String> {
             .and_then(|value| value.strip_suffix('"'))
             .unwrap_or(value)
             .to_string();
-        let value = expand(&value)?;
         match (section.as_str(), key) {
-            ("", "schema") => config.schema = config.root.join(value),
-            ("generate", "out") => config.out = config.root.join(value),
-            ("database", "url") => config.url = Some(value),
-            ("database", "shadow_url") => config.shadow_url = Some(value),
+            ("", "schema") => config.schema = config.root.join(expand(&value)?),
+            ("generate", "out") => config.out = config.root.join(expand(&value)?),
+            // Connection URLs are optional: `fmt`, `check`, and `generate` run
+            // without a database, so an unset variable leaves the URL unset
+            // instead of failing the whole command.
+            ("database", "url") => config.url = expand_refs(&value, false)?,
+            ("database", "shadow_url") => config.shadow_url = expand_refs(&value, false)?,
             ("database", "max_connections") => {
+                let value = expand(&value)?;
                 config.max_connections = value
                     .parse()
                     .map_err(|_| format!("invalid max_connections `{value}`"))?;
             }
             ("database", "acquire_timeout_secs") => {
+                let value = expand(&value)?;
                 config.acquire_timeout_secs = value
                     .parse()
                     .map_err(|_| format!("invalid acquire_timeout_secs `{value}`"))?;
             }
             ("database", "test_before_acquire") => {
+                let value = expand(&value)?;
                 config.test_before_acquire = value
                     .parse()
                     .map_err(|_| format!("invalid test_before_acquire `{value}`"))?;
@@ -109,22 +114,34 @@ fn apply_toml(config: &mut Config, text: &str) -> Result<(), String> {
 }
 
 fn expand(value: &str) -> Result<String, String> {
+    expand_refs(value, true)?.ok_or_else(|| "environment variable is not set".to_string())
+}
+
+/// Expand `${VAR}` references. When `required` is false an unset variable
+/// yields `None` instead of an error.
+fn expand_refs(value: &str, required: bool) -> Result<Option<String>, String> {
     let mut out = String::new();
     let mut rest = value;
     while let Some(index) = rest.find("${") {
         out.push_str(&rest[..index]);
         let Some(end) = rest[index..].find('}') else {
             out.push_str(&rest[index..]);
-            return Ok(out);
+            return Ok(Some(out));
         };
         let name = &rest[index + 2..index + end];
-        let replacement = std::env::var(name)
-            .map_err(|_| format!("environment variable `{name}` is referenced but is not set"))?;
-        out.push_str(&replacement);
+        match std::env::var(name) {
+            Ok(replacement) => out.push_str(&replacement),
+            Err(_) if required => {
+                return Err(format!(
+                    "environment variable `{name}` is referenced but is not set"
+                ));
+            }
+            Err(_) => return Ok(None),
+        }
         rest = &rest[index + end + 1..];
     }
     out.push_str(rest);
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn load_env(text: &str) {

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use crate::ddl::{Column, ColumnType, ForeignKey, Index, Table};
+use crate::ddl::{Column, ColumnType, ForeignKey, Index, IndexColumn, Table};
 use crate::formatter::quote_string;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -167,7 +167,7 @@ fn parse_create_index(
         return Err(format!("CREATE INDEX {name} is missing a column list"));
     }
     position += 1;
-    let mut columns = Vec::new();
+    let mut columns: Vec<IndexColumn> = Vec::new();
     let mut depth = 0usize;
     let mut skip_next = false;
     while let Some(token) = tokens.get(position) {
@@ -180,13 +180,21 @@ fn parse_create_index(
             Tok::Sym(')') => depth -= 1,
             Tok::Sym(',') if depth == 0 => {}
             Tok::Word(value) if value.eq_ignore_ascii_case("COLLATE") => skip_next = true,
+            Tok::Word(value) if depth == 0 && value.eq_ignore_ascii_case("DESC") && !skip_next => {
+                if let Some(column) = columns.last_mut() {
+                    column.descending = true;
+                }
+            }
             Tok::Word(_) | Tok::QuotedIdent(_) if depth == 0 => {
                 if skip_next {
                     skip_next = false;
                 } else if let Some(value) = token.ident()
                     && !is_index_modifier(value)
                 {
-                    columns.push(value.to_string());
+                    columns.push(IndexColumn {
+                        name: value.to_string(),
+                        descending: false,
+                    });
                 }
             }
             _ => {}
@@ -934,13 +942,24 @@ pub fn to_prisma_schema(tables: &[Table], provider: &str) -> String {
                 .columns
                 .iter()
                 .map(|column| {
-                    field_names
-                        .get(column)
+                    let name = field_names
+                        .get(&column.name)
                         .cloned()
-                        .unwrap_or_else(|| prisma_ident(column))
+                        .unwrap_or_else(|| prisma_ident(&column.name));
+                    if column.descending {
+                        format!("{name}(sort: Desc)")
+                    } else {
+                        name
+                    }
                 })
                 .collect::<Vec<_>>();
-            let _ = writeln!(out, "  @@index([{}])", fields.join(", "));
+            let default_name = format!("{}_{}_idx", table.name, fields.join("_"));
+            let map = if index.name == default_name {
+                String::new()
+            } else {
+                format!(", map: {}", quote_string(&index.name))
+            };
+            let _ = writeln!(out, "  @@index([{}]{map})", fields.join(", "));
         }
         if table.primary_key.is_empty() && table.unique.is_empty() {
             let fields = table
@@ -1187,7 +1206,14 @@ mod tests {
             CREATE INDEX "T_a_idx" ON "T" ("a" DESC, b text_pattern_ops);
         "#;
         let tables = parse_sql(sql).unwrap();
-        assert_eq!(tables[0].indexes[0].columns, vec!["a", "b"]);
+        assert_eq!(
+            tables[0].indexes[0]
+                .columns
+                .iter()
+                .map(|column| (column.name.as_str(), column.descending))
+                .collect::<Vec<_>>(),
+            vec![("a", true), ("b", false)]
+        );
     }
 
     #[test]
