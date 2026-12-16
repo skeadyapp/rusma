@@ -1,0 +1,250 @@
+//! Prisma 7 schema compatibility tests.
+
+use rusma_schema::{format, format_str, parse_and_validate};
+
+fn realistic_schema() -> &'static str {
+    r#"
+/// Application schema for Prisma 7 compatibility.
+datasource db {
+  provider = "postgresql"
+}
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated"
+}
+
+/// A user account.
+model User {
+  id        Int      @id @default(autoincrement())
+  /// Public identifier for external references.
+  uid       String   @unique @default(uuid(7)) @db.Uuid
+  cuid      String   @unique @default(cuid(2))
+  nano      String   @unique @default(nanoid(12))
+  email     String   @unique @db.VarChar(255)
+  name      String?
+  role      Role     @default(USER)
+  tags      String[]
+  posts     Post[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([createdAt(sort: Desc)])
+  @@map("users")
+}
+
+/// A blog post.
+model Post {
+  id        Int     @id @default(autoincrement())
+  title     String  @db.VarChar(255)
+  published Boolean @default(false)
+  author    User    @relation(fields: [authorId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  authorId  Int     @map("author_id")
+  slug      String
+  locale    String
+
+  @@unique([slug, locale])
+  @@index([authorId])
+  @@map("posts")
+}
+
+/// Account roles.
+enum Role {
+  USER
+  ADMIN
+
+  @@map("roles")
+}
+"#
+}
+
+#[test]
+fn realistic_prisma7_schema_parses_and_validates() {
+    let schema = parse_and_validate(realistic_schema()).expect("realistic Prisma 7 schema");
+    assert_eq!(schema.models().count(), 2);
+    assert_eq!(schema.enums().count(), 1);
+
+    let user = schema.model("User").expect("User model");
+    assert_eq!(user.db_name(), "users");
+    assert_eq!(user.id_fields().len(), 1);
+    assert!(user.field("id").unwrap().has_attribute("id"));
+    assert!(user.field("id").unwrap().has_attribute("default"));
+    assert_eq!(
+        user.field("id")
+            .unwrap()
+            .attribute("default")
+            .unwrap()
+            .args
+            .len(),
+        1
+    );
+
+    let uid = user.field("uid").unwrap();
+    assert!(uid.has_attribute("unique"));
+    assert!(uid.has_attribute("default"));
+    assert!(uid.has_attribute("db.Uuid"));
+    assert_eq!(uid.ty.base, "String");
+    assert!(uid.leading.iter().any(|comment| comment.doc));
+    assert_eq!(uid.attribute("default").unwrap().args.len(), 1);
+
+    let cuid = user.field("cuid").unwrap();
+    assert!(cuid.has_attribute("unique"));
+    assert!(cuid.has_attribute("default"));
+    let nano = user.field("nano").unwrap();
+    assert!(nano.has_attribute("unique"));
+    assert!(nano.has_attribute("default"));
+
+    let email = user.field("email").unwrap();
+    assert!(email.has_attribute("unique"));
+    assert!(email.attribute("db.VarChar").is_some());
+    let name = user.field("name").unwrap();
+    assert!(name.is_optional());
+    let tags = user.field("tags").unwrap();
+    assert!(tags.is_list());
+    assert_eq!(tags.ty.base, "String");
+    let posts = user.field("posts").unwrap();
+    assert!(posts.is_list());
+    assert_eq!(posts.ty.base, "Post");
+    assert!(user.attribute("index").is_some());
+    assert!(user.attribute("map").is_some());
+
+    let post = schema.model("Post").unwrap();
+    assert_eq!(post.db_name(), "posts");
+    assert!(post.attribute("unique").is_some());
+    let author = post.field("author").unwrap();
+    let relation = author.attribute("relation").unwrap();
+    assert!(relation.arg_value("onDelete").is_some());
+    assert!(relation.arg_value("onUpdate").is_some());
+    assert_eq!(post.field("authorId").unwrap().db_name(), "author_id");
+    assert!(
+        post.field("title")
+            .unwrap()
+            .attribute("db.VarChar")
+            .is_some()
+    );
+
+    let role = schema.enum_def("Role").expect("Role enum");
+    assert_eq!(role.values().collect::<Vec<_>>(), vec!["USER", "ADMIN"]);
+    assert!(user.field("role").unwrap().has_attribute("default"));
+}
+
+#[test]
+fn realistic_prisma7_schema_formatter_is_idempotent_and_reparses() {
+    let schema = parse_and_validate(realistic_schema()).expect("realistic schema");
+    let once = format(&schema);
+    let reparsed = parse_and_validate(&once).expect("formatted schema must re-parse and validate");
+    let twice = format(&reparsed);
+    assert_eq!(once, twice);
+    assert_eq!(format_str(&once).unwrap(), once);
+
+    assert!(once.contains("/// Application schema for Prisma 7 compatibility."));
+    assert!(once.contains("/// A user account."));
+    assert!(once.contains("/// Public identifier for external references."));
+    assert!(once.contains("@default(uuid(7))"));
+    assert!(once.contains("@default(cuid(2))"));
+    assert!(once.contains("@default(nanoid(12))"));
+    assert!(once.contains("@db.VarChar(255)"));
+    assert!(once.contains("@db.Uuid"));
+    assert!(once.contains("@@index([createdAt(sort: Desc)])"));
+    assert!(once.contains("@map(\"author_id\")"));
+    assert!(once.contains("@@map(\"users\")"));
+    assert!(once.contains("@@map(\"posts\")"));
+    assert!(once.contains("@@map(\"roles\")"));
+    assert!(once.contains("onDelete: Cascade"));
+    assert!(once.contains("onUpdate: Restrict"));
+}
+
+#[test]
+fn invalid_prisma_is_rejected_with_diagnostic_codes() {
+    let cases = [
+        (
+            "duplicate field",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id Int @id
+  id Int
+}
+"#,
+            "RUS0103",
+        ),
+        (
+            "unknown field attribute",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id Int @id @bogus
+}
+"#,
+            "RUS0105",
+        ),
+        (
+            "unknown model attribute",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id Int @id
+
+  @@bogus([id])
+}
+"#,
+            "RUS0131",
+        ),
+        (
+            "missing unique criterion",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  name String
+}
+"#,
+            "RUS0129",
+        ),
+        (
+            "sqlite enum",
+            r#"
+datasource db { provider = "sqlite" }
+enum Role {
+  USER
+  ADMIN
+}
+model A {
+  id   Int  @id
+  role Role
+}
+"#,
+            "RUS0112",
+        ),
+        (
+            "sqlite scalar list",
+            r#"
+datasource db { provider = "sqlite" }
+model A {
+  id   Int      @id
+  tags String[]
+}
+"#,
+            "RUS0111",
+        ),
+    ];
+
+    for (label, input, expected) in cases {
+        let diagnostics = parse_and_validate(input)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: expected an error"));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == expected),
+            "{label}: expected {expected}, got {diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.code.starts_with("RUS")
+                    && diagnostic.code.len() == 7
+                    && diagnostic.code[3..].chars().all(|ch| ch.is_ascii_digit())),
+            "{label}: diagnostics must use RUSxxxx codes: {diagnostics:?}"
+        );
+    }
+}

@@ -17,5 +17,6 @@ serde_json.workspace = true
 rust_decimal.workspace = true
 
 [dev-dependencies]
+rusma-schema.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
