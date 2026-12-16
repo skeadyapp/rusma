@@ -226,6 +226,29 @@ model A {
 "#,
             "RUS0111",
         ),
+        (
+            "field ignore",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id   Int    @id
+  note String @ignore
+}
+"#,
+            "RUS0140",
+        ),
+        (
+            "model ignore",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id Int @id
+
+  @@ignore
+}
+"#,
+            "RUS0141",
+        ),
     ];
 
     for (label, input, expected) in cases {

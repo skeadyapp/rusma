@@ -195,6 +195,14 @@ fn check_attributes(field: &Field, provider: Option<Provider>, diags: &mut Vec<D
                 attribute.span,
             );
         }
+        if attribute.name == "ignore" {
+            push(
+                diags,
+                "RUS0140",
+                "`@ignore` is not supported; remove the field or model it explicitly",
+                attribute.span,
+            );
+        }
     }
     for attribute in &field.attributes {
         if attribute.name == "db." {
@@ -680,6 +688,14 @@ fn check_unique_criterion(model: &Model, diags: &mut Vec<Diagnostic>) {
                 diags,
                 "RUS0131",
                 format!("unknown model attribute `@@{}`", attribute.name),
+                attribute.span,
+            );
+        }
+        if attribute.name == "ignore" {
+            push(
+                diags,
+                "RUS0141",
+                "`@@ignore` is not supported; remove the model or model it explicitly",
                 attribute.span,
             );
         }

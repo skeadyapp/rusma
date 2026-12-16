@@ -149,6 +149,140 @@ fn db_pull_keeps_indexes() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn migrate_reset_drops_tables_with_foreign_keys() {
+    let dir = temp_dir("reset-sqlite");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("prisma/schema.prisma"),
+        "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id    Int    @id @default(autoincrement())\n  email String @unique\n  posts Post[]\n}\n\nmodel Post {\n  id       Int    @id @default(autoincrement())\n  title    String\n  author   User   @relation(fields: [authorId], references: [id], onDelete: Cascade)\n  authorId Int\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"sqlite:dev.db\"\n",
+    )
+    .unwrap();
+    let output = run(&dir, &["migrate", "dev", "--name", "init"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let db_url = format!(
+        "sqlite:{}",
+        dir.join("dev.db").to_string_lossy().replace('\\', "/")
+    );
+    let db = rusma::Client::connect(&db_url).await.expect("connect");
+    db.execute("INSERT INTO \"User\" (\"email\") VALUES ('a@example.com')")
+        .await
+        .unwrap();
+    db.execute(
+        "INSERT INTO \"Post\" (\"title\", \"authorId\") SELECT 't', \"id\" FROM \"User\" LIMIT 1",
+    )
+    .await
+    .unwrap();
+    drop(db);
+
+    let output = run(&dir, &["migrate", "reset", "--yes"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let db = rusma::Client::connect(&db_url).await.expect("reconnect");
+    let remaining: (i64,) = db
+        .query_raw(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_one()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remaining.0, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn migrate_reset_recreates_the_public_schema_on_postgres() {
+    let Ok(url) = std::env::var("RUSMA_TEST_PG_URL") else {
+        return;
+    };
+    let dir = temp_dir("reset-pg");
+    fs::write(
+        dir.join("rusma.toml"),
+        format!("[database]\nurl = \"{url}\"\n"),
+    )
+    .unwrap();
+    let client = rusma::Client::connect(&url).await.expect("connect");
+    client
+        .execute("DROP TABLE IF EXISTS \"reset_probe\"")
+        .await
+        .unwrap();
+    client
+        .execute("CREATE TABLE \"reset_probe\" (\"id\" INTEGER PRIMARY KEY)")
+        .await
+        .unwrap();
+
+    let output = run(&dir, &["migrate", "reset", "--yes"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let remaining: (i64,) = client
+        .query_raw(
+            "SELECT COUNT(*) FROM information_schema.tables \
+             WHERE table_schema = 'public'",
+        )
+        .fetch_one()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remaining.0, 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrate_dev_removes_a_migration_that_fails_to_apply() {
+    let dir = temp_dir("failed-migration");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("prisma/schema.prisma"),
+        "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id    Int    @id @default(autoincrement())\n  email String @unique\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"sqlite:dev.db\"\n",
+    )
+    .unwrap();
+    let output = run(&dir, &["migrate", "dev", "--name", "init"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_dir(dir.join("prisma/migrations")).unwrap().count(),
+        1
+    );
+
+    // The next change adds a required column without a default to a table
+    // that already has a row, so SQLite refuses the ALTER TABLE.
+    fs::write(
+        dir.join("prisma/schema.prisma"),
+        "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id    Int    @id @default(autoincrement())\n  email String @unique\n  age   Int\n}\n",
+    )
+    .unwrap();
+    let db_url = format!(
+        "sqlite:{}",
+        dir.join("dev.db").to_string_lossy().replace('\\', "/")
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let db = rusma::Client::connect(&db_url).await.expect("connect");
+        db.execute("INSERT INTO \"User\" (\"email\") VALUES ('a@example.com')")
+            .await
+            .unwrap();
+    });
+
+    let output = run(&dir, &["migrate", "dev", "--name", "add-age"]);
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_dir(dir.join("prisma/migrations")).unwrap().count(),
+        1,
+        "the failed migration must not leave a directory behind"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn fmt_and_check_work_without_database_url() {
     let dir = temp_dir("nodb");

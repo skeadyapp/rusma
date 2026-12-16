@@ -1,6 +1,7 @@
 //! Connection handling, query execution and transactions.
 
 use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +10,9 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlx::AssertSqlSafe;
-use sqlx::postgres::{PgArguments, PgPool, PgPoolOptions};
+use sqlx::postgres::{
+    PgArguments, PgConnectOptions, PgPool, PgPoolOptions, PgSslMode as SqlxPgSslMode,
+};
 use sqlx::query::Query;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
@@ -39,11 +42,70 @@ pub struct Client {
     pub(crate) conn: Arc<Conn>,
 }
 
+/// PostgreSQL's `sslmode`, matching libpq.
+///
+/// Verify the server certificate with [`PgSslMode::VerifyFull`] when the
+/// database is remote: `Require` encrypts the connection but does not check
+/// the certificate or host name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgSslMode {
+    Disable,
+    Allow,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+impl PgSslMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Allow => "allow",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
+        }
+    }
+
+    fn into_sqlx(self) -> SqlxPgSslMode {
+        match self {
+            Self::Disable => SqlxPgSslMode::Disable,
+            Self::Allow => SqlxPgSslMode::Allow,
+            Self::Prefer => SqlxPgSslMode::Prefer,
+            Self::Require => SqlxPgSslMode::Require,
+            Self::VerifyCa => SqlxPgSslMode::VerifyCa,
+            Self::VerifyFull => SqlxPgSslMode::VerifyFull,
+        }
+    }
+}
+
+impl FromStr for PgSslMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().replace('_', "-").as_str() {
+            "disable" => Ok(Self::Disable),
+            "allow" => Ok(Self::Allow),
+            "prefer" => Ok(Self::Prefer),
+            "require" => Ok(Self::Require),
+            "verify-ca" => Ok(Self::VerifyCa),
+            "verify-full" => Ok(Self::VerifyFull),
+            other => Err(format!(
+                "invalid sslmode `{other}`; use disable, allow, prefer, require, verify-ca or verify-full"
+            )),
+        }
+    }
+}
+
 /// SQLite's `PRAGMA synchronous` level.
 ///
 /// `Full` is the durable default. `Normal` is the usual production pairing
 /// with WAL: commits survive a process crash, and only a power failure can
-/// lose the last transactions, at a large write-throughput gain.
+/// lose the last transactions, at a large write-throughput gain. `Off` can
+/// corrupt the database on power loss or an OS crash; use it only for
+/// disposable data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SqliteSynchronous {
     #[default]
@@ -61,6 +123,10 @@ pub struct ClientOptions {
     pub test_before_acquire: bool,
     pub idle_ping_after: Duration,
     pub sqlite_synchronous: SqliteSynchronous,
+    /// Override `sslmode` from the connection URL.
+    pub pg_ssl_mode: Option<PgSslMode>,
+    /// PEM file with the root certificate used to verify the server.
+    pub pg_ssl_root_cert: Option<PathBuf>,
 }
 
 impl Default for ClientOptions {
@@ -71,6 +137,8 @@ impl Default for ClientOptions {
             test_before_acquire: false,
             idle_ping_after: Duration::from_secs(60),
             sqlite_synchronous: SqliteSynchronous::Full,
+            pg_ssl_mode: None,
+            pg_ssl_root_cert: None,
         }
     }
 }
@@ -112,7 +180,22 @@ impl Client {
                     })
                 });
             }
-            let pool = pool_options.connect(url).await.map_err(Error::from_sqlx)?;
+            let pool = if options.pg_ssl_mode.is_some() || options.pg_ssl_root_cert.is_some() {
+                let mut connect_options = PgConnectOptions::from_str(url)
+                    .map_err(|_| Error::Config("invalid PostgreSQL URL".into()))?;
+                if let Some(mode) = options.pg_ssl_mode {
+                    connect_options = connect_options.ssl_mode(mode.into_sqlx());
+                }
+                if let Some(cert) = options.pg_ssl_root_cert.as_deref() {
+                    connect_options = connect_options.ssl_root_cert(Path::new(cert));
+                }
+                pool_options
+                    .connect_with(connect_options)
+                    .await
+                    .map_err(Error::from_sqlx)?
+            } else {
+                pool_options.connect(url).await.map_err(Error::from_sqlx)?
+            };
             return Ok(Self {
                 conn: Arc::new(Conn::Postgres(pool)),
             });
@@ -148,8 +231,11 @@ impl Client {
                 conn: Arc::new(Conn::Sqlite(pool)),
             });
         }
+        let scheme = url
+            .split_once("://")
+            .map_or("unknown", |(scheme, _)| scheme);
         Err(Error::Config(format!(
-            "unsupported database URL `{url}`; expected postgres:// or sqlite:"
+            "unsupported database URL scheme `{scheme}`; expected postgres://, postgresql:// or sqlite:"
         )))
     }
 

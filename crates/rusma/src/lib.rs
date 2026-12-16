@@ -13,7 +13,9 @@ pub mod row;
 pub use rusma_macros::query;
 
 pub use chrono::{DateTime, Utc};
-pub use client::{Client, ClientOptions, IntoParam, RawQuery, SqliteSynchronous, Transaction};
+pub use client::{
+    Client, ClientOptions, IntoParam, PgSslMode, RawQuery, SqliteSynchronous, Transaction,
+};
 pub use error::Error;
 pub use filters::{ListRelationFilter, QueryMode, ScalarFilter, StringFilter};
 pub use join::{join2, join3, join4};

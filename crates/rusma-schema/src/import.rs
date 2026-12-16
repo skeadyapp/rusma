@@ -170,6 +170,7 @@ fn parse_create_index(
     let mut columns: Vec<IndexColumn> = Vec::new();
     let mut depth = 0usize;
     let mut skip_next = false;
+    let mut unsupported = false;
     while let Some(token) = tokens.get(position) {
         match token {
             Tok::Sym('(') => depth += 1,
@@ -186,7 +187,10 @@ fn parse_create_index(
                 }
             }
             Tok::Word(_) | Tok::QuotedIdent(_) if depth == 0 => {
-                if skip_next {
+                if matches!(tokens.get(position + 1), Some(Tok::Sym('('))) {
+                    // `lower(email)` and friends are expression indexes.
+                    unsupported = true;
+                } else if skip_next {
                     skip_next = false;
                 } else if let Some(value) = token.ident()
                     && !is_index_modifier(value)
@@ -197,12 +201,42 @@ fn parse_create_index(
                     });
                 }
             }
-            _ => {}
+            _ => {
+                if depth == 0 {
+                    unsupported = true;
+                }
+            }
         }
         position += 1;
     }
+    // A predicate or included-column list follows the key list. Prisma cannot
+    // express either, so the index is skipped instead of misread.
+    let mut look = position;
+    while let Some(token) = tokens.get(look) {
+        match token {
+            Tok::Sym(';') => break,
+            Tok::Word(value)
+                if value.eq_ignore_ascii_case("WHERE") || value.eq_ignore_ascii_case("INCLUDE") =>
+            {
+                unsupported = true;
+            }
+            _ => {}
+        }
+        look += 1;
+    }
     while matches!(tokens.get(position), Some(Tok::Sym(';'))) {
         position += 1;
+    }
+    if unsupported {
+        return Ok((
+            None,
+            Index {
+                name,
+                columns: Vec::new(),
+                unique,
+            },
+            position,
+        ));
     }
     Ok((
         Some(table),
@@ -615,6 +649,42 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         match ch {
+            'e' | 'E' if chars.get(position + 1) == Some(&'\'') => {
+                // PostgreSQL escape string literal: E'it\'s'.
+                position += 2;
+                let mut value = String::new();
+                let mut closed = false;
+                while position < chars.len() {
+                    let current = chars[position];
+                    if current == '\\' && position + 1 < chars.len() {
+                        let next = chars[position + 1];
+                        value.push(match next {
+                            'n' => '\n',
+                            't' => '\t',
+                            'r' => '\r',
+                            other => other,
+                        });
+                        position += 2;
+                        continue;
+                    }
+                    if current == '\'' {
+                        if chars.get(position + 1) == Some(&'\'') {
+                            value.push('\'');
+                            position += 2;
+                            continue;
+                        }
+                        position += 1;
+                        closed = true;
+                        break;
+                    }
+                    value.push(current);
+                    position += 1;
+                }
+                if !closed {
+                    return Err("unterminated string literal".into());
+                }
+                tokens.push(Tok::Str(value));
+            }
             '"' | '`' => {
                 let quote = ch;
                 position += 1;
@@ -1219,6 +1289,31 @@ mod tests {
         let schema = to_prisma_schema(&parse_sql(sql).unwrap(), "sqlite");
         assert!(schema.contains(r#"@default("it's")"#), "{schema}");
         assert!(crate::parse_and_validate(&schema).is_ok(), "{schema}");
+    }
+
+    #[test]
+    fn reads_escape_string_literals() {
+        let sql =
+            r#"CREATE TABLE "T" ("id" INTEGER PRIMARY KEY, "note" TEXT DEFAULT E'it\'s fine');"#;
+        let tables = parse_sql(sql).unwrap();
+        let schema = to_prisma_schema(&tables, "postgresql");
+        assert!(schema.contains(r#"@default("it's fine")"#), "{schema}");
+    }
+
+    #[test]
+    fn skips_partial_and_expression_indexes() {
+        let sql = r#"
+            CREATE TABLE "User" ("id" INTEGER PRIMARY KEY, "email" TEXT, "deletedAt" DATETIME);
+            CREATE UNIQUE INDEX "User_email_active" ON "User" ("email") WHERE "deletedAt" IS NULL;
+            CREATE INDEX "User_lower_email" ON "User" (lower("email"));
+            CREATE INDEX "User_deleted_idx" ON "User" ("deletedAt", "email");
+        "#;
+        let tables = parse_sql(sql).unwrap();
+        assert_eq!(tables[0].indexes.len(), 1, "{:?}", tables[0].indexes);
+        let schema = to_prisma_schema(&tables, "sqlite");
+        assert!(!schema.contains("@@unique"), "{schema}");
+        assert!(!schema.contains("lower"), "{schema}");
+        assert!(schema.contains("@@index([deletedAt, email]"), "{schema}");
     }
 
     #[test]

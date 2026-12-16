@@ -378,6 +378,11 @@ async fn migrate_dev(config: &Config, schema_path: &Path, url: &str, args: &[Str
     };
     if let Err(error) = migrate::apply_migration(&client, &id, &sql).await {
         eprintln!("migration failed: {error}");
+        // The migration never reached history, so leave no file behind for a
+        // later deploy to pick up.
+        if let Err(cleanup) = migrate::remove_migration(&config.root, &id) {
+            eprintln!("cannot remove the unapplied migration {id}: {cleanup}");
+        }
         return 5;
     }
     println!("Applied {id} ({} statements)", statements.len());
@@ -474,38 +479,9 @@ async fn migrate_reset(config: &Config, url: &str, args: &[String]) -> i32 {
     };
     let dialect = client.dialect();
     let result = if dialect == rusma::Dialect::Sqlite {
-        let tables: Vec<(String,)> = match client
-            .query_raw(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-            )
-            .fetch_all()
-            .await
-        {
-            Ok(tables) => tables,
-            Err(error) => {
-                eprintln!("cannot list tables: {error}");
-                return 5;
-            }
-        };
-        for (name,) in tables {
-            if let Err(error) = client
-                .execute(&format!(
-                    "DROP TABLE IF EXISTS \"{}\"",
-                    name.replace('"', "\"\"")
-                ))
-                .await
-            {
-                eprintln!("cannot drop {name}: {error}");
-                return 5;
-            }
-        }
-        Ok(())
+        reset_sqlite(&client).await
     } else {
-        client
-            .execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        reset_postgres(&client).await
     };
     match result {
         Ok(()) => {
@@ -517,6 +493,51 @@ async fn migrate_reset(config: &Config, url: &str, args: &[String]) -> i32 {
             5
         }
     }
+}
+
+async fn reset_sqlite(client: &rusma::Client) -> Result<(), String> {
+    // Dropping a parent table with rows still referencing it fails unless the
+    // foreign key checks are deferred to commit time, when every table is gone.
+    let transaction = client.begin().await.map_err(|error| error.to_string())?;
+    transaction
+        .execute("PRAGMA defer_foreign_keys = ON")
+        .await
+        .map_err(|error| error.to_string())?;
+    let tables: Vec<(String,)> = transaction
+        .query_raw("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        .fetch_all()
+        .await
+        .map_err(|error| error.to_string())?;
+    for (name,) in tables {
+        transaction
+            .execute(&format!(
+                "DROP TABLE IF EXISTS \"{}\"",
+                name.replace('"', "\"\"")
+            ))
+            .await
+            .map_err(|error| format!("cannot drop {name}: {error}"))?;
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn reset_postgres(client: &rusma::Client) -> Result<(), String> {
+    // sqlx prepares statements, so the two commands must be sent separately.
+    let transaction = client.begin().await.map_err(|error| error.to_string())?;
+    transaction
+        .execute("DROP SCHEMA public CASCADE")
+        .await
+        .map_err(|error| error.to_string())?;
+    transaction
+        .execute("CREATE SCHEMA public")
+        .await
+        .map_err(|error| error.to_string())?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| error.to_string())
 }
 
 fn cmd_db(args: &[String]) -> i32 {

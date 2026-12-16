@@ -118,18 +118,29 @@ fn table_from_model(model: &Model, schema: &Schema, provider: Provider) -> Resul
         if columns.is_empty() || ref_columns.is_empty() {
             continue;
         }
+        // Prisma defaults: optional relations set NULL on delete, required
+        // ones restrict, and updates cascade. Leaving them unset would fall
+        // back to the database's NO ACTION and change behavior.
         let on_delete = attribute
             .arg_value("onDelete")
             .and_then(|value| match value {
                 Expr::Ident(value) => Some(value.clone()),
                 _ => None,
+            })
+            .or_else(|| {
+                Some(if field.is_optional() {
+                    "SetNull".to_string()
+                } else {
+                    "Restrict".to_string()
+                })
             });
         let on_update = attribute
             .arg_value("onUpdate")
             .and_then(|value| match value {
                 Expr::Ident(value) => Some(value.clone()),
                 _ => None,
-            });
+            })
+            .or_else(|| Some("Cascade".to_string()));
         foreign_keys.push(ForeignKey {
             columns,
             ref_table: target.db_name().to_string(),
@@ -301,15 +312,7 @@ async fn introspect_sqlite(client: &Client) -> Result<Vec<Table>, String> {
     rusma_schema::import::parse_sql(&ddl)
 }
 
-type ForeignRow = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-);
+type ForeignRow = (String, String, String, String, String, String, String);
 
 async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
     let columns: Vec<(String, String, String, String, String, Option<String>)> = client
@@ -396,20 +399,23 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
         }
     }
 
+    // Match each referencing column with the referenced column at the same
+    // ordinal. Joining information_schema views by constraint name alone
+    // multiplies composite keys into an N x N product.
     let foreign: Vec<ForeignRow> = client
         .query_raw(
-            "SELECT tc.table_name, tc.constraint_name, kcu.column_name, \
-                    ccu.table_name AS ref_table, ccu.column_name AS ref_column, \
-                    rc.delete_rule, rc.update_rule \
-             FROM information_schema.table_constraints tc \
-             JOIN information_schema.key_column_usage kcu \
-               ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema \
-             JOIN information_schema.constraint_column_usage ccu \
-               ON ccu.constraint_name = tc.constraint_name AND ccu.constraint_schema = tc.table_schema \
-             LEFT JOIN information_schema.referential_constraints rc \
-               ON rc.constraint_name = tc.constraint_name AND rc.constraint_schema = tc.table_schema \
-             WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = 'public' \
-             ORDER BY tc.table_name, tc.constraint_name, kcu.ordinal_position",
+            "SELECT t.relname, c.conname, a.attname, rt.relname, ra.attname, \
+                    c.confdeltype::text, c.confupdtype::text \
+             FROM pg_constraint c \
+             JOIN pg_class t ON t.oid = c.conrelid \
+             JOIN pg_namespace n ON n.oid = t.relnamespace \
+             JOIN pg_class rt ON rt.oid = c.confrelid \
+             JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) ON true \
+             JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum \
+             JOIN LATERAL unnest(c.confkey) WITH ORDINALITY AS rk(attnum, ord) ON rk.ord = k.ord \
+             JOIN pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = rk.attnum \
+             WHERE c.contype = 'f' AND n.nspname = 'public' \
+             ORDER BY t.relname, c.conname, k.ord",
         )
         .fetch_all()
         .await
@@ -422,8 +428,8 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
                 columns: Vec::new(),
                 ref_table,
                 ref_columns: Vec::new(),
-                on_delete: delete_rule.clone(),
-                on_update: update_rule.clone(),
+                on_delete: pg_action(&delete_rule),
+                on_update: pg_action(&update_rule),
             });
         entry.columns.push(column);
         entry.ref_columns.push(ref_column);
@@ -447,6 +453,9 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
                ON o.ord = k.ord \
              JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum \
              WHERE n.nspname = 'public' AND t.relkind = 'r' AND NOT ix.indisprimary \
+               AND ix.indpred IS NULL AND ix.indexprs IS NULL AND ix.indisvalid \
+               AND NOT ix.indisexclusion AND ix.indnkeyatts = ix.indnatts \
+               AND NOT (0 = ANY(ix.indkey::smallint[])) \
              ORDER BY t.relname, i.relname, k.ord",
         )
         .fetch_all()
@@ -530,6 +539,19 @@ fn postgres_array_type(udt_name: &str) -> ColumnType {
         "numeric" => ColumnType::Decimal,
         other => ColumnType::Unsupported(other.to_string()),
     }
+}
+
+/// PostgreSQL stores referential actions as single characters in `pg_constraint`.
+fn pg_action(code: &str) -> Option<String> {
+    let action = match code {
+        "a" => "NoAction",
+        "r" => "Restrict",
+        "c" => "Cascade",
+        "n" => "SetNull",
+        "d" => "SetDefault",
+        _ => return None,
+    };
+    Some(action.to_string())
 }
 
 fn postgres_type(data_type: &str) -> ColumnType {
@@ -821,16 +843,20 @@ fn dollar_tag(chars: &[char], start: usize) -> Option<Vec<char>> {
 }
 
 fn looks_like_trigger(sql: &str) -> bool {
-    let upper = strip_leading_comments(sql)
-        .trim_start()
-        .to_ascii_uppercase();
-    [
-        "CREATE TRIGGER",
-        "CREATE TEMP TRIGGER",
-        "CREATE TEMPORARY TRIGGER",
-    ]
-    .iter()
-    .any(|prefix| upper.starts_with(prefix))
+    let upper = strip_leading_comments(sql).to_ascii_uppercase();
+    let mut words = upper.split_whitespace();
+    if words.next() != Some("CREATE") {
+        return false;
+    }
+    for word in words {
+        match word {
+            "OR" | "REPLACE" => {}
+            "TEMP" | "TEMPORARY" | "CONSTRAINT" => {}
+            "TRIGGER" => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Skip `--` and `/* */` comments before the first keyword, so a commented
@@ -995,15 +1021,21 @@ fn truncate_bytes(mut value: String, max: usize) -> String {
     value
 }
 
+/// Remove a migration directory that was written but never applied.
+pub fn remove_migration(root: &Path, id: &str) -> Result<(), String> {
+    fs::remove_dir_all(root.join("prisma/migrations").join(id)).map_err(|error| error.to_string())
+}
+
 pub fn checksum(sql: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
     // Trailing whitespace differs between an in-memory statement list and the
     // file it was written to. Both sides hash the same trimmed text.
-    for byte in sql.trim_end().bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+    let digest = rusma::id::sha256(sql.trim_end().as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
     }
-    format!("{hash:016x}")
+    out
 }
 
 fn short(sql: &str) -> String {
@@ -1058,6 +1090,29 @@ mod tests {
     }
 
     #[test]
+    fn split_sql_recognises_trigger_variants() {
+        for prefix in [
+            "CREATE OR REPLACE TRIGGER",
+            "CREATE CONSTRAINT TRIGGER",
+            "CREATE OR REPLACE CONSTRAINT TRIGGER",
+        ] {
+            let sql =
+                format!("{prefix} t AFTER INSERT ON x BEGIN UPDATE x SET a = 1; END; SELECT 1;");
+            let parts = split_sql(&sql);
+            assert_eq!(parts.len(), 2, "{prefix}: {parts:?}");
+            assert!(parts[0].ends_with("END"), "{prefix}: {parts:?}");
+            assert_eq!(parts[1], "SELECT 1");
+        }
+    }
+
+    #[test]
+    fn checksum_is_sha256_hex() {
+        let digest = checksum("SELECT 1;");
+        assert_eq!(digest.len(), 64);
+        assert!(digest.chars().all(|ch| ch.is_ascii_hexdigit()));
+    }
+
+    #[test]
     fn checksum_ignores_trailing_whitespace() {
         assert_eq!(checksum("SELECT 1;"), checksum("SELECT 1;\n\n"));
         assert_ne!(checksum("SELECT 1;"), checksum("SELECT 2;"));
@@ -1083,6 +1138,19 @@ mod tests {
             return;
         };
         let client = Client::connect(&url).await.expect("connect");
+        for statement in [
+            "DROP TABLE IF EXISTS \"IntrospectChild\"",
+            "DROP TABLE IF EXISTS \"IntrospectSelf\"",
+            "DROP TABLE IF EXISTS \"IntrospectParent\"",
+            "CREATE TABLE \"IntrospectParent\" (\"a\" INTEGER NOT NULL, \"b\" INTEGER NOT NULL, PRIMARY KEY (\"a\", \"b\"))",
+            "CREATE TABLE \"IntrospectChild\" (\"id\" INTEGER PRIMARY KEY, \"pa\" INTEGER NOT NULL, \"pb\" INTEGER NOT NULL, FOREIGN KEY (\"pa\", \"pb\") REFERENCES \"IntrospectParent\"(\"a\", \"b\") ON DELETE CASCADE)",
+            "CREATE TABLE \"IntrospectSelf\" (\"x\" INTEGER NOT NULL, \"y\" INTEGER NOT NULL, \"px\" INTEGER, \"py\" INTEGER, PRIMARY KEY (\"x\", \"y\"), FOREIGN KEY (\"px\", \"py\") REFERENCES \"IntrospectSelf\"(\"x\", \"y\"))",
+            "CREATE UNIQUE INDEX \"IntrospectChild_partial\" ON \"IntrospectChild\" (\"pa\") WHERE \"pb\" > 0",
+            "CREATE INDEX \"IntrospectChild_lower\" ON \"IntrospectChild\" (lower(\"pa\"::text))",
+            "CREATE INDEX \"IntrospectChild_pa_pb_idx\" ON \"IntrospectChild\" (\"pa\", \"pb\" DESC)",
+        ] {
+            client.execute(statement).await.expect(statement);
+        }
         let tables = introspect(&client, Provider::Postgresql)
             .await
             .expect("introspect");
@@ -1103,6 +1171,122 @@ mod tests {
             let schema = rusma_schema::import::to_prisma_schema(&tables, "postgresql");
             assert!(schema.contains("@relation"), "{schema}");
         }
+
+        // Composite foreign keys keep their column order instead of expanding
+        // into an N x N product.
+        let child = tables
+            .iter()
+            .find(|table| table.name == "IntrospectChild")
+            .expect("child table");
+        let foreign = child
+            .foreign_keys
+            .iter()
+            .find(|key| key.ref_table == "IntrospectParent")
+            .expect("composite foreign key");
+        assert_eq!(foreign.columns, vec!["pa", "pb"]);
+        assert_eq!(foreign.ref_columns, vec!["a", "b"]);
+        assert_eq!(foreign.on_delete.as_deref(), Some("Cascade"));
+
+        let self_ref = tables
+            .iter()
+            .find(|table| table.name == "IntrospectSelf")
+            .expect("self table");
+        let foreign = self_ref
+            .foreign_keys
+            .iter()
+            .find(|key| key.ref_table == "IntrospectSelf")
+            .expect("self-referencing composite foreign key");
+        assert_eq!(foreign.columns, vec!["px", "py"]);
+        assert_eq!(foreign.ref_columns, vec!["x", "y"]);
+
+        // Partial and expression indexes cannot be represented in Prisma.
+        let names = child
+            .indexes
+            .iter()
+            .map(|index| index.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["IntrospectChild_pa_pb_idx"], "{names:?}");
+        let index = &child.indexes[0];
+        assert!(!index.unique);
+        assert_eq!(
+            index
+                .columns
+                .iter()
+                .map(|column| (column.name.as_str(), column.descending))
+                .collect::<Vec<_>>(),
+            vec![("pa", false), ("pb", true)]
+        );
+
+        for statement in [
+            "DROP TABLE IF EXISTS \"IntrospectChild\"",
+            "DROP TABLE IF EXISTS \"IntrospectSelf\"",
+            "DROP TABLE IF EXISTS \"IntrospectParent\"",
+        ] {
+            client.execute(statement).await.expect(statement);
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_introspection_skips_partial_and_expression_indexes() {
+        let client = Client::connect("sqlite::memory:").await.expect("connect");
+        for statement in [
+            "CREATE TABLE \"User\" (\"id\" INTEGER PRIMARY KEY, \"email\" TEXT, \"deletedAt\" DATETIME)",
+            "CREATE UNIQUE INDEX \"User_email_active\" ON \"User\" (\"email\") WHERE \"deletedAt\" IS NULL",
+            "CREATE INDEX \"User_lower_email\" ON \"User\" (lower(\"email\"))",
+            "CREATE INDEX \"User_deleted_idx\" ON \"User\" (\"deletedAt\", \"email\")",
+        ] {
+            client.execute(statement).await.expect(statement);
+        }
+        let tables = introspect(&client, Provider::Sqlite)
+            .await
+            .expect("introspect");
+        assert_eq!(tables.len(), 1);
+        let names = tables[0]
+            .indexes
+            .iter()
+            .map(|index| index.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["User_deleted_idx"], "{names:?}");
+    }
+
+    #[test]
+    fn default_referential_actions_follow_prisma() {
+        let source = r#"
+datasource db {
+  provider = "sqlite"
+}
+
+model Parent {
+  id       Int      @id @default(autoincrement())
+  children Child[]
+  profile  Profile?
+}
+
+model Child {
+  id       Int    @id @default(autoincrement())
+  parentId Int
+  parent   Parent @relation(fields: [parentId], references: [id])
+}
+
+model Profile {
+  id       Int    @id @default(autoincrement())
+  parentId Int?
+  parent   Parent? @relation(fields: [parentId], references: [id])
+}
+"#;
+        let schema = rusma_schema::parse_and_validate(source).expect("schema");
+        let tables = tables_from_schema(&schema, Provider::Sqlite).expect("tables");
+        let child = tables.iter().find(|table| table.name == "Child").unwrap();
+        let key = &child.foreign_keys[0];
+        assert_eq!(key.on_delete.as_deref(), Some("Restrict"));
+        assert_eq!(key.on_update.as_deref(), Some("Cascade"));
+        let profile = tables.iter().find(|table| table.name == "Profile").unwrap();
+        let key = &profile.foreign_keys[0];
+        assert_eq!(key.on_delete.as_deref(), Some("SetNull"));
+        assert_eq!(key.on_update.as_deref(), Some("Cascade"));
+        let ddl = child.render_create("sqlite");
+        assert!(ddl.contains("ON DELETE RESTRICT"), "{ddl}");
+        assert!(ddl.contains("ON UPDATE CASCADE"), "{ddl}");
     }
 
     #[test]

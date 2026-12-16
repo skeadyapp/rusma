@@ -16,6 +16,8 @@ pub struct Config {
     pub acquire_timeout_secs: u64,
     pub test_before_acquire: bool,
     pub sqlite_synchronous: rusma::SqliteSynchronous,
+    pub pg_ssl_mode: Option<rusma::PgSslMode>,
+    pub pg_ssl_root_cert: Option<PathBuf>,
 }
 
 impl Config {
@@ -30,6 +32,8 @@ impl Config {
             acquire_timeout_secs: 30,
             test_before_acquire: false,
             sqlite_synchronous: rusma::SqliteSynchronous::Full,
+            pg_ssl_mode: None,
+            pg_ssl_root_cert: None,
             root: root.clone(),
         };
         if let Ok(env_text) = std::fs::read_to_string(root.join(".env")) {
@@ -58,6 +62,8 @@ impl Config {
             acquire_timeout: std::time::Duration::from_secs(self.acquire_timeout_secs),
             test_before_acquire: self.test_before_acquire,
             sqlite_synchronous: self.sqlite_synchronous,
+            pg_ssl_mode: self.pg_ssl_mode,
+            pg_ssl_root_cert: self.pg_ssl_root_cert.clone(),
             ..rusma::ClientOptions::default()
         }
     }
@@ -85,8 +91,16 @@ fn apply_toml(config: &mut Config, text: &str) -> Result<(), String> {
             .unwrap_or(value)
             .to_string();
         match (section.as_str(), key) {
-            ("", "schema") => config.schema = config.root.join(expand(&value)?),
-            ("generate", "out") => config.out = config.root.join(expand(&value)?),
+            // Paths from rusma.toml stay inside the project. Explicit CLI
+            // flags (`--schema`, `--out`) are not constrained.
+            ("", "schema") => {
+                config.schema = config.root.join(safe_relative(&expand(&value)?, "schema")?);
+            }
+            ("generate", "out") => {
+                config.out = config
+                    .root
+                    .join(safe_relative(&expand(&value)?, "generate.out")?);
+            }
             // Connection URLs are optional: `fmt`, `check`, and `generate` run
             // without a database, so an unset variable leaves the URL unset
             // instead of failing the whole command.
@@ -122,10 +136,44 @@ fn apply_toml(config: &mut Config, text: &str) -> Result<(), String> {
                     }
                 };
             }
+            ("database", "sslmode") => {
+                config.pg_ssl_mode = Some(value.parse::<rusma::PgSslMode>()?);
+            }
+            ("database", "ssl_root_cert") => {
+                if let Some(path) = expand_refs(&value, false)? {
+                    let path = PathBuf::from(path);
+                    config.pg_ssl_root_cert = Some(if path.is_absolute() {
+                        path
+                    } else {
+                        config.root.join(path)
+                    });
+                }
+            }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Reject absolute paths and `..` segments so a checked-in `rusma.toml`
+/// cannot make the CLI write outside the project directory.
+fn safe_relative(value: &str, key: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    if path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!(
+            "`{key}` in rusma.toml must be a relative path inside the project directory"
+        ));
+    }
+    Ok(path)
 }
 
 fn expand(value: &str) -> Result<String, String> {
@@ -215,6 +263,56 @@ mod tests {
         std::fs::write(
             dir.join("rusma.toml"),
             "[database]\nurl = \"sqlite:dev.db\"\nsqlite_synchronous = \"fast\"\n",
+        )
+        .unwrap();
+        assert!(Config::load(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_paths_outside_the_project() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusma-config-escape-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for toml in [
+            "[generate]\nout = \"../escape\"\n",
+            "[generate]\nout = \"/tmp/escape\"\n",
+            "schema = \"../schema.prisma\"\n",
+            "schema = \"C:/escape/schema.prisma\"\n",
+        ] {
+            std::fs::write(dir.join("rusma.toml"), toml).unwrap();
+            assert!(Config::load(&dir).is_err(), "{toml}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_tls_options() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusma-config-tls-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("rusma.toml"),
+            "[database]\nurl = \"postgresql://localhost/db\"\nsslmode = \"verify-full\"\nssl_root_cert = \"certs/ca.pem\"\n",
+        )
+        .unwrap();
+        let config = Config::load(&dir).unwrap();
+        let options = config.client_options();
+        assert_eq!(options.pg_ssl_mode, Some(rusma::PgSslMode::VerifyFull));
+        assert_eq!(
+            options.pg_ssl_root_cert.as_deref(),
+            Some(dir.join("certs/ca.pem").as_path())
+        );
+
+        std::fs::write(
+            dir.join("rusma.toml"),
+            "[database]\nurl = \"postgresql://localhost/db\"\nsslmode = \"sometimes\"\n",
         )
         .unwrap();
         assert!(Config::load(&dir).is_err());
