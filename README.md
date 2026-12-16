@@ -145,10 +145,10 @@ RUSMA_TEST_PG_URL=postgresql://postgres:postgres@localhost:5433/rusma \
 
 Results and methodology are in [`docs/benchmarks/README.md`](docs/benchmarks/README.md).
 
-- SQLite in-memory: about 157k point selects/s (raw rusma 153k, sqlx `query_as` 156k) and 785k inserted rows/s.
-- PostgreSQL, same machine and dataset: Rusma reads reached about 2.4k q/s through the pool against sqlx's 2.6k, and 3.1k-3.5k q/s with a held connection. Bun.sql measured 3.3k-3.7k in the same runs, so the held-connection gap is within run-to-run noise. SeaORM with the same pool settings lands within a few percent of Rusma.
-- PostgreSQL `create_many` uses `UNNEST`. Timing input construction plus the insert, it reached about 110k rows/s against raw sqlx's 113k and Bun.sql's 20k.
-- The remaining gap to Bun.sql is pool checkout, which a held connection removes, and the driver itself. The client-side insert cost is now level with raw sqlx.
+- SQLite in-memory: about 155k point selects/s (raw rusma 168k, sqlx `query_as` 168k) and 699k inserted rows/s, with cold start at about 200us for connect plus the first query.
+- PostgreSQL, same machine and dataset: Rusma reads reached about 2.8k q/s through the pool against sqlx's 2.7k, and 4.0k q/s with a held connection. Bun.sql measured 3.3k-3.7k on an earlier run, so the held-connection result is in the same band or above it; read runs move 10-15% between sessions. SeaORM with the same pool settings lands within a few percent of Rusma.
+- PostgreSQL `create_many` uses `UNNEST`. Timing input construction plus the insert, it reached 18k rows/s at 1,000 rows and 38k rows/s at 100 rows against SeaORM's 12k and 39k and raw sqlx's 18k and 44k in the same run. The client-side cost is about 0.05us per row; fsync dominates the rest.
+- The remaining gap to Bun.sql is pool checkout, which a held connection removes, and the driver itself. The client-side insert cost is level with raw sqlx.
 
 For latency-sensitive sequential loops, hold one connection:
 
