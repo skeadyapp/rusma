@@ -23,7 +23,7 @@ model User {
   nano      String   @unique @default(nanoid(12))
   email     String   @unique @db.VarChar(255)
   name      String?
-  role      Role     @default(USER)
+  role      String   @default("USER")
   tags      String[]
   posts     Post[]
   createdAt DateTime @default(now())
@@ -155,6 +155,35 @@ fn realistic_prisma7_schema_formatter_is_idempotent_and_reparses() {
 }
 
 #[test]
+fn named_relations_validate_while_duplicate_names_are_rejected() {
+    let valid = r#"
+datasource db { provider = "postgresql" }
+model User {
+  id        Int    @id
+  authored  Post[] @relation("Author")
+  edited    Post[] @relation("Editor")
+}
+model Post {
+  id       Int  @id
+  authorId Int
+  editorId Int
+  author   User @relation("Author", fields: [authorId], references: [id])
+  editor   User @relation("Editor", fields: [editorId], references: [id])
+}
+"#;
+    assert!(parse_and_validate(valid).is_ok());
+
+    let duplicate = valid.replace(r#""Editor""#, r#""Author""#);
+    let diagnostics = parse_and_validate(&duplicate).expect_err("duplicate names");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "RUS0142"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
 fn invalid_prisma_is_rejected_with_diagnostic_codes() {
     let cases = [
         (
@@ -214,6 +243,95 @@ model A {
 }
 "#,
             "RUS0112",
+        ),
+        (
+            "postgresql native enum",
+            r#"
+datasource db { provider = "postgresql" }
+enum Role {
+  USER
+  ADMIN
+}
+model A {
+  id   Int  @id
+  role Role
+}
+"#,
+            "RUS0112",
+        ),
+        (
+            "postgresql date native type",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id   Int      @id
+  day  DateTime @db.Date
+}
+"#,
+            "RUS0143",
+        ),
+        (
+            "empty native type",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id Int @id
+  x  String @db.
+}
+"#,
+            "RUS0010",
+        ),
+        (
+            "autoincrement on non-primary field",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id    Int @id
+  count Int @default(autoincrement())
+}
+"#,
+            "RUS0117",
+        ),
+        (
+            "autoincrement with composite primary key",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id    Int @default(autoincrement())
+  other Int
+  @@id([id, other])
+}
+"#,
+            "RUS0117",
+        ),
+        (
+            "cuid on Uuid",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id String @id @default(cuid()) @db.Uuid
+}
+"#,
+            "RUS0117",
+        ),
+        (
+            "ambiguous unnamed relations",
+            r#"
+datasource db { provider = "postgresql" }
+model User {
+  id   Int    @id
+  a    Post[] @relation("A")
+  b    Post[] @relation("B")
+}
+model Post {
+  id       Int  @id
+  authorId Int
+  editorId Int
+  author   User @relation(fields: [authorId], references: [id])
+  editor   User @relation(fields: [editorId], references: [id])
+}
+"#,
+            "RUS0142",
         ),
         (
             "sqlite scalar list",

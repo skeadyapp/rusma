@@ -118,7 +118,10 @@ fn cmd_init(args: &[String]) -> i32 {
         } else {
             "postgresql://postgres:postgres@localhost:5432/rusma"
         };
-        let _ = fs::write(&env_path, format!("DATABASE_URL={url}\n"));
+        if let Err(error) = fs::write(&env_path, format!("DATABASE_URL={url}\n")) {
+            eprintln!("cannot write .env: {error}");
+            return 2;
+        }
         println!("created {}", env_path.display());
     }
     println!("\nnext: rusma generate");
@@ -145,7 +148,7 @@ fn cmd_generate(args: &[String]) -> i32 {
     let out = value_arg(args, "--out")
         .map(|value| config.root.join(value))
         .unwrap_or_else(|| config.out.clone());
-    let options = rusma_codegen::Options { single_file: false };
+    let options = rusma_codegen::Options::new();
     let files = match rusma_codegen::generate(&schema, &options) {
         Ok(files) => files,
         Err(error) => {
@@ -287,6 +290,7 @@ fn cmd_check(args: &[String]) -> i32 {
             }
             Err(error) => {
                 eprintln!("could not run prisma: {error}");
+                return 3;
             }
         }
     }
@@ -447,19 +451,51 @@ async fn migrate_deploy(config: &Config, url: &str) -> i32 {
     0
 }
 
+fn sqlite_file_path(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("sqlite:")?;
+    if rest == ":memory:" || rest.contains("mode=memory") {
+        return None;
+    }
+    let path = rest.split('?').next().unwrap_or("");
+    if path.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path))
+    }
+}
+
+fn read_only_sqlite_url(url: &str) -> String {
+    if !url.starts_with("sqlite:") || url == "sqlite::memory:" || url.contains("mode=memory") {
+        return url.to_string();
+    }
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let mut params: Vec<&str> = query
+        .split('&')
+        .filter(|param| !param.is_empty() && !param.starts_with("mode="))
+        .collect();
+    params.push("mode=ro");
+    format!("{base}?{}", params.join("&"))
+}
+
 async fn migrate_status(config: &Config, url: &str) -> i32 {
-    let client = match rusma::Client::connect_with(url, config.client_options()).await {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("cannot connect: {error}");
-            return 4;
-        }
-    };
-    let applied = match migrate::applied_migrations(&client).await {
-        Ok(applied) => applied,
-        Err(error) => {
-            eprintln!("cannot read migration history: {error}");
-            return 5;
+    let missing_sqlite = sqlite_file_path(url).is_some_and(|path| !path.exists());
+    let applied = if missing_sqlite {
+        Vec::new()
+    } else {
+        let status_url = read_only_sqlite_url(url);
+        let client = match rusma::Client::connect_with(&status_url, config.client_options()).await {
+            Ok(client) => client,
+            Err(error) => {
+                eprintln!("cannot connect: {error}");
+                return 4;
+            }
+        };
+        match migrate::applied_migrations(&client).await {
+            Ok(applied) => applied,
+            Err(error) => {
+                eprintln!("cannot read migration history: {error}");
+                return 5;
+            }
         }
     };
     for (id, _) in migrate::migration_dirs(&config.root) {
@@ -686,10 +722,13 @@ fn cmd_import(args: &[String]) -> i32 {
         }
     };
     let provider = value_arg(args, "--provider").unwrap_or_else(|| "sqlite".to_string());
-    let provider = if provider == "postgresql" || provider == "postgres" {
-        "postgresql"
-    } else {
-        "sqlite"
+    let provider = match provider.as_str() {
+        "postgresql" | "postgres" => "postgresql",
+        "sqlite" => "sqlite",
+        other => {
+            eprintln!("unsupported provider `{other}`");
+            return 2;
+        }
     };
     let generated = rusma_schema::import::to_prisma_schema(&tables, provider);
     let config = match load_config() {

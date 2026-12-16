@@ -76,6 +76,7 @@ impl Schema {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Item {
     Datasource(Datasource),
     Generator(Generator),
@@ -266,6 +267,7 @@ impl FieldType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Arity {
     Required,
     Optional,
@@ -348,8 +350,23 @@ impl Attribute {
 
     /// `fields` is positional in `@@id`, `@@unique` and `@@index`.
     pub fn fields_arg(&self) -> Option<&Expr> {
-        self.arg_value("fields")
-            .or_else(|| self.args.first().map(|arg| &arg.value))
+        self.arg_value("fields").or_else(|| {
+            self.args
+                .iter()
+                .find(|arg| arg.name.is_none())
+                .map(|arg| &arg.value)
+        })
+    }
+
+    /// Relation name from `@relation("Name", ...)` or `@relation(name: "Name", ...)`.
+    pub fn relation_name(&self) -> Option<&str> {
+        match self.args.first().map(|arg| &arg.value) {
+            Some(Expr::String(value)) => Some(value),
+            _ => match self.arg_value("name") {
+                Some(Expr::String(value)) => Some(value),
+                _ => None,
+            },
+        }
     }
 }
 
@@ -360,12 +377,14 @@ pub struct AttributeArg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttrLevel {
     Field,
     Block,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Expr {
     String(String),
     Number(String),
@@ -393,6 +412,7 @@ impl Expr {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Provider {
     Postgresql,
     Sqlite,

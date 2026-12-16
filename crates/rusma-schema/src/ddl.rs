@@ -3,6 +3,7 @@
 use std::fmt::Write;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ColumnType {
     Text,
     Integer,

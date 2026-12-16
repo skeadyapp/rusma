@@ -809,6 +809,20 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                 }
                 tokens.push(Tok::Str(value));
             }
+            '$' if dollar_quote_tag(&chars, position).is_some() => {
+                let tag = dollar_quote_tag(&chars, position).unwrap_or_default();
+                position += tag.len();
+                let mut value = String::new();
+                while position < chars.len() {
+                    if chars[position] == '$' && chars[position..].starts_with(&tag) {
+                        position += tag.len();
+                        break;
+                    }
+                    value.push(chars[position]);
+                    position += 1;
+                }
+                tokens.push(Tok::Str(value));
+            }
             '(' | ')' | ',' | ';' | '.' | '=' | ':' => {
                 tokens.push(Tok::Sym(ch));
                 position += 1;
@@ -858,11 +872,27 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                 tokens.push(Tok::Word(value));
             }
             _ => {
-                return Err(format!("unexpected character `{ch}` in SQL"));
+                // Non-table statements may contain symbols outside the
+                // table/index subset. Keep them as tokens so parse_sql can
+                // skip the statement instead of rejecting the whole file.
+                tokens.push(Tok::Sym(ch));
+                position += 1;
             }
         }
     }
     Ok(tokens)
+}
+
+fn dollar_quote_tag(chars: &[char], start: usize) -> Option<Vec<char>> {
+    let mut end = start + 1;
+    while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
+        end += 1;
+    }
+    if chars.get(end) == Some(&'$') {
+        Some(chars[start..=end].to_vec())
+    } else {
+        None
+    }
 }
 
 struct RelationMeta {
@@ -1429,6 +1459,18 @@ mod tests {
         assert!(!schema.contains("@@unique"), "{schema}");
         assert!(!schema.contains("lower"), "{schema}");
         assert!(schema.contains("@@index([deletedAt, email]"), "{schema}");
+    }
+
+    #[test]
+    fn skips_dollar_quoted_and_non_table_statements() {
+        let sql = r#"
+            CREATE TYPE "mood" AS ENUM ('happy', 'sad');
+            CREATE FUNCTION "f"() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE sql;
+            CREATE TABLE "T" ("id" INTEGER PRIMARY KEY);
+        "#;
+        let tables = parse_sql(sql).unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].name, "T");
     }
 
     #[test]

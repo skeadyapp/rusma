@@ -241,6 +241,45 @@ async fn db_pull_and_import_sql_skip_partial_indexes_with_operators() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn db_pull_standalone_unique_index_generates_single_field_unique_input() {
+    let dir = temp_dir("pull-single-unique");
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"sqlite:dev.db\"\n",
+    )
+    .unwrap();
+    let db_url = format!(
+        "sqlite:{}",
+        dir.join("dev.db").to_string_lossy().replace('\\', "/")
+    );
+    let db = rusma::Client::connect(&db_url).await.expect("connect");
+    db.execute("CREATE TABLE \"Item\" (\"id\" INTEGER PRIMARY KEY, \"code\" TEXT NOT NULL)")
+        .await
+        .unwrap();
+    db.execute("CREATE UNIQUE INDEX \"Item_code_key\" ON \"Item\" (\"code\")")
+        .await
+        .unwrap();
+    drop(db);
+
+    let output = run(&dir, &["db", "pull"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let schema = fs::read_to_string(dir.join("prisma/schema.prisma")).unwrap();
+    assert!(schema.contains("@@unique([code])"), "{schema}");
+    let output = run(&dir, &["generate"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let inputs = fs::read_to_string(dir.join("src/rusma/inputs.rs")).unwrap();
+    assert!(
+        inputs.contains("pub fn code(value: impl Into<String>)"),
+        "{inputs}"
+    );
+    assert!(
+        inputs.contains("impl rusma::WhereUnique for ItemWhereUniqueInput"),
+        "{inputs}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn db_pull_keeps_indexes() {
     let dir = temp_dir("pull-index");
@@ -354,6 +393,24 @@ async fn migrate_reset_recreates_the_public_schema_on_postgres() {
         .unwrap()
         .unwrap();
     assert_eq!(remaining.0, 0);
+
+    for statement in [
+        "CREATE TABLE \"_rusma_migrations\" (\"id\" TEXT PRIMARY KEY, \"checksum\" TEXT NOT NULL, \"applied_at\" TEXT NOT NULL)",
+        "CREATE TABLE \"_prisma_migrations\" (\"id\" TEXT PRIMARY KEY)",
+    ] {
+        client.execute(statement).await.unwrap();
+    }
+    let output = run(&dir, &["db", "pull"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let schema = fs::read_to_string(dir.join("prisma/schema.prisma")).unwrap();
+    assert!(!schema.contains("_rusma_migrations"), "{schema}");
+    assert!(!schema.contains("_prisma_migrations"), "{schema}");
+    for statement in [
+        "DROP TABLE IF EXISTS \"_rusma_migrations\"",
+        "DROP TABLE IF EXISTS \"_prisma_migrations\"",
+    ] {
+        client.execute(statement).await.unwrap();
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -407,6 +464,94 @@ fn migrate_dev_removes_a_migration_that_fails_to_apply() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn migrate_status_does_not_create_history_or_sqlite_file() {
+    let dir = temp_dir("status-readonly");
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"sqlite:dev.db\"\n",
+    )
+    .unwrap();
+    let migration = dir.join("prisma/migrations/20260101000000_init");
+    fs::create_dir_all(&migration).unwrap();
+    fs::write(
+        migration.join("migration.sql"),
+        "CREATE TABLE \"User\" (\"id\" INTEGER PRIMARY KEY);\n",
+    )
+    .unwrap();
+
+    let output = run(&dir, &["migrate", "status"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("pending  20260101000000_init"));
+    assert!(stdout(&output).contains("0 applied"));
+    assert!(
+        !dir.join("dev.db").exists(),
+        "status must not create a SQLite database file"
+    );
+
+    let db_url = format!(
+        "sqlite:{}",
+        dir.join("dev.db").to_string_lossy().replace('\\', "/")
+    );
+    let db = rusma::Client::connect(&db_url).await.expect("connect");
+    db.execute("CREATE TABLE \"Existing\" (\"id\" INTEGER PRIMARY KEY)")
+        .await
+        .unwrap();
+    drop(db);
+    let output = run(&dir, &["migrate", "status"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("0 applied"));
+
+    let db = rusma::Client::connect(&db_url).await.expect("reconnect");
+    let (count,): (i64,) = db
+        .query_raw(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'table' AND name = '_rusma_migrations'",
+        )
+        .fetch_one()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 0, "status must not create _rusma_migrations");
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_sql_rejects_unknown_provider() {
+    let dir = temp_dir("import-provider");
+    fs::write(
+        dir.join("input.sql"),
+        "CREATE TABLE \"Tag\" (\"id\" INTEGER PRIMARY KEY);",
+    )
+    .unwrap();
+    let output = run(&dir, &["import", "sql", "input.sql", "--provider", "mysql"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("unsupported provider"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn generate_rejects_rust_identifier_collisions_without_writing_files() {
+    let dir = temp_dir("name-collision");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("prisma/schema.prisma"),
+        "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id        Int @id\n  createdAt String\n  created_at String\n}\n",
+    )
+    .unwrap();
+    let output = run(&dir, &["generate"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(stderr(&output).contains("createdAt"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("created_at"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!dir.join("src/rusma").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn fmt_and_check_work_without_database_url() {
     let dir = temp_dir("nodb");
@@ -434,6 +579,44 @@ fn fmt_and_check_work_without_database_url() {
         assert!(output.status.success(), "{}", stderr(&output));
     }
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_reads_the_schema_path_from_rusma_schema() {
+    let dir = temp_dir("schema-env");
+    fs::create_dir_all(dir.join("schemas")).unwrap();
+    fs::write(
+        dir.join("schemas/custom.prisma"),
+        "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel Custom {\n  id Int @id\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rusma"))
+        .args(["check"])
+        .current_dir(&dir)
+        .env("RUSMA_SCHEMA", "schemas/custom.prisma")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_prisma_fails_when_prisma_is_missing() {
+    let dir = temp_dir("prisma-missing");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("prisma/schema.prisma"),
+        "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id Int @id\n}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rusma"))
+        .args(["check", "--prisma"])
+        .current_dir(&dir)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let _ = fs::remove_dir_all(&dir);
 }
 

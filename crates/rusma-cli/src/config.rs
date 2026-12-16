@@ -11,7 +11,6 @@ pub struct Config {
     pub schema: PathBuf,
     pub out: PathBuf,
     pub url: Option<String>,
-    pub shadow_url: Option<String>,
     pub max_connections: u32,
     pub acquire_timeout_secs: u64,
     pub test_before_acquire: bool,
@@ -27,7 +26,6 @@ impl Config {
             schema: root.join(DEFAULT_SCHEMA),
             out: root.join(DEFAULT_OUT),
             url: std::env::var("DATABASE_URL").ok(),
-            shadow_url: std::env::var("SHADOW_DATABASE_URL").ok(),
             max_connections: 10,
             acquire_timeout_secs: 30,
             test_before_acquire: false,
@@ -43,6 +41,11 @@ impl Config {
         if let Ok(text) = std::fs::read_to_string(&toml_path) {
             apply_toml(&mut config, &text)?;
         }
+        if let Ok(value) = std::env::var("RUSMA_SCHEMA")
+            && !value.is_empty()
+        {
+            config.schema = schema_override(&root, &value);
+        }
         if config.url.is_none() {
             config.url = std::env::var("DATABASE_URL").ok();
         }
@@ -57,15 +60,22 @@ impl Config {
     }
 
     pub fn client_options(&self) -> rusma::ClientOptions {
-        rusma::ClientOptions {
-            max_connections: self.max_connections,
-            acquire_timeout: std::time::Duration::from_secs(self.acquire_timeout_secs),
-            test_before_acquire: self.test_before_acquire,
-            sqlite_synchronous: self.sqlite_synchronous,
-            pg_ssl_mode: self.pg_ssl_mode,
-            pg_ssl_root_cert: self.pg_ssl_root_cert.clone(),
-            ..rusma::ClientOptions::default()
-        }
+        rusma::ClientOptions::default()
+            .with_max_connections(self.max_connections)
+            .with_acquire_timeout(std::time::Duration::from_secs(self.acquire_timeout_secs))
+            .with_test_before_acquire(self.test_before_acquire)
+            .with_sqlite_synchronous(self.sqlite_synchronous)
+            .with_pg_ssl_mode(self.pg_ssl_mode)
+            .with_pg_ssl_root_cert(self.pg_ssl_root_cert.clone())
+    }
+}
+
+fn schema_override(root: &std::path::Path, value: &str) -> PathBuf {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
     }
 }
 
@@ -77,7 +87,11 @@ fn apply_toml(config: &mut Config, text: &str) -> Result<(), String> {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_string();
+            let name = line[1..line.len() - 1].trim();
+            if !matches!(name, "generate" | "database") {
+                return Err(format!("unknown section `[{name}]` in rusma.toml"));
+            }
+            section = name.to_string();
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -105,7 +119,6 @@ fn apply_toml(config: &mut Config, text: &str) -> Result<(), String> {
             // without a database, so an unset variable leaves the URL unset
             // instead of failing the whole command.
             ("database", "url") => config.url = expand_refs(&value, false)?,
-            ("database", "shadow_url") => config.shadow_url = expand_refs(&value, false)?,
             ("database", "max_connections") => {
                 let value = expand(&value)?;
                 config.max_connections = value
@@ -149,7 +162,14 @@ fn apply_toml(config: &mut Config, text: &str) -> Result<(), String> {
                     });
                 }
             }
-            _ => {}
+            _ => {
+                let where_ = if section.is_empty() {
+                    "rusma.toml".to_string()
+                } else {
+                    format!("[{}] in rusma.toml", section)
+                };
+                return Err(format!("unknown key `{key}` in {where_}"));
+            }
         }
     }
     Ok(())
@@ -302,6 +322,40 @@ mod tests {
         assert!(safe_relative("C:/escape/schema.prisma", "schema").is_err());
         assert!(safe_relative("c:\\escape\\schema.prisma", "schema").is_err());
         assert!(safe_relative("prisma/schema.prisma", "schema").is_ok());
+    }
+
+    #[test]
+    fn rejects_unknown_keys_sections_and_shadow_url() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusma-config-unknown-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for toml in [
+            "[database]\nurl = \"sqlite:dev.db\"\nsslmodee = \"require\"\n",
+            "[bogus]\nkey = \"value\"\n",
+            "[database]\nurl = \"sqlite:dev.db\"\nshadow_url = \"sqlite:shadow.db\"\n",
+        ] {
+            std::fs::write(dir.join("rusma.toml"), toml).unwrap();
+            assert!(Config::load(&dir).is_err(), "{toml}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_override_keeps_absolute_paths_and_joins_relative_paths() {
+        let root = PathBuf::from("/project");
+        assert_eq!(
+            schema_override(&root, "schemas/main.prisma"),
+            root.join("schemas/main.prisma")
+        );
+        let absolute = if cfg!(windows) {
+            PathBuf::from("C:/tmp/schema.prisma")
+        } else {
+            PathBuf::from("/tmp/schema.prisma")
+        };
+        assert_eq!(schema_override(&root, absolute.to_str().unwrap()), absolute);
     }
 
     #[test]

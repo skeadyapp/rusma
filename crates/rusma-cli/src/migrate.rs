@@ -285,6 +285,7 @@ pub async fn introspect(client: &Client, provider: Provider) -> Result<Vec<Table
     match provider {
         Provider::Sqlite => introspect_sqlite(client).await,
         Provider::Postgresql => introspect_postgres(client).await,
+        _ => Err("unsupported database provider".into()),
     }
 }
 
@@ -320,6 +321,7 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
             "SELECT table_name, column_name, data_type, udt_name, is_nullable, column_default \
              FROM information_schema.columns \
              WHERE table_schema = 'public' \
+               AND table_name NOT IN ('_rusma_migrations', '_prisma_migrations') \
              ORDER BY table_name, ordinal_position",
         )
         .fetch_all()
@@ -328,6 +330,11 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
 
     let mut tables: BTreeMap<String, Table> = BTreeMap::new();
     for (table_name, column_name, data_type, udt_name, is_nullable, default) in columns {
+        if data_type.eq_ignore_ascii_case("user-defined") {
+            return Err(format!(
+                "PostgreSQL column `{table_name}.{column_name}` uses native enum/user-defined type `{udt_name}`, which Rusma does not support; store enum values as text and map the field to String"
+            ));
+        }
         let entry = tables.entry(table_name.clone()).or_insert_with(|| Table {
             name: table_name.clone(),
             columns: Vec::new(),
@@ -340,9 +347,35 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
             .as_deref()
             .is_some_and(|value| value.contains("nextval"));
         let ty = if data_type == "ARRAY" {
-            ColumnType::Array(Box::new(postgres_array_type(&udt_name)))
+            let inner = postgres_array_type(&udt_name);
+            match inner {
+                ColumnType::Date | ColumnType::Time => {
+                    return Err(format!(
+                        "PostgreSQL DATE/TIME column `{table_name}.{column_name}` is not supported; use TIMESTAMP or TIMESTAMPTZ"
+                    ));
+                }
+                ColumnType::Unsupported(name) => {
+                    return Err(format!(
+                        "PostgreSQL array column `{table_name}.{column_name}` uses unsupported element type `{name}`"
+                    ));
+                }
+                inner => ColumnType::Array(Box::new(inner)),
+            }
         } else {
-            postgres_type(&data_type)
+            let ty = postgres_type(&data_type);
+            match ty {
+                ColumnType::Date | ColumnType::Time => {
+                    return Err(format!(
+                        "PostgreSQL DATE/TIME column `{table_name}.{column_name}` is not supported; use TIMESTAMP or TIMESTAMPTZ"
+                    ));
+                }
+                ColumnType::Unsupported(name) => {
+                    return Err(format!(
+                        "PostgreSQL column `{table_name}.{column_name}` uses unsupported type `{name}`"
+                    ));
+                }
+                ty => ty,
+            }
         };
         entry.columns.push(Column {
             name: column_name,
@@ -580,13 +613,38 @@ pub struct Diff {
     pub warnings: Vec<String>,
 }
 
+fn same_action(left: Option<&str>, right: Option<&str>) -> bool {
+    left.unwrap_or("").eq_ignore_ascii_case(right.unwrap_or(""))
+}
+
+fn same_foreign_key_columns(left: &ForeignKey, right: &ForeignKey) -> bool {
+    left.columns == right.columns
+        && left.ref_table == right.ref_table
+        && left.ref_columns == right.ref_columns
+}
+
+fn same_foreign_key(left: &ForeignKey, right: &ForeignKey) -> bool {
+    same_foreign_key_columns(left, right)
+        && same_action(left.on_delete.as_deref(), right.on_delete.as_deref())
+        && same_action(left.on_update.as_deref(), right.on_update.as_deref())
+}
+
 pub fn diff(current: &[Table], desired: &[Table], dialect: &str) -> Diff {
     let current_map: BTreeMap<&str, &Table> = current
         .iter()
         .map(|table| (table.name.as_str(), table))
         .collect();
+    let desired_names: HashSet<&str> = desired.iter().map(|table| table.name.as_str()).collect();
     let mut statements = Vec::new();
     let mut warnings = Vec::new();
+    for table in current {
+        if !desired_names.contains(table.name.as_str()) {
+            warnings.push(format!(
+                "table `{}` is no longer in the schema; dropping it is not applied",
+                table.name
+            ));
+        }
+    }
     for table in desired {
         match current_map.get(table.name.as_str()) {
             None => {
@@ -639,6 +697,14 @@ pub fn diff(current: &[Table], desired: &[Table], dialect: &str) -> Diff {
                         }
                     }
                 }
+                for old in &existing.columns {
+                    if table.column(&old.name).is_none() {
+                        warnings.push(format!(
+                            "column `{}.{}` is no longer in the schema; dropping it is not applied",
+                            table.name, old.name
+                        ));
+                    }
+                }
                 if existing.primary_key != table.primary_key {
                     warnings.push(format!(
                         "primary key change on `{}` is not applied",
@@ -654,28 +720,77 @@ pub fn diff(current: &[Table], desired: &[Table], dialect: &str) -> Diff {
                         ));
                     }
                 }
-                for foreign_key in &table.foreign_keys {
-                    let present = existing.foreign_keys.iter().any(|old| {
-                        old.columns == foreign_key.columns
-                            && old.ref_table == foreign_key.ref_table
-                            && old.ref_columns == foreign_key.ref_columns
-                    });
-                    if !present {
+                for unique in &existing.unique {
+                    if !table.unique.contains(unique) {
                         warnings.push(format!(
-                            "foreign key on `{}` ({}) is not applied",
+                            "unique constraint on `{}` ({}) is no longer in the schema; dropping it is not applied",
                             table.name,
-                            foreign_key.columns.join(", ")
+                            unique.join(", ")
                         ));
                     }
                 }
-                let indexes: HashSet<&str> = existing
+                for foreign_key in &table.foreign_keys {
+                    let present = existing
+                        .foreign_keys
+                        .iter()
+                        .any(|old| same_foreign_key(old, foreign_key));
+                    if !present {
+                        let same_columns = existing
+                            .foreign_keys
+                            .iter()
+                            .any(|old| same_foreign_key_columns(old, foreign_key));
+                        if same_columns {
+                            warnings.push(format!(
+                                "referential action change on foreign key `{}` ({}) is not applied",
+                                table.name,
+                                foreign_key.columns.join(", ")
+                            ));
+                        } else {
+                            warnings.push(format!(
+                                "foreign key on `{}` ({}) is not applied",
+                                table.name,
+                                foreign_key.columns.join(", ")
+                            ));
+                        }
+                    }
+                }
+                for old in &existing.foreign_keys {
+                    if !table
+                        .foreign_keys
+                        .iter()
+                        .any(|foreign_key| same_foreign_key_columns(old, foreign_key))
+                    {
+                        warnings.push(format!(
+                            "foreign key on `{}` ({}) is no longer in the schema; dropping it is not applied",
+                            table.name,
+                            old.columns.join(", ")
+                        ));
+                    }
+                }
+                let existing_indexes: BTreeMap<&str, &Index> = existing
                     .indexes
                     .iter()
-                    .map(|index| index.name.as_str())
+                    .map(|index| (index.name.as_str(), index))
                     .collect();
                 for index in &table.indexes {
-                    if !indexes.contains(index.name.as_str()) {
-                        statements.push(render_index(table, index));
+                    match existing_indexes.get(index.name.as_str()) {
+                        None => statements.push(render_index(table, index)),
+                        Some(old) => {
+                            if old.columns != index.columns || old.unique != index.unique {
+                                warnings.push(format!(
+                                    "index definition change on `{}.{}` is not applied",
+                                    table.name, index.name
+                                ));
+                            }
+                        }
+                    }
+                }
+                for old in &existing.indexes {
+                    if !table.indexes.iter().any(|index| index.name == old.name) {
+                        warnings.push(format!(
+                            "index `{}.{}` is no longer in the schema; dropping it is not applied",
+                            table.name, old.name
+                        ));
                     }
                 }
             }
@@ -806,7 +921,7 @@ pub fn split_sql(sql: &str) -> Vec<String> {
 
         if ch == ';' {
             let trigger = *is_trigger.get_or_insert_with(|| looks_like_trigger(&current));
-            if trigger && !ends_with_end(&current) {
+            if trigger && open_trigger_blocks(&current) {
                 current.push(';');
                 i += 1;
                 continue;
@@ -883,11 +998,72 @@ fn strip_leading_comments(sql: &str) -> &str {
     }
 }
 
-fn ends_with_end(sql: &str) -> bool {
-    sql.trim_end_matches(|c: char| c.is_whitespace() || c == ';')
-        .rsplit(char::is_whitespace)
-        .next()
-        .is_some_and(|token| token.eq_ignore_ascii_case("END"))
+/// Count `BEGIN`/`CASE` blocks closed by `END`, ignoring strings and comments.
+fn open_trigger_blocks(sql: &str) -> bool {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == quote {
+                    if chars.get(i + 1) == Some(&quote) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '$'
+            && let Some(tag) = dollar_tag(&chars, i)
+        {
+            i += tag.len();
+            while i < chars.len() {
+                if chars[i] == '$' && chars[i..].starts_with(&tag) {
+                    i += tag.len();
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if word.eq_ignore_ascii_case("BEGIN") || word.eq_ignore_ascii_case("CASE") {
+                depth += 1;
+            } else if word.eq_ignore_ascii_case("END") {
+                depth = depth.saturating_sub(1);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    depth > 0
 }
 
 pub async fn ensure_history(client: &Client) -> Result<(), String> {
@@ -901,8 +1077,31 @@ pub async fn ensure_history(client: &Client) -> Result<(), String> {
     Ok(())
 }
 
+async fn history_exists(client: &Client) -> Result<bool, String> {
+    let query = match client.dialect() {
+        Dialect::Postgres => {
+            "SELECT COUNT(*) FROM information_schema.tables \
+             WHERE table_schema = 'public' AND table_name = '_rusma_migrations'"
+        }
+        Dialect::Sqlite => {
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'table' AND name = '_rusma_migrations'"
+        }
+        _ => return Err("unsupported database dialect".into()),
+    };
+    let (count,): (i64,) = client
+        .query_raw(query)
+        .fetch_one()
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "migration history check returned no row".to_string())?;
+    Ok(count > 0)
+}
+
 pub async fn applied_migrations(client: &Client) -> Result<Vec<String>, String> {
-    ensure_history(client).await?;
+    if !history_exists(client).await? {
+        return Ok(Vec::new());
+    }
     let rows: Vec<(String,)> = client
         .query_raw("SELECT \"id\" FROM \"_rusma_migrations\" ORDER BY \"id\"")
         .fetch_all()
@@ -947,6 +1146,7 @@ pub async fn apply_migration(client: &Client, id: &str, sql: &str) -> Result<(),
     let placeholders = match client.dialect() {
         Dialect::Postgres => "$1, $2, $3",
         Dialect::Sqlite => "?, ?, ?",
+        _ => return Err("unsupported database dialect".into()),
     };
     transaction
         .query_raw(&format!(
@@ -1079,6 +1279,7 @@ pub async fn update_checksum(client: &Client, id: &str, checksum: &str) -> Resul
     let statement = match client.dialect() {
         Dialect::Postgres => "UPDATE \"_rusma_migrations\" SET \"checksum\" = $1 WHERE \"id\" = $2",
         Dialect::Sqlite => "UPDATE \"_rusma_migrations\" SET \"checksum\" = ? WHERE \"id\" = ?",
+        _ => return Err("unsupported database dialect".into()),
     };
     client
         .query_raw(statement)
@@ -1119,6 +1320,15 @@ mod tests {
     #[test]
     fn split_sql_keeps_trigger_bodies_whole() {
         let sql = "CREATE TRIGGER t AFTER INSERT ON x BEGIN UPDATE x SET a = 1; UPDATE x SET b = 2; END; SELECT 1;";
+        let parts = split_sql(sql);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts[0].ends_with("END"), "{parts:?}");
+        assert_eq!(parts[1], "SELECT 1");
+    }
+
+    #[test]
+    fn split_sql_keeps_case_end_inside_a_trigger_whole() {
+        let sql = "CREATE TRIGGER t AFTER UPDATE ON x BEGIN UPDATE x SET a = CASE WHEN NEW.a > 0 THEN 1 ELSE 0 END; END; SELECT 1;";
         let parts = split_sql(sql);
         assert_eq!(parts.len(), 2, "{parts:?}");
         assert!(parts[0].ends_with("END"), "{parts:?}");
@@ -1321,6 +1531,53 @@ mod tests {
         ] {
             client.execute(statement).await.expect(statement);
         }
+
+        ensure_history(&client).await.expect("history");
+        let tables = introspect(&client, Provider::Postgresql)
+            .await
+            .expect("introspect excludes migration history");
+        assert!(
+            tables.iter().all(|table| table.name != "_rusma_migrations"),
+            "{tables:?}"
+        );
+
+        for statement in [
+            "DROP TABLE IF EXISTS \"NativeEnumProbe\"",
+            "DROP TYPE IF EXISTS \"MoodProbe\"",
+            "CREATE TYPE \"MoodProbe\" AS ENUM ('happy', 'sad')",
+            "CREATE TABLE \"NativeEnumProbe\" (\"id\" INTEGER PRIMARY KEY, \"mood\" \"MoodProbe\" NOT NULL)",
+        ] {
+            client.execute(statement).await.expect(statement);
+        }
+        let error = introspect(&client, Provider::Postgresql)
+            .await
+            .expect_err("native enum must be rejected");
+        assert!(error.contains("native enum"), "{error}");
+        for statement in [
+            "DROP TABLE IF EXISTS \"NativeEnumProbe\"",
+            "DROP TYPE IF EXISTS \"MoodProbe\"",
+        ] {
+            client.execute(statement).await.expect(statement);
+        }
+
+        client
+            .execute("DROP TABLE IF EXISTS \"DateTimeProbe\"")
+            .await
+            .unwrap();
+        client
+            .execute(
+                "CREATE TABLE \"DateTimeProbe\" (\"id\" INTEGER PRIMARY KEY, \"day\" DATE, \"at\" TIME)",
+            )
+            .await
+            .unwrap();
+        let error = introspect(&client, Provider::Postgresql)
+            .await
+            .expect_err("DATE/TIME must be rejected");
+        assert!(error.contains("DATE/TIME"), "{error}");
+        client
+            .execute("DROP TABLE IF EXISTS \"DateTimeProbe\"")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1463,5 +1720,87 @@ model Profile {
     fn rejects_migration_names_that_escape_the_directory() {
         assert!(write_migration(Path::new("."), "../evil", &[]).is_err());
         assert!(write_migration(Path::new("."), "", &[]).is_err());
+    }
+
+    #[test]
+    fn diff_reports_fk_action_index_definition_and_dropped_objects() {
+        let column = |name: &str| Column {
+            name: name.to_string(),
+            ty: ColumnType::Text,
+            nullable: false,
+            default: None,
+            auto_increment: false,
+        };
+        let foreign_key = |on_delete: &str| ForeignKey {
+            columns: vec!["owner".to_string()],
+            ref_table: "Owner".to_string(),
+            ref_columns: vec!["id".to_string()],
+            on_delete: Some(on_delete.to_string()),
+            on_update: Some("Cascade".to_string()),
+        };
+        let current = vec![
+            Table {
+                name: "Item".to_string(),
+                columns: vec![column("id"), column("name"), column("owner")],
+                primary_key: vec!["id".to_string()],
+                unique: Vec::new(),
+                foreign_keys: vec![foreign_key("Restrict")],
+                indexes: vec![
+                    Index {
+                        name: "Item_name_idx".to_string(),
+                        columns: vec![IndexColumn {
+                            name: "name".to_string(),
+                            descending: false,
+                        }],
+                        unique: false,
+                    },
+                    Index {
+                        name: "Item_old_idx".to_string(),
+                        columns: vec![IndexColumn {
+                            name: "owner".to_string(),
+                            descending: false,
+                        }],
+                        unique: false,
+                    },
+                ],
+            },
+            Table {
+                name: "OldTable".to_string(),
+                columns: vec![column("id")],
+                primary_key: vec!["id".to_string()],
+                unique: Vec::new(),
+                foreign_keys: Vec::new(),
+                indexes: Vec::new(),
+            },
+        ];
+        let desired = vec![Table {
+            name: "Item".to_string(),
+            columns: vec![column("id"), column("owner")],
+            primary_key: vec!["id".to_string()],
+            unique: Vec::new(),
+            foreign_keys: vec![foreign_key("Cascade")],
+            indexes: vec![Index {
+                name: "Item_name_idx".to_string(),
+                columns: vec![IndexColumn {
+                    name: "name".to_string(),
+                    descending: true,
+                }],
+                unique: false,
+            }],
+        }];
+        let diff = diff(&current, &desired, "sqlite");
+        let joined = diff.warnings.join("\n");
+        assert!(joined.contains("referential action change"), "{joined}");
+        assert!(joined.contains("index definition change"), "{joined}");
+        assert!(
+            joined.contains("column `Item.name` is no longer"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("index `Item.Item_old_idx` is no longer"),
+            "{joined}"
+        );
+        assert!(joined.contains("table `OldTable` is no longer"), "{joined}");
+        assert!(diff.statements.is_empty(), "{:?}", diff.statements);
     }
 }

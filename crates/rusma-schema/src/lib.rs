@@ -1,4 +1,9 @@
 //! Prisma schema parsing, formatting and validation for Rusma.
+//!
+//! The parser AST and DDL structs in [`ast`] and [`ddl`] are build-time APIs
+//! used by `rusma-codegen` and `rusma-cli`. Their public fields and enum
+//! variants are marked unstable and may change in a minor release; generated
+//! application code depends only on the `rusma` runtime crate.
 
 pub mod ast;
 pub mod ddl;

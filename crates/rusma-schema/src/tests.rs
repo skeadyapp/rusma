@@ -17,7 +17,7 @@ model User {
   id        Int      @id @default(autoincrement())
   email     String   @unique
   name      String?
-  role      Role     @default(USER)
+  role      String   @default("USER")
   posts     Post[]
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

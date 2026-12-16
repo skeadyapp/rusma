@@ -19,6 +19,7 @@ pub fn validate(schema: &Schema) -> Vec<Diagnostic> {
     for en in schema.enums() {
         check_enum(en, &mut diags);
     }
+    check_named_relations(schema, &mut diags);
     check_mapped_names(schema, &mut diags);
     diags
 }
@@ -205,9 +206,6 @@ fn check_attributes(field: &Field, provider: Option<Provider>, diags: &mut Vec<D
         }
     }
     for attribute in &field.attributes {
-        if attribute.name == "db." {
-            continue;
-        }
         if let Some(native) = attribute.name.strip_prefix("db.") {
             check_native_type(field, native, attribute, provider, diags);
         }
@@ -303,6 +301,14 @@ fn check_native_type(
             attribute.span,
         );
     }
+    if is_pg && matches!(native, "Date" | "Time" | "Timetz") {
+        push(
+            diags,
+            "RUS0143",
+            format!("PostgreSQL `@db.{native}` is not supported yet; use DateTime"),
+            attribute.span,
+        );
+    }
 }
 
 fn check_field_type(
@@ -336,14 +342,14 @@ fn check_field_type(
         return;
     }
     if index.is_enum(&field.ty.base) {
-        if provider == Some(Provider::Sqlite) {
-            push(
-                diags,
-                "RUS0112",
-                "SQLite does not support enums",
-                field.span,
-            );
-        }
+        let message = match provider {
+            Some(Provider::Sqlite) => "SQLite does not support enums",
+            Some(Provider::Postgresql) => {
+                "PostgreSQL native enum columns are not supported; use String and validate values in Rust"
+            }
+            None => "enums are not supported",
+        };
+        push(diags, "RUS0112", message, field.span);
         return;
     }
     if index.is_model(&field.ty.base) {
@@ -404,7 +410,16 @@ fn check_default(
     }
     let ok = if let Expr::Func(name, args) = value {
         match name.as_str() {
-            "autoincrement" => matches!(field.ty.base.as_str(), "Int" | "BigInt"),
+            "autoincrement" => {
+                matches!(field.ty.base.as_str(), "Int" | "BigInt")
+                    && field.has_attribute("id")
+                    && model.id_fields().len() == 1
+                    && !model
+                        .attributes
+                        .iter()
+                        .any(|attribute| attribute.name == "id")
+                    && !field.is_list()
+            }
             "now" => field.ty.base == "DateTime",
             "uuid" => {
                 (field.ty.base == "String" || field.ty.base == "Uuid")
@@ -412,12 +427,20 @@ fn check_default(
                         || matches!(args.as_slice(), [Expr::Number(value)] if value == "4" || value == "7"))
             }
             "cuid" => {
-                (field.ty.base == "String" || field.ty.base == "Uuid")
+                field.ty.base == "String"
+                    && !field
+                        .attributes
+                        .iter()
+                        .any(|attribute| attribute.name == "db.Uuid")
                     && (args.is_empty()
                         || matches!(args.as_slice(), [Expr::Number(value)] if value == "2"))
             }
             "nanoid" => {
-                (field.ty.base == "String" || field.ty.base == "Uuid")
+                field.ty.base == "String"
+                    && !field
+                        .attributes
+                        .iter()
+                        .any(|attribute| attribute.name == "db.Uuid")
                     && (args.is_empty() || matches!(args.as_slice(), [Expr::Number(_)]))
             }
             "dbgenerated" => true,
@@ -776,6 +799,102 @@ fn check_enum(en: &crate::ast::EnumDef, diags: &mut Vec<Diagnostic>) {
                 format!("unknown enum attribute `@@{}`", attribute.name),
                 attribute.span,
             );
+        }
+    }
+}
+
+fn check_named_relations(schema: &Schema, diags: &mut Vec<Diagnostic>) {
+    struct Side {
+        model: String,
+        field: String,
+        name: Option<String>,
+        owning: bool,
+        span: Span,
+    }
+
+    let mut groups: HashMap<(String, String), Vec<Side>> = HashMap::new();
+    for model in schema.models() {
+        for field in &model.fields {
+            if schema.model(&field.ty.base).is_none() {
+                continue;
+            }
+            let attribute = field.attribute("relation");
+            let name = attribute
+                .and_then(|attribute| attribute.relation_name())
+                .map(str::to_string);
+            let owning = attribute.is_some_and(|attribute| {
+                let fields = relation_field_names(attribute, "fields");
+                let references = relation_field_names(attribute, "references");
+                matches!((fields, references), (Some(fields), Some(references))
+                    if !fields.is_empty() && fields.len() == references.len())
+            });
+            let mut pair = [model.name.clone(), field.ty.base.clone()];
+            pair.sort();
+            groups
+                .entry((pair[0].clone(), pair[1].clone()))
+                .or_default()
+                .push(Side {
+                    model: model.name.clone(),
+                    field: field.name.clone(),
+                    name,
+                    owning,
+                    span: field.span,
+                });
+        }
+    }
+
+    for ((left, right), sides) in groups {
+        let owning_count = sides.iter().filter(|side| side.owning).count();
+        if owning_count <= 1 {
+            continue;
+        }
+        let mut owning_names: HashSet<&str> = HashSet::new();
+        for side in &sides {
+            let Some(name) = side.name.as_deref() else {
+                push(
+                    diags,
+                    "RUS0142",
+                    format!(
+                        "relation `{}.{}` is ambiguous: name every @relation between `{left}` and `{right}`",
+                        side.model, side.field
+                    ),
+                    side.span,
+                );
+                continue;
+            };
+            if side.owning && !owning_names.insert(name) {
+                push(
+                    diags,
+                    "RUS0142",
+                    format!(
+                        "relation name `{name}` is used more than once on the owning side between `{left}` and `{right}`"
+                    ),
+                    side.span,
+                );
+            }
+        }
+        let names: HashSet<&str> = sides
+            .iter()
+            .filter(|side| side.owning)
+            .filter_map(|side| side.name.as_deref())
+            .collect();
+        for side in &sides {
+            if side.owning {
+                continue;
+            }
+            if let Some(name) = side.name.as_deref()
+                && !names.contains(name)
+            {
+                push(
+                    diags,
+                    "RUS0142",
+                    format!(
+                        "relation `{}.{}` names `{name}` but no owning @relation between `{left}` and `{right}` uses that name",
+                        side.model, side.field
+                    ),
+                    side.span,
+                );
+            }
         }
     }
 }

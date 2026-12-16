@@ -15,7 +15,9 @@ fn matches_prisma_format_output() {
 #[test]
 fn formatting_is_idempotent() {
     let input = include_str!("../../../tests/fixtures/formatter/basic.prisma");
-    let once = rusma_schema::format_str(input).expect("format");
-    let twice = rusma_schema::format_str(&once).expect("format twice");
+    let schema = rusma_schema::parse(input).expect("fixture parses");
+    let once = rusma_schema::format(&schema);
+    let reparsed = rusma_schema::parse(&once).expect("formatted fixture parses");
+    let twice = rusma_schema::format(&reparsed);
     assert_eq!(once, twice);
 }
