@@ -118,6 +118,38 @@ fn import_sql_writes_schema() {
 }
 
 #[test]
+fn db_pull_keeps_indexes() {
+    let dir = temp_dir("pull-index");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("prisma/schema.prisma"),
+        "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id    Int    @id @default(autoincrement())\n  email String @unique\n  name  String\n\n  @@index([name])\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"sqlite:dev.db\"\n",
+    )
+    .unwrap();
+
+    let output = run(&dir, &["migrate", "dev", "--name", "init"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run(&dir, &["db", "pull"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let schema = fs::read_to_string(dir.join("prisma/schema.prisma")).unwrap();
+    assert!(schema.contains("@@index([name])"), "{schema}");
+    // The unique constraint's backing index must stay a constraint, not turn
+    // into a second @@index.
+    assert!(schema.contains("@unique"), "{schema}");
+    assert!(!schema.contains("@@index([email])"), "{schema}");
+
+    let output = run(&dir, &["check"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn fmt_and_check_work_without_database_url() {
     let dir = temp_dir("nodb");
     fs::create_dir_all(dir.join("prisma")).unwrap();

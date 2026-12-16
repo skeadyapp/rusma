@@ -278,24 +278,27 @@ pub async fn introspect(client: &Client, provider: Provider) -> Result<Vec<Table
 }
 
 async fn introspect_sqlite(client: &Client) -> Result<Vec<Table>, String> {
+    // Indexes live in their own `sqlite_master` rows, and `parse_sql` attaches
+    // them to the tables by name, so read tables and indexes in one pass.
     let rows: Vec<(String, Option<String>)> = client
         .query_raw(
             "SELECT name, sql FROM sqlite_master \
-             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
-             AND name NOT LIKE '\\_rusma\\_%' ESCAPE '\\'",
+             WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' \
+             AND name NOT LIKE '\\_rusma\\_%' ESCAPE '\\' \
+             ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name",
         )
         .fetch_all()
         .await
         .map_err(|error| error.to_string())?;
-    let mut tables = Vec::new();
+    let mut ddl = String::new();
     for (_, sql) in rows {
         let Some(sql) = sql else {
             continue;
         };
-        let parsed = rusma_schema::import::parse_sql(&sql)?;
-        tables.extend(parsed);
+        ddl.push_str(&sql);
+        ddl.push_str(";\n");
     }
-    Ok(tables)
+    rusma_schema::import::parse_sql(&ddl)
 }
 
 type ForeignRow = (
@@ -309,9 +312,9 @@ type ForeignRow = (
 );
 
 async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
-    let columns: Vec<(String, String, String, String, Option<String>)> = client
+    let columns: Vec<(String, String, String, String, String, Option<String>)> = client
         .query_raw(
-            "SELECT table_name, column_name, data_type, is_nullable, column_default \
+            "SELECT table_name, column_name, data_type, udt_name, is_nullable, column_default \
              FROM information_schema.columns \
              WHERE table_schema = 'public' \
              ORDER BY table_name, ordinal_position",
@@ -321,7 +324,7 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
         .map_err(|error| error.to_string())?;
 
     let mut tables: BTreeMap<String, Table> = BTreeMap::new();
-    for (table_name, column_name, data_type, is_nullable, default) in columns {
+    for (table_name, column_name, data_type, udt_name, is_nullable, default) in columns {
         let entry = tables.entry(table_name.clone()).or_insert_with(|| Table {
             name: table_name.clone(),
             columns: Vec::new(),
@@ -333,9 +336,14 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
         let auto_increment = default
             .as_deref()
             .is_some_and(|value| value.contains("nextval"));
+        let ty = if data_type == "ARRAY" {
+            ColumnType::Array(Box::new(postgres_array_type(&udt_name)))
+        } else {
+            postgres_type(&data_type)
+        };
         entry.columns.push(Column {
             name: column_name,
-            ty: postgres_type(&data_type),
+            ty,
             nullable: is_nullable == "YES",
             default: if auto_increment { None } else { default },
             auto_increment,
@@ -426,7 +434,102 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
         }
     }
 
+    let index_rows: Vec<IndexRow> = client
+        .query_raw(
+            "SELECT t.relname, i.relname, a.attname, ix.indisunique, \
+                    (o.option & 1) = 1, k.ord \
+             FROM pg_index ix \
+             JOIN pg_class t ON t.oid = ix.indrelid \
+             JOIN pg_class i ON i.oid = ix.indexrelid \
+             JOIN pg_namespace n ON n.oid = t.relnamespace \
+             JOIN LATERAL unnest(ix.indkey::smallint[]) WITH ORDINALITY AS k(attnum, ord) ON true \
+             JOIN LATERAL unnest(ix.indoption::smallint[]) WITH ORDINALITY AS o(option, ord) \
+               ON o.ord = k.ord \
+             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum \
+             WHERE n.nspname = 'public' AND t.relkind = 'r' AND NOT ix.indisprimary \
+             ORDER BY t.relname, i.relname, k.ord",
+        )
+        .fetch_all()
+        .await
+        .map_err(|error| error.to_string())?;
+    attach_indexes(&mut tables, index_rows);
+
     Ok(tables.into_values().collect())
+}
+
+/// One column of one PostgreSQL index, as returned by the catalog query.
+type IndexRow = (String, String, String, bool, bool, i64);
+
+type IndexGroup = BTreeMap<(String, String), (bool, Vec<(i64, IndexColumn)>)>;
+
+/// Attach catalog indexes to their tables. Indexes that merely back a primary
+/// key or unique constraint are skipped: those are already expressed as `@id`
+/// or `@unique` in the schema.
+fn attach_indexes(tables: &mut BTreeMap<String, Table>, rows: Vec<IndexRow>) {
+    let mut grouped: IndexGroup = BTreeMap::new();
+    for (table, index, column, unique, descending, ord) in rows {
+        let entry = grouped
+            .entry((table, index))
+            .or_insert((unique, Vec::new()));
+        entry.0 |= unique;
+        entry.1.push((
+            ord,
+            IndexColumn {
+                name: column,
+                descending,
+            },
+        ));
+    }
+    for ((table_name, index_name), (unique, mut columns)) in grouped {
+        columns.sort_by_key(|(ord, _)| *ord);
+        let Some(table) = tables.get_mut(&table_name) else {
+            continue;
+        };
+        let names: Vec<&str> = columns
+            .iter()
+            .map(|(_, column)| column.name.as_str())
+            .collect();
+        let backs_key = unique
+            && (same_columns(&names, &table.primary_key)
+                || table
+                    .unique
+                    .iter()
+                    .any(|unique| same_columns(&names, unique)));
+        if backs_key || table.indexes.iter().any(|index| index.name == index_name) {
+            continue;
+        }
+        table.indexes.push(Index {
+            name: index_name,
+            columns: columns.into_iter().map(|(_, column)| column).collect(),
+            unique,
+        });
+    }
+}
+
+fn same_columns(left: &[&str], right: &[String]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(left, right)| *left == right)
+}
+
+/// `udt_name` of a PostgreSQL array column carries a leading underscore
+/// (`_text`, `_int4`).
+fn postgres_array_type(udt_name: &str) -> ColumnType {
+    match udt_name.strip_prefix('_').unwrap_or(udt_name) {
+        "text" | "varchar" | "bpchar" | "name" | "citext" => ColumnType::Text,
+        "int2" | "int4" => ColumnType::Integer,
+        "int8" => ColumnType::BigInt,
+        "float4" => ColumnType::Real,
+        "float8" => ColumnType::Double,
+        "bool" => ColumnType::Boolean,
+        "timestamptz" | "timestamp" => ColumnType::DateTime,
+        "date" => ColumnType::Date,
+        "time" | "timetz" => ColumnType::Time,
+        "json" => ColumnType::Json,
+        "jsonb" => ColumnType::Jsonb,
+        "bytea" => ColumnType::Bytes,
+        "uuid" => ColumnType::Uuid,
+        "numeric" => ColumnType::Decimal,
+        other => ColumnType::Unsupported(other.to_string()),
+    }
 }
 
 fn postgres_type(data_type: &str) -> ColumnType {
@@ -958,6 +1061,119 @@ mod tests {
     fn checksum_ignores_trailing_whitespace() {
         assert_eq!(checksum("SELECT 1;"), checksum("SELECT 1;\n\n"));
         assert_ne!(checksum("SELECT 1;"), checksum("SELECT 2;"));
+    }
+
+    #[test]
+    fn postgres_array_types_follow_the_udt_name() {
+        assert_eq!(postgres_array_type("_text"), ColumnType::Text);
+        assert_eq!(postgres_array_type("_int4"), ColumnType::Integer);
+        assert_eq!(postgres_array_type("_int8"), ColumnType::BigInt);
+        assert_eq!(postgres_array_type("_bool"), ColumnType::Boolean);
+        assert_eq!(postgres_array_type("_uuid"), ColumnType::Uuid);
+        assert_eq!(postgres_array_type("_jsonb"), ColumnType::Jsonb);
+        assert_eq!(
+            postgres_array_type("_custom"),
+            ColumnType::Unsupported("custom".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_introspection_runs_against_the_live_catalog() {
+        let Ok(url) = std::env::var("RUSMA_TEST_PG_URL") else {
+            return;
+        };
+        let client = Client::connect(&url).await.expect("connect");
+        let tables = introspect(&client, Provider::Postgresql)
+            .await
+            .expect("introspect");
+        // When the e2e fixture is present, its declared index must come back.
+        if let Some(post) = tables.iter().find(|table| table.name == "Post") {
+            assert!(
+                post.indexes
+                    .iter()
+                    .any(|index| index.name == "Post_authorId_idx"),
+                "{:?}",
+                post.indexes
+            );
+            assert!(
+                post.foreign_keys.iter().any(|key| key.ref_table == "User"),
+                "{:?}",
+                post.foreign_keys
+            );
+            let schema = rusma_schema::import::to_prisma_schema(&tables, "postgresql");
+            assert!(schema.contains("@relation"), "{schema}");
+        }
+    }
+
+    #[test]
+    fn attaches_catalog_indexes_and_skips_constraint_backups() {
+        let column = |name: &str| Column {
+            name: name.to_string(),
+            ty: ColumnType::Text,
+            nullable: true,
+            default: None,
+            auto_increment: false,
+        };
+        let mut tables = BTreeMap::new();
+        tables.insert(
+            "User".to_string(),
+            Table {
+                name: "User".to_string(),
+                columns: vec![
+                    column("id"),
+                    column("email"),
+                    column("name"),
+                    column("handle"),
+                ],
+                primary_key: vec!["id".to_string()],
+                unique: vec![vec!["email".to_string()]],
+                foreign_keys: Vec::new(),
+                indexes: Vec::new(),
+            },
+        );
+        let row = |index: &str, column: &str, unique: bool, desc: bool, ord: i64| {
+            (
+                "User".to_string(),
+                index.to_string(),
+                column.to_string(),
+                unique,
+                desc,
+                ord,
+            )
+        };
+        let rows = vec![
+            // Backs the primary key and the email unique constraint: skipped.
+            row("User_pkey", "id", true, false, 1),
+            row("User_email_key", "email", true, false, 1),
+            // A real composite index, rows out of order so `ord` matters.
+            row("User_name_id_idx", "id", false, false, 2),
+            row("User_name_id_idx", "name", false, true, 1),
+            // A standalone unique index on a column without a constraint.
+            row("User_handle_key", "handle", true, false, 1),
+        ];
+
+        attach_indexes(&mut tables, rows);
+
+        let indexes = &tables["User"].indexes;
+        assert_eq!(indexes.len(), 2, "{indexes:?}");
+        let composite = indexes
+            .iter()
+            .find(|index| index.name == "User_name_id_idx")
+            .expect("composite index");
+        assert!(!composite.unique);
+        assert_eq!(
+            composite
+                .columns
+                .iter()
+                .map(|column| (column.name.as_str(), column.descending))
+                .collect::<Vec<_>>(),
+            vec![("name", true), ("id", false)]
+        );
+        let unique = indexes
+            .iter()
+            .find(|index| index.name == "User_handle_key")
+            .expect("unique index");
+        assert!(unique.unique);
     }
 
     #[test]

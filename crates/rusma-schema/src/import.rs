@@ -938,22 +938,41 @@ pub fn to_prisma_schema(tables: &[Table], provider: &str) -> String {
             }
         }
         for index in &table.indexes {
-            let fields = index
+            let names = index
                 .columns
                 .iter()
                 .map(|column| {
-                    let name = field_names
+                    field_names
                         .get(&column.name)
                         .cloned()
-                        .unwrap_or_else(|| prisma_ident(&column.name));
+                        .unwrap_or_else(|| prisma_ident(&column.name))
+                })
+                .collect::<Vec<_>>();
+            if index.unique {
+                // A unique index is a uniqueness constraint in Prisma. The
+                // sort modifier has no `@@unique` spelling, so it is omitted.
+                let default_name = format!("{}_{}_key", model, names.join("_"));
+                let map = if index.name == default_name {
+                    String::new()
+                } else {
+                    format!(", map: {}", quote_string(&index.name))
+                };
+                let _ = writeln!(out, "  @@unique([{}]{map})", names.join(", "));
+                continue;
+            }
+            let fields = index
+                .columns
+                .iter()
+                .zip(&names)
+                .map(|(column, name)| {
                     if column.descending {
                         format!("{name}(sort: Desc)")
                     } else {
-                        name
+                        name.clone()
                     }
                 })
                 .collect::<Vec<_>>();
-            let default_name = format!("{}_{}_idx", table.name, fields.join("_"));
+            let default_name = format!("{}_{}_idx", table.name, names.join("_"));
             let map = if index.name == default_name {
                 String::new()
             } else {
@@ -1000,7 +1019,10 @@ fn prisma_type(ty: &ColumnType, provider: &str) -> String {
             }
         }
         ColumnType::Decimal => "Decimal".into(),
-        ColumnType::Array(inner) => format!("{}[]", prisma_type(inner, provider)),
+        ColumnType::Array(inner) => match inner.as_ref() {
+            ColumnType::Uuid if provider == "postgresql" => "String[] @db.Uuid".into(),
+            other => format!("{}[]", prisma_type(other, provider)),
+        },
         ColumnType::Unsupported(_) => "String".into(),
     }
 }
@@ -1196,6 +1218,24 @@ mod tests {
         "#;
         let schema = to_prisma_schema(&parse_sql(sql).unwrap(), "sqlite");
         assert!(schema.contains(r#"@default("it's")"#), "{schema}");
+        assert!(crate::parse_and_validate(&schema).is_ok(), "{schema}");
+    }
+
+    #[test]
+    fn unique_index_becomes_a_unique_constraint() {
+        let sql = r#"
+            CREATE TABLE "T" ("id" INTEGER PRIMARY KEY, "a" TEXT, "b" TEXT);
+            CREATE UNIQUE INDEX "T_a_key" ON "T" ("a");
+            CREATE UNIQUE INDEX "custom_name" ON "T" ("b");
+        "#;
+        let tables = parse_sql(sql).unwrap();
+        let schema = to_prisma_schema(&tables, "postgresql");
+        assert!(schema.contains("@@unique([a])"), "{schema}");
+        assert!(
+            schema.contains("@@unique([b], map: \"custom_name\")"),
+            "{schema}"
+        );
+        assert!(!schema.contains("@@index"), "{schema}");
         assert!(crate::parse_and_validate(&schema).is_ok(), "{schema}");
     }
 
