@@ -814,6 +814,8 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                 position += 1;
             }
             _ if ch.is_ascii_punctuation()
+                && ch != '_'
+                && ch != '$'
                 && !(ch == '-'
                     && chars
                         .get(position + 1)
@@ -1381,6 +1383,23 @@ mod tests {
         let tables = parse_sql(sql).unwrap();
         let schema = to_prisma_schema(&tables, "postgresql");
         assert!(schema.contains(r#"@default("it's fine")"#), "{schema}");
+    }
+
+    #[test]
+    fn parses_unquoted_identifiers_starting_with_underscore_or_dollar() {
+        let sql = "CREATE TABLE _items (_id INTEGER PRIMARY KEY, $value TEXT, name$ TEXT);";
+        let tables = parse_sql(sql).unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].name, "_items");
+        assert_eq!(
+            tables[0]
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["_id", "$value", "name$"]
+        );
+        assert_eq!(tables[0].primary_key, vec!["_id"]);
     }
 
     #[test]

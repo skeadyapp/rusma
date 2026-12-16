@@ -195,6 +195,7 @@ async fn db_pull_and_import_sql_skip_partial_indexes_with_operators() {
         CREATE UNIQUE INDEX "Item_email_active" ON "Item" ("email")
             WHERE deleted_at IS NOT NULL AND attempts != 0;
         CREATE INDEX "Item_a_idx" ON "Item" ("a");
+        CREATE TABLE _items (_id INTEGER PRIMARY KEY, name TEXT);
     "#;
     let db_url = format!(
         "sqlite:{}",
@@ -213,6 +214,8 @@ async fn db_pull_and_import_sql_skip_partial_indexes_with_operators() {
     assert!(!schema.contains("@@unique"), "{schema}");
     assert!(!schema.contains("Item_a_pos"), "{schema}");
     assert!(!schema.contains("Item_email_active"), "{schema}");
+    assert!(schema.contains("_id"), "{schema}");
+    assert!(schema.contains("@@map(\"_items\")"), "{schema}");
 
     fs::write(dir.join("input.sql"), ddl).unwrap();
     let output = run(
@@ -233,6 +236,8 @@ async fn db_pull_and_import_sql_skip_partial_indexes_with_operators() {
     assert!(!imported.contains("@@unique"), "{imported}");
     assert!(!imported.contains("Item_a_pos"), "{imported}");
     assert!(!imported.contains("Item_email_active"), "{imported}");
+    assert!(imported.contains("_id"), "{imported}");
+    assert!(imported.contains("@@map(\"_items\")"), "{imported}");
     let _ = fs::remove_dir_all(&dir);
 }
 
