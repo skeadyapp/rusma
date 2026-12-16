@@ -517,6 +517,50 @@ async fn migrate_status_does_not_create_history_or_sqlite_file() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn migrate_status_understands_sqlite_url_forms() {
+    let dir = temp_dir("status-urls");
+    let output = run(&dir, &["init"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run(&dir, &["migrate", "dev", "--name", "init"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let migration = fs::read_dir(dir.join("prisma/migrations"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .into_owned();
+
+    for url in ["sqlite://dev.db", "sqlite:file:dev.db", "dev.db"] {
+        let output = run(&dir, &["migrate", "status", "--database-url", url]);
+        assert!(output.status.success(), "{url}: {}", stderr(&output));
+        assert!(
+            stdout(&output).contains(&format!("applied  {migration}")),
+            "{url}: {}",
+            stdout(&output)
+        );
+    }
+
+    for url in [
+        "sqlite://missing.db",
+        "sqlite:file:missing_uri.db",
+        "missing_bare.db",
+    ] {
+        let output = run(&dir, &["migrate", "status", "--database-url", url]);
+        assert!(output.status.success(), "{url}: {}", stderr(&output));
+        assert!(stdout(&output).contains("0 applied"), "{url}");
+        let path = match url {
+            "sqlite://missing.db" => "missing.db",
+            "sqlite:file:missing_uri.db" => "missing_uri.db",
+            _ => "missing_bare.db",
+        };
+        assert!(!dir.join(path).exists(), "{url} must not create {path}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn import_sql_rejects_unknown_provider() {
     let dir = temp_dir("import-provider");

@@ -130,6 +130,8 @@ pub struct ClientOptions {
     pub test_before_acquire: bool,
     pub idle_ping_after: Duration,
     pub sqlite_synchronous: SqliteSynchronous,
+    /// Open SQLite without write access or schema side effects.
+    pub sqlite_read_only: bool,
     /// Override `sslmode` from the connection URL.
     pub pg_ssl_mode: Option<PgSslMode>,
     /// PEM file with the root certificate used to verify the server.
@@ -144,6 +146,7 @@ impl Default for ClientOptions {
             test_before_acquire: false,
             idle_ping_after: Duration::from_secs(60),
             sqlite_synchronous: SqliteSynchronous::Full,
+            sqlite_read_only: false,
             pg_ssl_mode: None,
             pg_ssl_root_cert: None,
         }
@@ -177,6 +180,11 @@ impl ClientOptions {
 
     pub fn with_sqlite_synchronous(mut self, value: SqliteSynchronous) -> Self {
         self.sqlite_synchronous = value;
+        self
+    }
+
+    pub fn with_sqlite_read_only(mut self, value: bool) -> Self {
+        self.sqlite_read_only = value;
         self
     }
 
@@ -252,7 +260,7 @@ impl Client {
             let memory = is_memory_sqlite(url);
             // A read-only open cannot switch the journal mode: the pragma
             // needs to write to the database file.
-            let read_only = is_read_only_sqlite(url);
+            let read_only = options.sqlite_read_only || is_read_only_sqlite(url);
             let mut connect_options = SqliteConnectOptions::from_str(url)
                 .map_err(|error| Error::Config(format!("invalid SQLite URL: {error}")))?
                 .create_if_missing(!read_only)

@@ -451,30 +451,51 @@ async fn migrate_deploy(config: &Config, url: &str) -> i32 {
     0
 }
 
-fn sqlite_file_path(url: &str) -> Option<PathBuf> {
-    let rest = url.strip_prefix("sqlite:")?;
-    if rest == ":memory:" || rest.contains("mode=memory") {
-        return None;
+fn looks_like_sqlite_url(url: &str) -> bool {
+    if url.starts_with("sqlite:") || url == ":memory:" {
+        return true;
     }
-    let path = rest.split('?').next().unwrap_or("");
-    if path.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path))
+    if let Some((scheme, _)) = url.split_once("://") {
+        return scheme.eq_ignore_ascii_case("sqlite");
     }
+    if url.contains(':') {
+        return false;
+    }
+    url.ends_with(".db") || url.ends_with(".sqlite") || url.ends_with(".sqlite3")
 }
 
-fn read_only_sqlite_url(url: &str) -> String {
-    if !url.starts_with("sqlite:") || url == "sqlite::memory:" || url.contains("mode=memory") {
-        return url.to_string();
+fn sqlite_file_path(url: &str) -> Option<PathBuf> {
+    if !looks_like_sqlite_url(url) || url.contains("mode=memory") {
+        return None;
     }
-    let (base, query) = url.split_once('?').unwrap_or((url, ""));
-    let mut params: Vec<&str> = query
-        .split('&')
-        .filter(|param| !param.is_empty() && !param.starts_with("mode="))
-        .collect();
-    params.push("mode=ro");
-    format!("{base}?{}", params.join("&"))
+    let options = <sqlx::sqlite::SqliteConnectOptions as std::str::FromStr>::from_str(url).ok()?;
+    let filename = options.get_filename();
+    let text = filename.to_string_lossy();
+    if text.is_empty() || text == ":memory:" || text.starts_with("file:sqlx-in-memory-") {
+        return None;
+    }
+    let raw = text.strip_prefix("file:").unwrap_or(&text);
+    let raw = raw
+        .strip_prefix("//localhost")
+        .or_else(|| raw.strip_prefix("//"))
+        .unwrap_or(raw);
+    #[cfg(windows)]
+    let raw = {
+        let bytes = raw.as_bytes();
+        if raw.starts_with('/')
+            && bytes.get(1).is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(2) == Some(&b':')
+        {
+            &raw[1..]
+        } else {
+            raw
+        }
+    };
+    if raw.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
 }
 
 async fn migrate_status(config: &Config, url: &str) -> i32 {
@@ -482,8 +503,8 @@ async fn migrate_status(config: &Config, url: &str) -> i32 {
     let applied = if missing_sqlite {
         Vec::new()
     } else {
-        let status_url = read_only_sqlite_url(url);
-        let client = match rusma::Client::connect_with(&status_url, config.client_options()).await {
+        let options = config.client_options().with_sqlite_read_only(true);
+        let client = match rusma::Client::connect_with(url, options).await {
             Ok(client) => client,
             Err(error) => {
                 eprintln!("cannot connect: {error}");
