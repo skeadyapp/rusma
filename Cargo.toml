@@ -16,6 +16,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.94"
+repository = "https://github.com/ksdev-jp/rusma"
+homepage = "https://github.com/ksdev-jp/rusma#readme"
+documentation = "https://docs.rs/rusma"
 
 [workspace.dependencies]
 rusma = { path = "crates/rusma", version = "0.1.0" }

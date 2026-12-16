@@ -91,11 +91,13 @@ let users = db.user()
 
 ## Status
 
-v0.1.0. Usable for SQLite and PostgreSQL projects that fit the supported subset.
+Pre-release. The public API is being stabilized for 1.0.0.
 
 Supported:
 
-- Prisma 7 schema syntax for models, enums, relations, indexes, native types, and defaults.
+- Prisma 7 schema syntax for models, relations, indexes, native types, and defaults. Enums parse and format, but enum fields are rejected because PostgreSQL native enum columns are not supported yet.
+- Named relations, including multiple relations between the same two models and named self-relations; ambiguous unnamed relations are rejected.
+- Single-field and composite unique criteria (`@unique`, `@@unique`, `@@id`) in `WhereUniqueInput`.
 - `rusma::query!` with Prisma-shaped `where`, `orderBy`, `include`, `select`, `omit`, `create`, `update`, `upsert`, and `createMany`.
 - Drizzle-shaped `user::email().contains(...)`, `user::posts().some(...)`, `and`, `or`, `not`, and `include(user::posts())`.
 - `AND`, `OR`, and `NOT` filters.
@@ -113,13 +115,39 @@ Supported:
 
 Not supported yet:
 
+- PostgreSQL native enum columns and `@db.Date`/`@db.Time`; validation and `db pull` reject them explicitly. Use `String` for enum-like values and `DateTime` for timestamps.
 - `aggregate`, `group_by`, `distinct`, and cursor pagination.
 - Nested writes (`create` with nested `posts`).
 - Multi-file schemas, views, and composite types.
 - MySQL and other databases.
 - Destructive schema changes in migrations (drops, type changes).
-- PostgreSQL enum introspection (enums are imported as `String`).
-- `prisma.config.ts` parsing. Connection URLs come from `DATABASE_URL` or `rusma.toml`.
+- `prisma.config.ts` parsing. Connection URLs come from `DATABASE_URL`, `rusma.toml`, or `RUSMA_SCHEMA` for the schema path.
+
+## API stability
+
+- Runtime enums (`Error`, `Param`, `NullType`, `SortOrder`, `QueryMode`, `PgSslMode`, `SqliteSynchronous`, `RelationKind`, `Dialect`, `Row`) are `#[non_exhaustive]`. Match them with a wildcard arm.
+- `Error::Database` wraps `sqlx::Error`; unique, foreign-key, and not-null variants keep the original sqlx error as `source()`. This pins sqlx 0.9 for the 1.x line; a sqlx major upgrade is a breaking change.
+- `ClientOptions` is `#[non_exhaustive]`. Build it from `ClientOptions::default()` or `new()` with `with_*` methods. `rusma_codegen::Options` follows the same pattern.
+- `ScalarFilter`, `StringFilter`, and `ListRelationFilter` keep their public fields fixed for 1.x; generated code constructs them with struct literals and `..Default::default()`.
+- Public traits implemented by generated code (`WhereInput`, `WhereUnique`, `OrderBy`, `CreateInput`, `UpdateInput`, `Include`, `Model`, `IntoParam`, `FromColumn`, `FromRusmaRow`) only gain new methods with default implementations during 1.x. Required methods, associated types, and associated consts are not added in a minor release.
+- Generated files contain `RUSMA_GENERATED_VERSION`; the runtime exports `RUSMA_VERSION`. Regenerate with the matching minor version when upgrading the runtime.
+- `Row` wraps sqlx row types. Rusma re-exports `chrono` 0.4, `uuid` 1, `serde_json` 1, `rust_decimal` 1, and `sqlx` 0.9 types; upgrading any of those majors is treated as a breaking change.
+- `rusma-schema` AST and DDL structs are build-time APIs used by the CLI and code generator. Their public fields and enum variants are unstable and may change in a minor release.
+
+## CLI contract
+
+Exit codes: `0` success, `1` formatting check failure or unknown command, `2` usage/config/I/O error, `3` schema or code generation error, `4` database connection error, `5` migration or introspection failure.
+
+Diagnostics use `RUSxxxx` codes: `RUS0001`-`RUS0004` and `RUS0010` cover lexer/parser errors; `RUS0100`-`RUS0143` cover datasource, type, relation, default, attribute, and mapping validation. New checks add new codes rather than reusing an old one for a different meaning.
+
+`rusma.toml` keys are frozen for 1.x:
+
+- Root: `schema` (relative path).
+- `[generate]`: `out` (relative path).
+- `[database]`: `url`, `max_connections`, `acquire_timeout_secs`, `test_before_acquire`, `sqlite_synchronous` (`full`, `normal`, `off`), `sslmode` (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`), `ssl_root_cert`. Unknown sections and keys are errors.
+- `RUSMA_SCHEMA` overrides the schema path for both the CLI and `query!`; `--schema` overrides it per command.
+
+Migration format is frozen for 1.x: SQL lives in `prisma/migrations/<YYYYMMDDHHMMSS>_<name>/migration.sql`, and history lives in `_rusma_migrations(id, checksum, applied_at)`. Checksums are lowercase SHA-256 hex of the file with trailing whitespace trimmed. A stored 16-character lowercase FNV-1a checksum from an earlier build is accepted when it matches and rewritten as SHA-256 by `migrate deploy`.
 
 ## Build and test
 
@@ -199,7 +227,7 @@ rusma import sql schema.sql --provider postgresql
 [generate]
 out = "src/rusma"
 
-#[database]
+[database]
 url = "${DATABASE_URL}"
 # Optional pool tuning:
 # max_connections = 10

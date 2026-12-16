@@ -107,7 +107,6 @@ out = "src/rusma"
 
 [database]
 url = "${DATABASE_URL}"
-shadow_url = "${SHADOW_DATABASE_URL}"
 ```
 
 ### Accepted grammar
@@ -125,7 +124,7 @@ Prisma 7 deprecates `url`, `directUrl`, and `shadowDatabaseUrl` in `datasource`.
 ### Validation
 
 - Syntax errors and semantic errors report `file:line:col` and a `RUSxxxx` code.
-- Checks include unknown attributes, undefined types, missing unique criteria, relation column mismatches, duplicate model and field names, duplicate mapped names, SQLite enum use, SQLite scalar lists, and invalid defaults.
+- Checks include unknown attributes, undefined types, missing unique criteria, relation column mismatches, duplicate model and field names, duplicate mapped names, ambiguous unnamed relations, SQLite scalar lists, invalid defaults, and unsupported native types. Enum fields are rejected for both providers (`RUS0112`): SQLite has no enums, and PostgreSQL native enum columns are not supported yet. `@db.Date` and `@db.Time` are rejected for PostgreSQL (`RUS0143`).
 - Unsupported features fail loudly. Nothing is silently dropped.
 
 ### Formatter
@@ -295,7 +294,9 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - `migrate deploy` checks the stored checksum of applied migrations and refuses to run when a file changed. Checksums are SHA-256 of the file with trailing whitespace trimmed. A stored 16-character FNV-1a checksum from an earlier build is accepted when it matches and rewritten as SHA-256.
 - A failed `migrate dev` removes the migration directory it wrote, so a later deploy never picks up an unapplied file.
 - `db push` applies the diff in one transaction without history.
-- The diff creates missing tables, columns, and indexes. It never drops objects, and it prints a warning for changes it cannot apply yet: unique constraints on existing tables, new foreign keys, primary key, type, nullability, and default changes.
+- The diff creates missing tables, columns, and indexes. It never drops objects, and it prints a warning for changes it cannot apply yet: unique constraints on existing tables, new foreign keys, foreign-key referential-action changes, index definition changes, primary key, type, nullability, and default changes, plus columns, tables, indexes, unique constraints, and foreign keys that are no longer in the schema.
+- Relation sides are paired by `@relation("Name")`; multiple relations between the same two models must be named, and unnamed ambiguous relations are rejected during validation.
+- PostgreSQL native enum columns and `DATE`/`TIME` columns are rejected by validation (`RUS0112`/`RUS0143`) and `db pull`.
 - PostgreSQL and SQLite both apply migrations transactionally.
 - There is no shadow database in v0.1.
 
@@ -305,8 +306,9 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - `rusma db pull` introspects `sqlite_master` or `information_schema` and writes `schema.prisma`.
 - Foreign keys become relation fields, including back-relations; nullable foreign keys produce optional relation fields.
 - Tables without a primary or unique key get `@@unique` over all columns so the schema validates.
-- PostgreSQL enum types are imported as `String`.
-- Indexes are imported: a non-unique index becomes `@@index`, a standalone unique index becomes `@@unique`, and a non-default name is kept with `map:`. Indexes that only back a primary key or unique constraint are not duplicated. For a unique index, `map:` is the constraint/index name rather than a separate index name.
+- PostgreSQL native enum columns and `DATE`/`TIME` columns are rejected by introspection with an explicit error instead of being silently mapped to text/timestamps.
+- PostgreSQL `_rusma_migrations` and `_prisma_migrations` tables are excluded from introspection.
+- Indexes are imported: a non-unique index becomes `@@index`, a standalone unique index becomes `@@unique`, and a non-default name is kept with `map:`. Indexes that only back a primary key or unique constraint are not duplicated. For a unique index, `map:` is the constraint/index name rather than a separate index name. Single-field `@@unique` and `@@id` become single-field `WhereUniqueInput` criteria.
 - PostgreSQL array columns keep their element type (`String[]`, `Int[]`, and `String[] @db.Uuid` for UUID arrays).
 - Partial and expression indexes cannot be expressed in a Prisma schema; `import sql` and `db pull` skip them (SQLite predicates and expressions, PostgreSQL `indpred`, `indexprs`, `INCLUDE` columns, invalid and exclusion indexes).
 - `@ignore` and `@@ignore` are rejected with a diagnostic instead of silently generating or migrating ignored fields.
@@ -336,7 +338,7 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - Unique constraints: single, composite, nullable, upsert conflict targets, atomic create_many, rollback, injection, delete by composite key.
 - Formatter: golden fixture produced by `prisma format` 7.10.1.
 - SQL injection: classic payloads, LIKE wildcards, update/delete scoping, unique inputs, raw query binding.
-- PostgreSQL: the same flows plus scalar arrays, UUID, and enum defaults, gated by `RUSMA_TEST_PG_URL`.
+- PostgreSQL: the same flows plus scalar arrays and UUID columns, named multi-relations, and large `IN`/`NOT IN` lists, gated by `RUSMA_TEST_PG_URL`.
 - CLI: init, check, generate, migrate, status, db pull, fmt, import, invalid schema exit codes.
 - Schema: parser, formatter idempotence, validation, DDL parsing, DDL rendering and quoting.
 
