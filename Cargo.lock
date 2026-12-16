@@ -1012,10 +1012,12 @@ dependencies = [
 name = "rusma-macros"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "proc-macro2",
  "quote",
  "rusma-schema",
  "syn 2.0.119",
+ "uuid",
 ]
 
 [[package]]

@@ -376,6 +376,17 @@ async fn raw_queries_return_none_and_affected_rows() {
 }
 
 #[tokio::test]
+async fn unsupported_url_errors_do_not_echo_credentials() {
+    let error = rusma::Client::connect("mysql://alice:s3cr3t@localhost/db")
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(!text.contains("s3cr3t"), "{text}");
+    assert!(!text.contains("alice"), "{text}");
+    assert!(text.contains("mysql"), "{text}");
+}
+
+#[tokio::test]
 async fn sqlite_synchronous_option_reaches_the_connection() {
     let path = std::env::temp_dir().join(format!(
         "rusma-sync-{}-{}.db",

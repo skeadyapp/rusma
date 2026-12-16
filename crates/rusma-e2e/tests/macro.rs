@@ -145,6 +145,45 @@ async fn prisma_style_reads() {
 }
 
 #[tokio::test]
+async fn null_filters_map_equals_and_not() {
+    let db = database().await;
+    db.user()
+        .create(UserCreateInput {
+            email: "named@example.com".into(),
+            name: Some("Named".into()),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    db.user()
+        .create(UserCreateInput {
+            email: "unnamed@example.com".into(),
+            name: None,
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+
+    let named = rusma::query!(db.user.find_many {
+        where: { name: { not: null } },
+    })
+    .await
+    .expect("not null");
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0].email, "named@example.com");
+
+    let unnamed = rusma::query!(db.user.find_many {
+        where: { name: { equals: null } },
+    })
+    .await
+    .expect("equals null");
+    assert_eq!(unnamed.len(), 1);
+    assert_eq!(unnamed[0].email, "unnamed@example.com");
+}
+
+#[tokio::test]
 async fn prisma_style_select_and_omit() {
     let db = database().await;
     for (index, name) in ["Alice", "Bob"].iter().enumerate() {

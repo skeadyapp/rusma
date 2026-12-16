@@ -29,7 +29,7 @@ pub fn query(input: TokenStream) -> TokenStream {
 fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
     let (prefix, body) = split_body(input)?;
     let (client, model_ident, op_ident) = split_prefix(prefix)?;
-    let schema = load_schema()?;
+    let (schema, schema_path) = load_schema()?;
     let type_name = pascal_case(&model_ident.to_string());
     let model = schema.model(&type_name).ok_or_else(|| {
         syn::Error::new(
@@ -38,7 +38,13 @@ fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
         )
     })?;
     let body: Body = syn::parse2(body)?;
-    expand_operation(&schema, model, &client, &model_ident, &op_ident, &body)
+    let expanded = expand_operation(&schema, model, &client, &model_ident, &op_ident, &body)?;
+    // Make Cargo re-run this macro when the schema file changes.
+    let schema_path = syn::LitStr::new(&schema_path.to_string_lossy(), Span::call_site());
+    Ok(quote!({
+        const _: &str = include_str!(#schema_path);
+        #expanded
+    }))
 }
 
 fn split_body(input: TokenStream2) -> syn::Result<(TokenStream2, TokenStream2)> {
@@ -94,9 +100,9 @@ fn split_prefix(prefix: TokenStream2) -> syn::Result<(Expr, Ident, Ident)> {
     Ok((client, model, op))
 }
 
-type SchemaCache = Mutex<HashMap<(PathBuf, u64), Arc<Schema>>>;
+type SchemaCache = Mutex<HashMap<(PathBuf, u128, u64), Arc<Schema>>>;
 
-fn load_schema() -> syn::Result<Arc<Schema>> {
+fn load_schema() -> syn::Result<(Arc<Schema>, PathBuf)> {
     static CACHE: OnceLock<SchemaCache> = OnceLock::new();
     let manifest = std::env::var("CARGO_MANIFEST_DIR")
         .map_err(|_| syn::Error::new(Span::call_site(), "CARGO_MANIFEST_DIR is not set"))?;
@@ -115,16 +121,23 @@ fn load_schema() -> syn::Result<Arc<Schema>> {
     if let Ok(value) = std::env::var("RUSMA_SCHEMA") {
         path = root.join(value);
     }
-    let stamp = fs::metadata(&path)
+    // Nanoseconds plus size catches edits within the same second.
+    let (stamp, size) = fs::metadata(&path)
         .ok()
-        .and_then(|metadata| metadata.modified().ok())
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    let key = (path.clone(), stamp);
+        .map(|metadata| {
+            let stamp = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            (stamp, metadata.len())
+        })
+        .unwrap_or((0, 0));
+    let key = (path.clone(), stamp, size);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(schema) = cache.lock().ok().and_then(|cache| cache.get(&key).cloned()) {
-        return Ok(schema);
+        return Ok((schema, path));
     }
     let source = fs::read_to_string(&path).map_err(|error| {
         syn::Error::new(
@@ -139,7 +152,7 @@ fn load_schema() -> syn::Result<Arc<Schema>> {
     if let Ok(mut cache) = cache.lock() {
         cache.insert(key, schema.clone());
     }
-    Ok(schema)
+    Ok((schema, path))
 }
 
 #[derive(Clone)]
@@ -782,8 +795,24 @@ fn filter_expr(
                 match normalized.as_str() {
                     "equals" | "not" | "lt" | "lte" | "gt" | "gte" => {
                         if matches!(value, Value::Ident(ident) if ident == "null") {
-                            fields.push(quote!(is_null: Some(true)));
-                            continue;
+                            match normalized.as_str() {
+                                "equals" => {
+                                    fields.push(quote!(is_null: Some(true)));
+                                    continue;
+                                }
+                                "not" => {
+                                    fields.push(quote!(is_null: Some(false)));
+                                    continue;
+                                }
+                                _ => {
+                                    return Err(syn::Error::new(
+                                        Span::call_site(),
+                                        format!(
+                                            "`{key}: null` is not a valid comparison; use equals: null or not: null"
+                                        ),
+                                    ));
+                                }
+                            }
                         }
                         let value = value_expr(schema, field, value)?;
                         let value = if string_filter {
@@ -908,7 +937,18 @@ fn value_expr(schema: &Schema, field: &Field, value: &Value) -> syn::Result<Toke
                 let variant = format_ident!("{}", rust_ident(&ident.to_string()));
                 Ok(quote!(#enum_type::#variant))
             }
-            Value::Str(value) => Ok(quote!(#value.parse::<#enum_type>().unwrap())),
+            Value::Str(value) => {
+                let raw = value.value();
+                let candidate = enum_def.values().find(|candidate| *candidate == raw);
+                let Some(candidate) = candidate else {
+                    return Err(syn::Error::new(
+                        value.span(),
+                        format!("`{raw}` is not a variant of enum `{}`", enum_def.name),
+                    ));
+                };
+                let variant = format_ident!("{}", rust_ident(candidate));
+                Ok(quote!(#enum_type::#variant))
+            }
             _ => Err(syn::Error::new(
                 Span::call_site(),
                 format!("`{}` expects an enum value", field.name),
@@ -917,12 +957,30 @@ fn value_expr(schema: &Schema, field: &Field, value: &Value) -> syn::Result<Toke
     }
     match value {
         Value::Str(value) => Ok(match field.ty.base.as_str() {
-            "DateTime" => quote!(
-                rusma::DateTime::parse_from_rfc3339(#value)
-                    .unwrap()
-                    .with_timezone(&rusma::Utc)
-            ),
-            "Uuid" => quote!(rusma::Uuid::parse_str(#value).unwrap()),
+            "DateTime" => {
+                let raw = value.value();
+                if let Err(error) = chrono::DateTime::parse_from_rfc3339(&raw) {
+                    return Err(syn::Error::new(
+                        value.span(),
+                        format!("invalid DateTime literal `{raw}`: {error}"),
+                    ));
+                }
+                quote!(
+                    rusma::DateTime::parse_from_rfc3339(#value)
+                        .expect("DateTime literal is validated by rusma::query!")
+                        .with_timezone(&rusma::Utc)
+                )
+            }
+            "Uuid" => {
+                let raw = value.value();
+                if let Err(error) = uuid::Uuid::parse_str(&raw) {
+                    return Err(syn::Error::new(
+                        value.span(),
+                        format!("invalid UUID literal `{raw}`: {error}"),
+                    ));
+                }
+                quote!(rusma::Uuid::parse_str(#value).expect("UUID literal is validated by rusma::query!"))
+            }
             "Json" => quote!(rusma::Json::String(#value.to_string())),
             "Bytes" => quote!(#value.as_bytes().to_vec()),
             _ => quote!(#value),
@@ -1353,4 +1411,42 @@ fn rust_ident(value: &str) -> String {
 
 fn rust_field(field: &Field) -> Ident {
     format_ident!("{}", rust_ident(&snake_case(&field.name)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema_with(field_type: &str) -> Arc<Schema> {
+        let source = format!(
+            "datasource db {{\n  provider = \"sqlite\"\n}}\n\nenum Role {{\n  USER\n  ADMIN\n}}\n\nmodel User {{\n  id   Int    @id\n  when {field_type}\n  role Role   @default(USER)\n}}\n"
+        );
+        Arc::new(rusma_schema::parse(&source).expect("parse"))
+    }
+
+    #[test]
+    fn validates_datetime_literals_at_expansion() {
+        let schema = schema_with("DateTime");
+        let user = schema.model("User").unwrap();
+        let field = user.field("when").unwrap();
+        let bad = Value::Str(syn::LitStr::new("not a date", Span::call_site()));
+        assert!(value_expr(&schema, field, &bad).is_err());
+        let good = Value::Str(syn::LitStr::new("2026-01-02T03:04:05Z", Span::call_site()));
+        assert!(value_expr(&schema, field, &good).is_ok());
+    }
+
+    #[test]
+    fn validates_enum_literals_at_expansion() {
+        let schema = schema_with("String");
+        let user = schema.model("User").unwrap();
+        let field = user.field("role").unwrap();
+        let good = Value::Str(syn::LitStr::new("ADMIN", Span::call_site()));
+        let rendered = value_expr(&schema, field, &good).unwrap().to_string();
+        assert!(
+            rendered.replace(' ', "").contains("Role::ADMIN"),
+            "{rendered}"
+        );
+        let bad = Value::Str(syn::LitStr::new("NOPE", Span::call_site()));
+        assert!(value_expr(&schema, field, &bad).is_err());
+    }
 }

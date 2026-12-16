@@ -684,7 +684,11 @@ fn gen_load_includes(out: &mut String, model: &Model, schema: &Schema) -> Result
             gen_include_inputs(out, plan, index);
         }
         for (chunk_index, chunk) in relations.chunks(4).enumerate() {
-            gen_include_chunk(out, chunk, chunk_index * 4)?;
+            let max_params = match schema.provider().unwrap_or(Provider::Sqlite) {
+                Provider::Postgresql => 60_000,
+                Provider::Sqlite => 30_000,
+            };
+            gen_include_chunk(out, chunk, chunk_index * 4, max_params)?;
         }
         out.push_str("            Ok(())\n");
     }
@@ -723,6 +727,7 @@ fn gen_include_inputs(out: &mut String, plan: &RelationPlan, index: usize) {
         return;
     }
     let target_where = &plan.target_where;
+    let hashable = keys_hashable(plan);
     let _ = writeln!(
         out,
         "            let clauses_{index}: Vec<{target_where}> = if include_{index} {{"
@@ -731,7 +736,35 @@ fn gen_include_inputs(out: &mut String, plan: &RelationPlan, index: usize) {
         out,
         "                let mut clauses: Vec<{target_where}> = Vec::new();"
     );
+    if hashable {
+        let _ = writeln!(
+            out,
+            "                let mut seen = std::collections::HashSet::new();"
+        );
+    }
     let _ = writeln!(out, "                for row in rows.iter() {{");
+    // A NULL key part means the row has no matching child; an equality filter
+    // with `equals: None` would be dropped and match on the remaining parts.
+    let optional_keys = plan
+        .keys
+        .iter()
+        .filter(|key| key.parent_optional)
+        .map(|key| format!("row.{}.is_none()", key.parent_field))
+        .collect::<Vec<_>>();
+    if !optional_keys.is_empty() {
+        let _ = writeln!(
+            out,
+            "                    if {} {{ continue; }}",
+            optional_keys.join(" || ")
+        );
+    }
+    if hashable {
+        let _ = writeln!(
+            out,
+            "                    if !seen.insert({}) {{ continue; }}",
+            tuple_key(plan, "row", false)
+        );
+    }
     let _ = writeln!(
         out,
         "                    let mut clause = {target_where}::default();"
@@ -757,12 +790,17 @@ fn gen_include_inputs(out: &mut String, plan: &RelationPlan, index: usize) {
 
 /// Emit one batch of up to four includes: their child queries are awaited
 /// together, then each result is assigned to the rows.
-fn gen_include_chunk(out: &mut String, chunk: &[RelationPlan], base: usize) -> Result<(), String> {
+fn gen_include_chunk(
+    out: &mut String,
+    chunk: &[RelationPlan],
+    base: usize,
+    max_params: usize,
+) -> Result<(), String> {
     if chunk.len() == 1 {
         let plan = &chunk[0];
         let index = base;
         let _ = writeln!(out, "            let related_{index} = async move {{");
-        gen_include_fetch(out, plan, index);
+        gen_include_fetch(out, plan, index, max_params);
         let _ = writeln!(out, "            }}.await?;");
     } else {
         let futures = chunk
@@ -772,7 +810,7 @@ fn gen_include_chunk(out: &mut String, chunk: &[RelationPlan], base: usize) -> R
                 let index = base + offset;
                 let mut buffer = String::new();
                 let _ = writeln!(&mut buffer, "                async move {{");
-                gen_include_fetch(&mut buffer, plan, index);
+                gen_include_fetch(&mut buffer, plan, index, max_params);
                 buffer.push_str("                }");
                 buffer
             })
@@ -801,7 +839,7 @@ fn gen_include_chunk(out: &mut String, chunk: &[RelationPlan], base: usize) -> R
 }
 
 /// Write the body of the async block that fetches one included relation.
-fn gen_include_fetch(out: &mut String, plan: &RelationPlan, index: usize) {
+fn gen_include_fetch(out: &mut String, plan: &RelationPlan, index: usize, max_params: usize) {
     let target_where = &plan.target_where;
     if plan.keys.len() == 1 {
         let key = &plan.keys[0];
@@ -817,7 +855,8 @@ fn gen_include_fetch(out: &mut String, plan: &RelationPlan, index: usize) {
         };
         let _ = writeln!(
             out,
-            "                if !include_{index} || ids_{index}.is_empty() {{ return Ok(Vec::new()); }}"
+            "                if !include_{index} || ids_{index}.is_empty() {{ return Ok::<Vec<{}>, rusma::Error>(Vec::new()); }}",
+            plan.target_name
         );
         let _ = writeln!(
             out,
@@ -827,12 +866,31 @@ fn gen_include_fetch(out: &mut String, plan: &RelationPlan, index: usize) {
     } else {
         let _ = writeln!(
             out,
-            "                if !include_{index} || clauses_{index}.is_empty() {{ return Ok(Vec::new()); }}"
+            "                if !include_{index} || clauses_{index}.is_empty() {{ return Ok::<Vec<{}>, rusma::Error>(Vec::new()); }}",
+            plan.target_name
+        );
+        // Keep the OR list below the bind-parameter ceiling.
+        let per_clause = plan.keys.len().max(1);
+        let chunk = (max_params / per_clause).clamp(1, 500);
+        let _ = writeln!(
+            out,
+            "                let mut related: Vec<{}> = Vec::new();",
+            plan.target_name
         );
         let _ = writeln!(
             out,
-            "                db_{index}.{}().find_many().where_({target_where} {{ or: Some(clauses_{index}), ..Default::default() }}).exec().await",
+            "                for chunk in clauses_{index}.chunks({chunk}) {{"
+        );
+        let _ = writeln!(
+            out,
+            "                    related.extend(db_{index}.{}().find_many().where_({target_where} {{ or: Some(chunk.to_vec()), ..Default::default() }}).exec().await?);",
             plan.target_delegate
+        );
+        let _ = writeln!(out, "                }}");
+        let _ = writeln!(
+            out,
+            "                Ok::<Vec<{}>, rusma::Error>(related)",
+            plan.target_name
         );
     }
 }
@@ -1188,8 +1246,9 @@ fn gen_where_input(out: &mut String, model: &Model, schema: &Schema) -> Result<(
     for (field, plan) in &relation_plans {
         let _ = writeln!(
             out,
-            "        if let Some(filter) = &self.{} {{ any |= push_{}_filter(builder, filter)?; }}",
+            "        if let Some(filter) = &self.{} {{ any |= push_{}_{}_filter(builder, filter)?; }}",
             field_ident(&field.name),
+            to_snake_case(&model.name),
             field_ident(&field.name)
         );
         let _ = plan;
@@ -1210,7 +1269,8 @@ fn gen_list_relation_filter(out: &mut String, model: &Model, field: &Field, plan
     let target_type = type_ident(&plan.target_name);
     let _ = writeln!(
         out,
-        "fn push_{}_filter(builder: &mut rusma::SqlBuilder, filter: &rusma::ListRelationFilter<{}WhereInput>) -> rusma::Result<bool> {{",
+        "fn push_{}_{}_filter(builder: &mut rusma::SqlBuilder, filter: &rusma::ListRelationFilter<{}WhereInput>) -> rusma::Result<bool> {{",
+        to_snake_case(&model.name),
         field_ident(&field.name),
         target_type
     );

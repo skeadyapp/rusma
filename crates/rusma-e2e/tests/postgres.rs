@@ -40,6 +40,27 @@ async fn reset(db: &Client) {
 }
 
 #[tokio::test]
+async fn postgres_client_options_override_sslmode() {
+    let Ok(url) = std::env::var("RUSMA_TEST_PG_URL") else {
+        return;
+    };
+    let options = rusma::ClientOptions {
+        pg_ssl_mode: Some(rusma::PgSslMode::Disable),
+        ..Default::default()
+    };
+    let client = Client::new_with_options(&url, options)
+        .await
+        .expect("connect with sslmode override");
+    let value: (i32,) = client
+        .query_raw("SELECT 1")
+        .fetch_one()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(value.0, 1);
+}
+
+#[tokio::test]
 async fn postgres_crud_relations_transactions_and_injection() {
     let _guard = exclusive().await;
     let Some(db) = connect().await else {

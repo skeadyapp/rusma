@@ -20,6 +20,18 @@ async fn database() -> Client {
             "name" TEXT NOT NULL,
             FOREIGN KEY ("tenantId", "userId") REFERENCES "TenantUser"("tenantId", "id")
         );
+        CREATE TABLE "CompositeParent" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "a" INTEGER,
+            "b" TEXT,
+            UNIQUE ("a", "b")
+        );
+        CREATE TABLE "CompositeChild" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "pa" INTEGER,
+            "pb" TEXT,
+            FOREIGN KEY ("pa", "pb") REFERENCES "CompositeParent"("a", "b")
+        );
         "#,
     )
     .await
@@ -108,4 +120,98 @@ async fn composite_key_include_matches_all_columns() {
     let b = users[1].roles.as_ref().expect("roles included");
     assert_eq!(b.len(), 1, "tenant B must not receive tenant A roles");
     assert_eq!(b[0].name, "member");
+}
+
+#[tokio::test]
+async fn nullable_composite_key_include_skips_incomplete_keys() {
+    let db = database().await;
+    let keyed = db
+        .composite_parent()
+        .create(CompositeParentCreateInput {
+            a: Some(1),
+            b: Some("x".into()),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    let blank = db
+        .composite_parent()
+        .create(CompositeParentCreateInput {
+            a: None,
+            b: Some("x".into()),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    db.composite_child()
+        .create(CompositeChildCreateInput {
+            pa: Some(1),
+            pb: Some("x".into()),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+
+    let parents = db
+        .composite_parent()
+        .find_many()
+        .order_by(composite_parent::id().asc())
+        .include(CompositeParentInclude::children())
+        .exec()
+        .await
+        .expect("include");
+    assert_eq!(parents.len(), 2);
+    assert_eq!(parents[0].id, keyed.id);
+    assert_eq!(parents[0].children.as_ref().unwrap().len(), 1);
+    assert_eq!(parents[1].id, blank.id);
+    assert!(
+        parents[1].children.as_ref().unwrap().is_empty(),
+        "a NULL key part must not fall back to matching the remaining columns"
+    );
+}
+
+#[tokio::test]
+async fn composite_key_include_survives_clause_chunking() {
+    let db = database().await;
+    let parents: Vec<CompositeParentCreateInput> = (0..600)
+        .map(|index| CompositeParentCreateInput {
+            a: Some(index),
+            b: Some("k".into()),
+            ..Default::default()
+        })
+        .collect();
+    db.composite_parent()
+        .create_many(parents)
+        .exec()
+        .await
+        .unwrap();
+    let children: Vec<CompositeChildCreateInput> = (0..600)
+        .map(|index| CompositeChildCreateInput {
+            pa: Some(index),
+            pb: Some("k".into()),
+            ..Default::default()
+        })
+        .collect();
+    db.composite_child()
+        .create_many(children)
+        .exec()
+        .await
+        .unwrap();
+
+    let parents = db
+        .composite_parent()
+        .find_many()
+        .include(CompositeParentInclude::children())
+        .exec()
+        .await
+        .expect("include");
+    assert_eq!(parents.len(), 600);
+    let total: usize = parents
+        .iter()
+        .map(|parent| parent.children.as_ref().expect("children").len())
+        .sum();
+    assert_eq!(total, 600);
 }
