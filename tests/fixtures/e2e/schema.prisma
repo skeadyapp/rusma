@@ -90,3 +90,60 @@ model CompositeChild {
   pb     String?
   parent CompositeParent? @relation(fields: [pa, pb], references: [a, b])
 }
+
+model Author {
+  id       Int    @id @default(autoincrement())
+  name     String
+  authored Book[] @relation("Authored")
+  edited   Book[] @relation("Edited")
+}
+
+model Book {
+  id       Int    @id @default(autoincrement())
+  title    String
+  authorId Int
+  editorId Int
+  author   Author @relation("Authored", fields: [authorId], references: [id], onDelete: Cascade)
+  editor   Author @relation("Edited", fields: [editorId], references: [id], onDelete: Cascade)
+}
+
+model Employee {
+  id        Int        @id @default(autoincrement())
+  name      String
+  managerId Int?
+  mentorId  Int?
+  manager   Employee?  @relation("Manages", fields: [managerId], references: [id])
+  reports   Employee[] @relation("Manages")
+  mentor    Employee?  @relation("Mentors", fields: [mentorId], references: [id])
+  mentees   Employee[] @relation("Mentors")
+}
+
+model MacroDoc {
+  id        String   @id @default(uuid()) @db.Uuid
+  title     String
+  name      String
+  createdAt DateTime @default(now())
+
+  @@unique([createdAt, name])
+  @@unique([name, title])
+}
+
+model SingleUnique {
+  id   Int    @id @default(autoincrement())
+  code String
+
+  @@unique([code])
+}
+
+model NamedUnique {
+  id   Int    @id @default(autoincrement())
+  code String
+
+  @@unique(name: "by_code", [code])
+}
+
+model SingleBlockId {
+  id Int
+
+  @@id([id])
+}

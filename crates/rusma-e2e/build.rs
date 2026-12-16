@@ -19,7 +19,7 @@ fn generate(manifest: &Path, out_dir: &Path, fixture: &str, output: &str) {
     let source = fs::read_to_string(&schema_path).expect("read schema");
     let schema = rusma_schema::parse_and_validate(&source)
         .unwrap_or_else(|errors| panic!("schema errors in {fixture}: {errors:?}"));
-    let options = rusma_codegen::Options { single_file: true };
+    let options = rusma_codegen::Options::new().single_file(true);
     let files = rusma_codegen::generate(&schema, &options)
         .unwrap_or_else(|error| panic!("codegen error in {fixture}: {error}"));
     fs::write(out_dir.join(output), &files[0].1).expect("write generated code");

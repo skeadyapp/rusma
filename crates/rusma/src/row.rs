@@ -1,4 +1,7 @@
 //! Database row abstraction shared by PostgreSQL and SQLite.
+//!
+//! `Row` wraps sqlx row types; major upgrades of sqlx or the re-exported value
+//! crates are treated as breaking changes.
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -11,6 +14,7 @@ use uuid::Uuid;
 use crate::error::Error;
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Row {
     Postgres(PgRow),
     Sqlite(SqliteRow),

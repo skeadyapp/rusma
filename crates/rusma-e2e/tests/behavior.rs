@@ -297,6 +297,14 @@ async fn database_defaults_are_applied() {
     assert!(post.body.is_none());
 }
 
+#[test]
+fn generated_and_runtime_versions_match() {
+    assert_eq!(
+        rusma_e2e::generated::RUSMA_GENERATED_VERSION,
+        rusma::RUSMA_VERSION
+    );
+}
+
 #[tokio::test]
 async fn foreign_key_and_unique_errors_are_typed() {
     let db = database().await;
@@ -327,6 +335,10 @@ async fn foreign_key_and_unique_errors_are_typed() {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::UniqueConstraint { .. }), "{error:?}");
+    assert!(
+        std::error::Error::source(&error).is_some(),
+        "constraint errors must keep the sqlx source"
+    );
 }
 
 #[tokio::test]
@@ -419,13 +431,46 @@ async fn raw_queries_return_none_and_affected_rows() {
 
 #[tokio::test]
 async fn unsupported_url_errors_do_not_echo_credentials() {
-    let error = rusma::Client::connect("mysql://alice:s3cr3t@localhost/db")
+    for url in [
+        "mysql://alice:s3cr3t@localhost/db",
+        "mysql://alice:s3cr3t@localhost/foo.db",
+    ] {
+        let error = rusma::Client::connect(url).await.unwrap_err();
+        let text = error.to_string();
+        assert!(!text.contains("s3cr3t"), "{text}");
+        assert!(!text.contains("alice"), "{text}");
+        assert!(text.contains("mysql"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn oversized_sqlite_in_lists_fail_with_invalid_query() {
+    let db = database().await;
+    let error = db
+        .user()
+        .find_many()
+        .filter(user::id().in_(0..40_001))
+        .exec()
         .await
         .unwrap_err();
-    let text = error.to_string();
-    assert!(!text.contains("s3cr3t"), "{text}");
-    assert!(!text.contains("alice"), "{text}");
-    assert!(text.contains("mysql"), "{text}");
+    assert!(matches!(error, Error::InvalidQuery(_)), "{error:?}");
+    let error = db
+        .user()
+        .find_many()
+        .filter(user::id().not_in(0..40_001))
+        .exec()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidQuery(_)), "{error:?}");
+
+    let rows = db
+        .user()
+        .find_many()
+        .filter(user::id().in_(0..29_000))
+        .exec()
+        .await
+        .expect("list below the SQLite limit");
+    assert!(rows.is_empty());
 }
 
 #[tokio::test]
@@ -437,10 +482,8 @@ async fn sqlite_synchronous_option_reaches_the_connection() {
     ));
     let _ = std::fs::remove_file(&path);
     let file = path.to_string_lossy().replace('\\', "/");
-    let options = rusma::ClientOptions {
-        sqlite_synchronous: rusma::SqliteSynchronous::Normal,
-        ..Default::default()
-    };
+    let options =
+        rusma::ClientOptions::default().with_sqlite_synchronous(rusma::SqliteSynchronous::Normal);
     let db = Client::new_with_options(&format!("sqlite:{file}"), options)
         .await
         .expect("connect");

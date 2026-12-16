@@ -2,13 +2,28 @@
 
 use std::fmt;
 
+/// Errors returned by Rusma.
+///
+/// The enum is non-exhaustive so new categories can be added without a
+/// breaking release. The wrapped `sqlx::Error` pins sqlx 0.9 for the 1.x line;
+/// upgrading sqlx across a major version is treated as a breaking change.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Database(sqlx::Error),
     NotFound,
-    UniqueConstraint { constraint: Option<String> },
-    ForeignKeyConstraint { constraint: Option<String> },
-    NotNullConstraint { column: Option<String> },
+    UniqueConstraint {
+        constraint: Option<String>,
+        source: Option<Box<sqlx::Error>>,
+    },
+    ForeignKeyConstraint {
+        constraint: Option<String>,
+        source: Option<Box<sqlx::Error>>,
+    },
+    NotNullConstraint {
+        column: Option<String>,
+        source: Option<Box<sqlx::Error>>,
+    },
     Config(String),
     Migration(String),
     InvalidQuery(String),
@@ -16,31 +31,52 @@ pub enum Error {
 
 impl Error {
     pub fn from_sqlx(error: sqlx::Error) -> Self {
-        if let sqlx::Error::Database(db_error) = &error {
+        enum Kind {
+            Unique(Option<String>),
+            ForeignKey(Option<String>),
+            NotNull,
+        }
+        let kind = if let sqlx::Error::Database(db_error) = &error {
             let code = db_error.code().map(|code| code.into_owned());
             let message = db_error.message().to_string();
             if matches!(code.as_deref(), Some("23505") | Some("2067") | Some("1555"))
                 || message.contains("UNIQUE constraint failed")
                 || message.contains("Duplicate entry")
             {
-                return Self::UniqueConstraint {
-                    constraint: db_error.constraint().map(|value| value.to_string()),
-                };
-            }
-            if matches!(code.as_deref(), Some("23503") | Some("787"))
+                Some(Kind::Unique(
+                    db_error.constraint().map(|value| value.to_string()),
+                ))
+            } else if matches!(code.as_deref(), Some("23503") | Some("787"))
                 || message.contains("FOREIGN KEY constraint failed")
             {
-                return Self::ForeignKeyConstraint {
-                    constraint: db_error.constraint().map(|value| value.to_string()),
-                };
-            }
-            if matches!(code.as_deref(), Some("23502") | Some("1299"))
+                Some(Kind::ForeignKey(
+                    db_error.constraint().map(|value| value.to_string()),
+                ))
+            } else if matches!(code.as_deref(), Some("23502") | Some("1299"))
                 || message.contains("NOT NULL constraint failed")
             {
-                return Self::NotNullConstraint { column: None };
+                Some(Kind::NotNull)
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        match kind {
+            Some(Kind::Unique(constraint)) => Self::UniqueConstraint {
+                constraint,
+                source: Some(Box::new(error)),
+            },
+            Some(Kind::ForeignKey(constraint)) => Self::ForeignKeyConstraint {
+                constraint,
+                source: Some(Box::new(error)),
+            },
+            Some(Kind::NotNull) => Self::NotNullConstraint {
+                column: None,
+                source: Some(Box::new(error)),
+            },
+            None => Self::Database(error),
         }
-        Self::Database(error)
     }
 }
 
@@ -49,15 +85,15 @@ impl fmt::Display for Error {
         match self {
             Self::Database(error) => write!(f, "database error: {error}"),
             Self::NotFound => f.write_str("record not found"),
-            Self::UniqueConstraint { constraint } => match constraint {
+            Self::UniqueConstraint { constraint, .. } => match constraint {
                 Some(name) => write!(f, "unique constraint failed: {name}"),
                 None => f.write_str("unique constraint failed"),
             },
-            Self::ForeignKeyConstraint { constraint } => match constraint {
+            Self::ForeignKeyConstraint { constraint, .. } => match constraint {
                 Some(name) => write!(f, "foreign key constraint failed: {name}"),
                 None => f.write_str("foreign key constraint failed"),
             },
-            Self::NotNullConstraint { column } => match column {
+            Self::NotNullConstraint { column, .. } => match column {
                 Some(name) => write!(f, "not null constraint failed: {name}"),
                 None => f.write_str("not null constraint failed"),
             },
@@ -72,6 +108,18 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Database(error) => Some(error),
+            Self::UniqueConstraint {
+                source: Some(error),
+                ..
+            }
+            | Self::ForeignKeyConstraint {
+                source: Some(error),
+                ..
+            }
+            | Self::NotNullConstraint {
+                source: Some(error),
+                ..
+            } => Some(error.as_ref()),
             _ => None,
         }
     }

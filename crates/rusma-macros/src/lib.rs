@@ -13,7 +13,7 @@ use std::time::UNIX_EPOCH;
 use proc_macro::TokenStream;
 use proc_macro2::{Delimiter, Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
-use rusma_schema::{Field, Model, Schema};
+use rusma_schema::{Expr as SchemaExpr, Field, Model, Schema};
 use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::{Expr, Lit, Token};
@@ -276,10 +276,6 @@ fn expand_operation(
     body: &Body,
 ) -> syn::Result<TokenStream2> {
     let delegate = format_ident!("{}", model_ident);
-    let where_input = body
-        .get(&["where"])
-        .map(|value| where_input_expr(schema, model, value))
-        .transpose()?;
     let include = body
         .get(&["include"])
         .map(|value| include_expr(schema, model, value))
@@ -301,6 +297,10 @@ fn expand_operation(
     }
     match op.as_str() {
         "findmany" => {
+            let where_input = body
+                .get(&["where"])
+                .map(|value| where_input_expr(schema, model, value))
+                .transpose()?;
             let mut call = quote!(#client.#delegate().find_many());
             if let Some(where_input) = &where_input {
                 call = quote!(#call.where_(#where_input));
@@ -325,6 +325,10 @@ fn expand_operation(
             Ok(quote!(#call.exec()))
         }
         "findfirst" => {
+            let where_input = body
+                .get(&["where"])
+                .map(|value| where_input_expr(schema, model, value))
+                .transpose()?;
             let mut call = quote!(#client.#delegate().find_first());
             if let Some(where_input) = &where_input {
                 call = quote!(#call.where_(#where_input));
@@ -352,6 +356,10 @@ fn expand_operation(
             Ok(quote!(#call.exec()))
         }
         "count" => {
+            let where_input = body
+                .get(&["where"])
+                .map(|value| where_input_expr(schema, model, value))
+                .transpose()?;
             let mut call = quote!(#client.#delegate().count());
             if let Some(where_input) = &where_input {
                 call = quote!(#call.where_(#where_input));
@@ -375,6 +383,10 @@ fn expand_operation(
             Ok(quote!(#call.exec()))
         }
         "deletemany" => {
+            let where_input = body
+                .get(&["where"])
+                .map(|value| where_input_expr(schema, model, value))
+                .transpose()?;
             let mut call = quote!(#client.#delegate().delete_many());
             if let Some(where_input) = &where_input {
                 call = quote!(#call.where_(#where_input));
@@ -417,6 +429,10 @@ fn expand_operation(
             Ok(quote!(#call.exec()))
         }
         "updatemany" => {
+            let where_input = body
+                .get(&["where"])
+                .map(|value| where_input_expr(schema, model, value))
+                .transpose()?;
             let mut call = quote!(#client.#delegate().update_many());
             if let Some(where_input) = &where_input {
                 call = quote!(#call.where_(#where_input));
@@ -627,6 +643,7 @@ fn projection_type(field: &Field, schema: &Schema) -> String {
         rusma_schema::Arity::Optional => format!("Option<{base}>"),
         rusma_schema::Arity::List => format!("Vec<{base}>"),
         rusma_schema::Arity::OptionalList => format!("Option<Vec<{base}>>"),
+        _ => base,
     }
 }
 
@@ -779,9 +796,8 @@ fn filter_expr(
         })));
     }
 
-    let is_string = field.ty.base == "String";
-    let string_filter = is_string
-        || matches!(value, Value::Object(entries) if entries.iter().any(|(key, _)| matches!(normalize(key).as_str(), "contains" | "startswith" | "endswith" | "mode")));
+    let is_string = field.ty.base == "String" && !is_uuid(field);
+    let string_filter = is_string;
     match value {
         Value::Object(entries) => {
             let filter_type = if string_filter {
@@ -831,6 +847,12 @@ fn filter_expr(
                         fields.push(quote!(#ident: Some(#value)));
                     }
                     "contains" | "startswith" | "endswith" => {
+                        if !is_string {
+                            return Err(syn::Error::new(
+                                Span::call_site(),
+                                format!("`{key}` is only valid on String fields"),
+                            ));
+                        }
                         let value = value_expr(schema, field, value)?;
                         let ident = match normalized.as_str() {
                             "startswith" => format_ident!("starts_with"),
@@ -840,6 +862,12 @@ fn filter_expr(
                         fields.push(quote!(#ident: Some((#value).into())));
                     }
                     "mode" => {
+                        if !is_string {
+                            return Err(syn::Error::new(
+                                Span::call_site(),
+                                format!("`{key}` is only valid on String fields"),
+                            ));
+                        }
                         let ident = match value {
                             Value::Ident(ident)
                                 if normalize(&ident.to_string()) == "insensitive" =>
@@ -956,22 +984,8 @@ fn value_expr(schema: &Schema, field: &Field, value: &Value) -> syn::Result<Toke
         };
     }
     match value {
-        Value::Str(value) => Ok(match field.ty.base.as_str() {
-            "DateTime" => {
-                let raw = value.value();
-                if let Err(error) = chrono::DateTime::parse_from_rfc3339(&raw) {
-                    return Err(syn::Error::new(
-                        value.span(),
-                        format!("invalid DateTime literal `{raw}`: {error}"),
-                    ));
-                }
-                quote!(
-                    rusma::DateTime::parse_from_rfc3339(#value)
-                        .expect("DateTime literal is validated by rusma::query!")
-                        .with_timezone(&rusma::Utc)
-                )
-            }
-            "Uuid" => {
+        Value::Str(value) => {
+            if is_uuid(field) {
                 let raw = value.value();
                 if let Err(error) = uuid::Uuid::parse_str(&raw) {
                     return Err(syn::Error::new(
@@ -979,12 +993,30 @@ fn value_expr(schema: &Schema, field: &Field, value: &Value) -> syn::Result<Toke
                         format!("invalid UUID literal `{raw}`: {error}"),
                     ));
                 }
-                quote!(rusma::Uuid::parse_str(#value).expect("UUID literal is validated by rusma::query!"))
+                return Ok(
+                    quote!(rusma::Uuid::parse_str(#value).expect("UUID literal is validated by rusma::query!")),
+                );
             }
-            "Json" => quote!(rusma::Json::String(#value.to_string())),
-            "Bytes" => quote!(#value.as_bytes().to_vec()),
-            _ => quote!(#value),
-        }),
+            Ok(match field.ty.base.as_str() {
+                "DateTime" => {
+                    let raw = value.value();
+                    if let Err(error) = chrono::DateTime::parse_from_rfc3339(&raw) {
+                        return Err(syn::Error::new(
+                            value.span(),
+                            format!("invalid DateTime literal `{raw}`: {error}"),
+                        ));
+                    }
+                    quote!(
+                        rusma::DateTime::parse_from_rfc3339(#value)
+                            .expect("DateTime literal is validated by rusma::query!")
+                            .with_timezone(&rusma::Utc)
+                    )
+                }
+                "Json" => quote!(rusma::Json::String(#value.to_string())),
+                "Bytes" => quote!(#value.as_bytes().to_vec()),
+                _ => quote!(#value),
+            })
+        }
         Value::Num(value) => Ok(quote!(#value)),
         Value::Bool(value) => Ok(quote!(#value)),
         Value::Ident(ident) => match ident.to_string().as_str() {
@@ -1119,6 +1151,153 @@ fn include_expr(schema: &Schema, model: &Model, value: &Value) -> syn::Result<To
     Ok(quote!(#include_type { #(#fields,)* }))
 }
 
+struct UniqueCriterion<'a> {
+    name: String,
+    fields: Vec<&'a Field>,
+}
+
+impl UniqueCriterion<'_> {
+    fn composite(&self) -> bool {
+        self.fields.len() > 1
+    }
+}
+
+fn unique_criteria(model: &Model) -> Vec<UniqueCriterion<'_>> {
+    let mut criteria = Vec::new();
+    for field in &model.fields {
+        if field.has_attribute("id") || field.has_attribute("unique") {
+            criteria.push(UniqueCriterion {
+                name: rust_ident(&snake_case(&field.name)),
+                fields: vec![field],
+            });
+        }
+    }
+    for attribute in &model.attributes {
+        if !matches!(attribute.name.as_str(), "id" | "unique") {
+            continue;
+        }
+        let Some(SchemaExpr::Array(items)) = attribute.fields_arg() else {
+            continue;
+        };
+        let fields: Vec<&Field> = items
+            .iter()
+            .filter_map(|item| match item {
+                SchemaExpr::Ident(name) => model.field(name),
+                _ => None,
+            })
+            .collect();
+        if fields.is_empty() {
+            continue;
+        }
+        let raw_name = attribute
+            .arg_value("name")
+            .and_then(|value| match value {
+                SchemaExpr::String(value) => Some(value.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                fields
+                    .iter()
+                    .map(|field| field.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("_")
+            });
+        let name = rust_ident(&snake_case(&raw_name));
+        if criteria.iter().any(|criterion| criterion.name == name) {
+            continue;
+        }
+        criteria.push(UniqueCriterion { name, fields });
+    }
+    criteria
+}
+
+fn find_unique_criterion<'a>(
+    criteria: &'a [UniqueCriterion<'a>],
+    key: &str,
+) -> Option<&'a UniqueCriterion<'a>> {
+    let normalized = normalize(key);
+    criteria.iter().find(|criterion| {
+        normalize(&criterion.name) == normalized
+            || (criterion.fields.len() == 1 && normalize(&criterion.fields[0].name) == normalized)
+    })
+}
+
+fn composite_value_exprs(
+    schema: &Schema,
+    criterion: &UniqueCriterion<'_>,
+    value: &Value,
+) -> syn::Result<Vec<TokenStream2>> {
+    match value {
+        Value::Array(items) => {
+            if items.len() != criterion.fields.len() {
+                return Err(syn::Error::new(
+                    Span::call_site(),
+                    format!(
+                        "composite unique `{}` expects {} values",
+                        criterion.name,
+                        criterion.fields.len()
+                    ),
+                ));
+            }
+            criterion
+                .fields
+                .iter()
+                .zip(items)
+                .map(|(field, item)| value_expr(schema, field, item))
+                .collect()
+        }
+        Value::Object(entries) => {
+            let mut values = Vec::with_capacity(criterion.fields.len());
+            for field in &criterion.fields {
+                let normalized = normalize(&field.name);
+                let Some((_, value)) = entries.iter().find(|(key, _)| normalize(key) == normalized)
+                else {
+                    return Err(syn::Error::new(
+                        Span::call_site(),
+                        format!(
+                            "composite unique `{}` is missing field `{}`",
+                            criterion.name, field.name
+                        ),
+                    ));
+                };
+                values.push(value_expr(schema, field, value)?);
+            }
+            if entries.len() != criterion.fields.len() {
+                return Err(syn::Error::new(
+                    Span::call_site(),
+                    format!(
+                        "composite unique `{}` only accepts fields {}",
+                        criterion.name,
+                        criterion
+                            .fields
+                            .iter()
+                            .map(|field| field.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ));
+            }
+            Ok(values)
+        }
+        _ => Err(syn::Error::new(
+            Span::call_site(),
+            format!(
+                "composite unique `{}` expects an array or an object",
+                criterion.name
+            ),
+        )),
+    }
+}
+
+fn unique_literal(schema: &Schema, field: &Field, value: &Value) -> syn::Result<TokenStream2> {
+    let value = value_expr(schema, field, value)?;
+    Ok(if field.ty.base == "String" && !is_uuid(field) {
+        quote!((#value).into())
+    } else {
+        value
+    })
+}
+
 fn unique_expr(schema: &Schema, model: &Model, value: &Value) -> syn::Result<TokenStream2> {
     let Value::Object(entries) = value else {
         return Err(syn::Error::new(
@@ -1127,61 +1306,74 @@ fn unique_expr(schema: &Schema, model: &Model, value: &Value) -> syn::Result<Tok
         ));
     };
     let unique_type = format_ident!("{}WhereUniqueInput", pascal_case(&model.name));
+    let criteria = unique_criteria(model);
     if entries.len() == 1 {
         let (key, value) = &entries[0];
-        let method = format_ident!("{}", rust_ident(&snake_case(key)));
-        return match value {
-            Value::Array(items) => {
-                let values = items
-                    .iter()
-                    .map(|item| {
-                        value_expr(
-                            schema,
-                            find_field(model, key).unwrap_or_else(|| &model.fields[0]),
-                            item,
-                        )
-                    })
-                    .collect::<syn::Result<Vec<_>>>()?;
-                Ok(quote!(#unique_type::#method(#(#values),*)))
-            }
-            _ => {
-                let field = find_field(model, key).ok_or_else(|| {
-                    syn::Error::new(
-                        Span::call_site(),
-                        format!("field `{key}` does not exist on `{}`", model.name),
-                    )
-                })?;
-                let value = value_expr(schema, field, value)?;
-                Ok(quote!(#unique_type::#method(#value)))
-            }
-        };
-    }
-    let mut fields = Vec::new();
-    for (key, value) in entries {
-        let field = find_field(model, key).ok_or_else(|| {
+        let criterion = find_unique_criterion(&criteria, key).ok_or_else(|| {
             syn::Error::new(
                 Span::call_site(),
-                format!("field `{key}` does not exist on `{}`", model.name),
+                format!(
+                    "`{key}` is not a unique field or compound unique on `{}`",
+                    model.name
+                ),
             )
         })?;
-        let field_name = rust_field(field);
-        match value {
-            Value::Array(items) => {
-                let values = items
-                    .iter()
-                    .map(|item| value_expr(schema, field, item))
-                    .collect::<syn::Result<Vec<_>>>()?;
-                fields.push(quote!(#field_name: Some((#(#values),*))));
+        let method = format_ident!("{}", criterion.name);
+        if criterion.composite() {
+            let values = composite_value_exprs(schema, criterion, value)?;
+            return Ok(quote!(#unique_type::#method(#(#values),*)));
+        }
+        if matches!(value, Value::Array(_)) {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                format!("unique field `{key}` expects a single value"),
+            ));
+        }
+        let field_value = value_expr(schema, criterion.fields[0], value)?;
+        return Ok(quote!(#unique_type::#method(#field_value)));
+    }
+    let mut fields = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (key, value) in entries {
+        let criterion = find_unique_criterion(&criteria, key).ok_or_else(|| {
+            syn::Error::new(
+                Span::call_site(),
+                format!(
+                    "`{key}` is not a unique field or compound unique on `{}`",
+                    model.name
+                ),
+            )
+        })?;
+        if !seen.insert(criterion.name.clone()) {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                format!("unique criterion `{key}` is provided more than once"),
+            ));
+        }
+        let field_name = format_ident!("{}", criterion.name);
+        if criterion.composite() {
+            let values = composite_value_exprs(schema, criterion, value)?;
+            let values = values
+                .into_iter()
+                .zip(&criterion.fields)
+                .map(|(value, field)| {
+                    if field.ty.base == "String" && !is_uuid(field) {
+                        quote!((#value).into())
+                    } else {
+                        value
+                    }
+                })
+                .collect::<Vec<_>>();
+            fields.push(quote!(#field_name: Some((#(#values),*))));
+        } else {
+            if matches!(value, Value::Array(_)) {
+                return Err(syn::Error::new(
+                    Span::call_site(),
+                    format!("unique field `{key}` expects a single value"),
+                ));
             }
-            _ => {
-                let value = value_expr(schema, field, value)?;
-                let value = if field.ty.base == "String" {
-                    quote!((#value).into())
-                } else {
-                    value
-                };
-                fields.push(quote!(#field_name: Some(#value)));
-            }
+            let field_value = unique_literal(schema, criterion.fields[0], value)?;
+            fields.push(quote!(#field_name: Some(#field_value)));
         }
     }
     Ok(quote!(#unique_type { #(#fields,)* ..Default::default() }))
@@ -1217,7 +1409,7 @@ fn create_expr(schema: &Schema, model: &Model, value: &Value) -> syn::Result<Tok
             quote!(None)
         } else {
             let value = value_expr(schema, field, value)?;
-            let value = if field.ty.base == "String" {
+            let value = if field.ty.base == "String" && !is_uuid(field) {
                 quote!((#value).into())
             } else {
                 value
@@ -1241,7 +1433,16 @@ fn create_expr(schema: &Schema, model: &Model, value: &Value) -> syn::Result<Tok
             ));
         }
     }
-    Ok(quote!(#create_type { #(#fields,)* ..Default::default() }))
+    let all_fields = model
+        .fields
+        .iter()
+        .filter(|field| schema.model(&field.ty.base).is_none())
+        .all(|field| provided.iter().any(|name| name == &field.name));
+    if all_fields {
+        Ok(quote!(#create_type { #(#fields),* }))
+    } else {
+        Ok(quote!(#create_type { #(#fields,)* ..Default::default() }))
+    }
 }
 
 fn update_expr(schema: &Schema, model: &Model, value: &Value) -> syn::Result<TokenStream2> {
@@ -1279,7 +1480,7 @@ fn update_expr(schema: &Schema, model: &Model, value: &Value) -> syn::Result<Tok
             continue;
         }
         let value = value_expr(schema, field, value)?;
-        let value = if field.ty.base == "String" {
+        let value = if field.ty.base == "String" && !is_uuid(field) {
             quote!((#value).into())
         } else {
             value
@@ -1433,6 +1634,17 @@ mod tests {
         assert!(value_expr(&schema, field, &bad).is_err());
         let good = Value::Str(syn::LitStr::new("2026-01-02T03:04:05Z", Span::call_site()));
         assert!(value_expr(&schema, field, &good).is_ok());
+    }
+
+    #[test]
+    fn unique_expr_reports_errors_for_empty_models_without_panicking() {
+        let schema = Arc::new(
+            rusma_schema::parse("datasource db { provider = \"sqlite\" }\nmodel Empty {\n}\n")
+                .expect("parse"),
+        );
+        let model = schema.model("Empty").expect("model");
+        let value: Value = syn::parse_str("{ id: 1 }").expect("value");
+        assert!(unique_expr(&schema, model, &value).is_err());
     }
 
     #[test]

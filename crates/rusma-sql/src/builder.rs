@@ -10,6 +10,7 @@ use crate::dialect::{Dialect, write_quoted};
 /// cannot be assigned to an integer or timestamp column. Carrying the type
 /// keeps nullable updates working on PostgreSQL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NullType {
     Bool,
     I32,
@@ -33,6 +34,7 @@ pub enum NullType {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Param {
     Null(NullType),
     Bool(bool),
@@ -328,6 +330,23 @@ impl SqlBuilder {
         self.push(")");
     }
 
+    /// `col <> ALL($1)`, used when PostgreSQL gets a long `NOT IN` list.
+    pub fn push_not_any(&mut self, column: &str, array: Param) {
+        self.begin_condition();
+        self.push_ident(column);
+        self.push(" <> ALL(");
+        self.push_param(array);
+        self.push(")");
+    }
+
+    pub fn push_not_any_qualified(&mut self, table: &str, column: &str, array: Param) {
+        self.begin_condition();
+        self.push_qualified(table, column);
+        self.push(" <> ALL(");
+        self.push_param(array);
+        self.push(")");
+    }
+
     /// Begin a new conditional clause. Adds ` AND ` between clauses.
     pub fn begin_condition(&mut self) {
         if self.has_condition {
@@ -436,6 +455,16 @@ mod tests {
         let (sql, params) = builder.finish();
         assert_eq!(sql, "\"id\" = ANY($1)");
         assert_eq!(params, vec![Param::ArrayI32(vec![1, 2, 3])]);
+    }
+
+    #[test]
+    fn not_any_uses_all_with_one_array_parameter() {
+        let array = Param::ArrayI32(vec![1, 2, 3]);
+        let mut builder = SqlBuilder::new(Dialect::Postgres);
+        builder.push_not_any("id", array.clone());
+        let (sql, params) = builder.finish();
+        assert_eq!(sql, "\"id\" <> ALL($1)");
+        assert_eq!(params, vec![array]);
     }
 
     #[test]

@@ -44,10 +44,7 @@ async fn postgres_client_options_override_sslmode() {
     let Ok(url) = std::env::var("RUSMA_TEST_PG_URL") else {
         return;
     };
-    let options = rusma::ClientOptions {
-        pg_ssl_mode: Some(rusma::PgSslMode::Disable),
-        ..Default::default()
-    };
+    let options = rusma::ClientOptions::default().with_pg_ssl_mode(Some(rusma::PgSslMode::Disable));
     let client = Client::new_with_options(&url, options)
         .await
         .expect("connect with sslmode override");
@@ -350,12 +347,21 @@ async fn postgres_long_in_lists_bind_as_arrays() {
         .expect("any list");
     assert_eq!(found.len(), 40);
 
+    let excluded = db
+        .user()
+        .find_many()
+        .filter(user::id().not_in(ids.clone()))
+        .exec()
+        .await
+        .expect("not any list");
+    assert!(excluded.is_empty());
+
     let typed = db
         .user()
         .find_many()
         .where_(UserWhereInput {
             id: Some(rusma::ScalarFilter {
-                in_: Some(ids),
+                in_: Some(ids.clone()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -364,6 +370,21 @@ async fn postgres_long_in_lists_bind_as_arrays() {
         .await
         .expect("typed any list");
     assert_eq!(typed.len(), 40);
+
+    let typed_not_in = db
+        .user()
+        .find_many()
+        .where_(UserWhereInput {
+            id: Some(rusma::ScalarFilter {
+                not_in: Some(ids),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("typed not any list");
+    assert!(typed_not_in.is_empty());
 }
 
 #[tokio::test]
@@ -406,7 +427,7 @@ async fn postgres_arrays_uuid_and_enum() {
     assert_eq!(document.tags, vec!["rust".to_string(), "orm".to_string()]);
     assert_eq!(document.scores, vec![10, 20]);
     assert_eq!(document.flags, vec![true, false]);
-    assert_eq!(document.role, pg::Role::USER);
+    assert_eq!(document.role, "USER");
 
     let found = db
         .document()
@@ -440,4 +461,186 @@ async fn postgres_arrays_uuid_and_enum() {
         .await
         .expect("update document");
     assert_eq!(updated.tags, vec!["database".to_string()]);
+}
+
+#[tokio::test]
+async fn postgres_named_multi_relations_pair_the_right_columns() {
+    let _guard = exclusive().await;
+    let Some(db) = connect().await else {
+        eprintln!("skipping: RUSMA_TEST_PG_URL is not set");
+        return;
+    };
+    for statement in [
+        "DROP TABLE IF EXISTS \"Book\"",
+        "DROP TABLE IF EXISTS \"Author\"",
+        "DROP TABLE IF EXISTS \"Employee\"",
+        "CREATE TABLE \"Author\" (\"id\" SERIAL PRIMARY KEY, \"name\" TEXT NOT NULL)",
+        "CREATE TABLE \"Book\" (\"id\" SERIAL PRIMARY KEY, \"title\" TEXT NOT NULL, \"authorId\" INTEGER NOT NULL REFERENCES \"Author\"(\"id\") ON DELETE CASCADE, \"editorId\" INTEGER NOT NULL REFERENCES \"Author\"(\"id\") ON DELETE CASCADE)",
+        "CREATE TABLE \"Employee\" (\"id\" SERIAL PRIMARY KEY, \"name\" TEXT NOT NULL, \"managerId\" INTEGER REFERENCES \"Employee\"(\"id\"), \"mentorId\" INTEGER REFERENCES \"Employee\"(\"id\"))",
+    ] {
+        db.execute_raw(statement).await.expect(statement);
+    }
+
+    let alice = db
+        .author()
+        .create(AuthorCreateInput {
+            name: "Alice".into(),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    let bob = db
+        .author()
+        .create(AuthorCreateInput {
+            name: "Bob".into(),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    db.book()
+        .create(BookCreateInput {
+            title: "Alice's book".into(),
+            author_id: alice.id,
+            editor_id: bob.id,
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+
+    let authors = db
+        .author()
+        .find_many()
+        .include(AuthorInclude {
+            authored: true,
+            edited: true,
+        })
+        .exec()
+        .await
+        .unwrap();
+    let alice_row = authors.iter().find(|author| author.id == alice.id).unwrap();
+    let bob_row = authors.iter().find(|author| author.id == bob.id).unwrap();
+    assert_eq!(alice_row.authored.as_ref().unwrap().len(), 1);
+    assert!(alice_row.edited.as_ref().unwrap().is_empty());
+    assert!(bob_row.authored.as_ref().unwrap().is_empty());
+    assert_eq!(bob_row.edited.as_ref().unwrap().len(), 1);
+
+    let some_edited = rusma::query!(db.author.find_many {
+        where: { edited: { some: { title: "Alice's book" } } },
+    })
+    .await
+    .unwrap();
+    assert_eq!(some_edited.len(), 1);
+    assert_eq!(some_edited[0].id, bob.id);
+    let none_authored = rusma::query!(db.author.find_many {
+        where: { authored: { none: { title: "Alice's book" } } },
+    })
+    .await
+    .unwrap();
+    assert_eq!(none_authored.len(), 1);
+    assert_eq!(none_authored[0].id, bob.id);
+    let every_edited = rusma::query!(db.author.find_many {
+        where: { edited: { every: { title: "Other" } } },
+    })
+    .await
+    .unwrap();
+    assert_eq!(every_edited.len(), 1);
+    assert_eq!(every_edited[0].id, alice.id);
+
+    let root = db
+        .employee()
+        .create(EmployeeCreateInput {
+            name: "Alice".into(),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    let middle = db
+        .employee()
+        .create(EmployeeCreateInput {
+            name: "Bob".into(),
+            manager_id: Some(root.id),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    db.employee()
+        .create(EmployeeCreateInput {
+            name: "Carol".into(),
+            manager_id: Some(middle.id),
+            mentor_id: Some(root.id),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    let employees = db
+        .employee()
+        .find_many()
+        .include(EmployeeInclude {
+            reports: true,
+            mentees: true,
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    let root_row = employees.iter().find(|row| row.id == root.id).unwrap();
+    let middle_row = employees.iter().find(|row| row.id == middle.id).unwrap();
+    assert_eq!(
+        root_row
+            .reports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Bob"]
+    );
+    assert_eq!(
+        root_row
+            .mentees
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Carol"]
+    );
+    assert_eq!(
+        middle_row
+            .reports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Carol"]
+    );
+    assert!(middle_row.mentees.as_ref().unwrap().is_empty());
+    let some_mentees = rusma::query!(db.employee.find_many {
+        where: { name: "Alice", mentees: { some: { name: "Carol" } } },
+    })
+    .await
+    .unwrap();
+    assert_eq!(some_mentees.len(), 1);
+    assert_eq!(some_mentees[0].id, root.id);
+    let none_reports = rusma::query!(db.employee.find_many {
+        where: { name: "Alice", reports: { none: { name: "Carol" } } },
+    })
+    .await
+    .unwrap();
+    assert_eq!(none_reports.len(), 1);
+    assert_eq!(none_reports[0].id, root.id);
+    let every_reports = rusma::query!(db.employee.find_many {
+        where: { name: "Bob", reports: { every: { name: "Carol" } } },
+    })
+    .await
+    .unwrap();
+    assert_eq!(every_reports.len(), 1);
+    assert_eq!(every_reports[0].id, middle.id);
 }

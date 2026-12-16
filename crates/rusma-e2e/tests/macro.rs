@@ -295,3 +295,116 @@ fn macro_accepts_prisma_style_filters_as_values() {
     let _ = StringFilter::contains("x");
     let _ = SortOrder::Asc;
 }
+
+#[tokio::test]
+async fn macro_uuid_columns_and_composite_unique_inputs() {
+    let db = database().await;
+    db.execute_raw(
+        r#"
+        CREATE TABLE "MacroDoc" (
+            "id" TEXT PRIMARY KEY,
+            "title" TEXT NOT NULL,
+            "name" TEXT NOT NULL,
+            "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE ("createdAt", "name"),
+            UNIQUE ("name", "title")
+        );
+        "#,
+    )
+    .await
+    .unwrap();
+
+    let id = "00000000-0000-4000-8000-000000000001";
+    let created = rusma::query!(db.macro_doc.create {
+        data: {
+            id: "00000000-0000-4000-8000-000000000001",
+            title: "T1",
+            name: "N1",
+            createdAt: "2026-01-02T03:04:05Z",
+        },
+    })
+    .await
+    .expect("create uuid row");
+    assert_eq!(created.id.to_string(), id);
+
+    let by_id = rusma::query!(db.macro_doc.find_unique {
+        where: { id: "00000000-0000-4000-8000-000000000001" },
+    })
+    .await
+    .expect("find by uuid");
+    assert_eq!(by_id.expect("row").name, "N1");
+
+    let filtered = rusma::query!(db.macro_doc.find_many {
+        where: {
+            id: { in: ["00000000-0000-4000-8000-000000000001"] },
+            title: { contains: "T" },
+            createdAt: { equals: "2026-01-02T03:04:05Z" },
+        },
+    })
+    .await
+    .expect("filter uuid");
+    assert_eq!(filtered.len(), 1);
+
+    let updated_id = rusma::query!(db.macro_doc.update {
+        where: { id: "00000000-0000-4000-8000-000000000001" },
+        data: { name: "N2" },
+    })
+    .await
+    .expect("update by uuid");
+    assert_eq!(updated_id.name, "N2");
+
+    let by_created = rusma::query!(db.macro_doc.find_unique {
+        where: {
+            createdAt_name: {
+                createdAt: "2026-01-02T03:04:05Z",
+                name: "N2",
+            },
+        },
+    })
+    .await
+    .expect("composite find_unique object");
+    assert_eq!(by_created.expect("row").title, "T1");
+
+    let by_created_array = rusma::query!(db.macro_doc.find_unique {
+        where: {
+            createdAt_name: ["2026-01-02T03:04:05Z", "N2"],
+        },
+    })
+    .await
+    .expect("composite find_unique array");
+    assert_eq!(by_created_array.expect("row").title, "T1");
+
+    let updated_title = rusma::query!(db.macro_doc.update {
+        where: {
+            name_title: { name: "N2", title: "T1" },
+        },
+        data: { title: "T2" },
+    })
+    .await
+    .expect("update by composite unique");
+    assert_eq!(updated_title.title, "T2");
+
+    let upserted = rusma::query!(db.macro_doc.upsert {
+        where: {
+            name_title: { name: "N2", title: "T2" },
+        },
+        create: {
+            id: "00000000-0000-4000-8000-000000000002",
+            title: "T2",
+            name: "N2",
+        },
+        update: { title: "T3" },
+    })
+    .await
+    .expect("upsert by composite unique");
+    assert_eq!(upserted.title, "T3");
+
+    rusma::query!(db.macro_doc.delete {
+        where: {
+            createdAt_name: { createdAt: "2026-01-02T03:04:05Z", name: "N2" },
+        },
+    })
+    .await
+    .expect("delete by composite unique");
+    assert_eq!(db.macro_doc().count().exec().await.unwrap(), 0);
+}

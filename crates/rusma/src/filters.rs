@@ -6,6 +6,7 @@ use crate::client::IntoParam;
 use crate::error::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QueryMode {
     Default,
     Insensitive,
@@ -82,11 +83,11 @@ impl<T: IntoParam + Clone> ScalarFilter<T> {
             any = true;
         }
         if let Some(values) = &self.in_ {
-            push_in(builder, column, values, false);
+            push_in(builder, column, values, false)?;
             any = true;
         }
         if let Some(values) = &self.not_in {
-            push_in(builder, column, values, true);
+            push_in(builder, column, values, true)?;
             any = true;
         }
         if let Some(value) = &self.lt {
@@ -122,7 +123,7 @@ fn push_cmp(builder: &mut SqlBuilder, column: &str, operator: &str, param: Param
     builder.push_param(param);
 }
 
-/// Keep `IN` lists below the database bind-parameter ceiling.
+/// Group large literal lists so each boolean term stays moderately sized.
 const IN_CHUNK: usize = 1_000;
 /// Above this size, PostgreSQL gets one array parameter instead of many.
 const ANY_THRESHOLD: usize = 32;
@@ -132,22 +133,33 @@ fn push_in<T: IntoParam + Clone>(
     column: &str,
     values: &[T],
     negate: bool,
-) {
-    if !negate && values.len() >= ANY_THRESHOLD && builder.dialect() == Dialect::Postgres {
+) -> Result<(), Error> {
+    if values.len() >= ANY_THRESHOLD && builder.dialect() == Dialect::Postgres {
         let params: Vec<Param> = values
             .iter()
             .map(|value| value.clone().into_param())
             .collect();
         if let Some(array) = rusma_sql::into_array_param(params) {
-            builder.push_any(column, array);
-            return;
+            if negate {
+                builder.push_not_any(column, array);
+            } else {
+                builder.push_any(column, array);
+            }
+            return Ok(());
         }
+    }
+    if builder.dialect() == Dialect::Sqlite && values.len() > crate::SQLITE_IN_LIMIT {
+        return Err(Error::InvalidQuery(format!(
+            "SQLite IN/NOT IN list has {} values; the limit is {}",
+            values.len(),
+            crate::SQLITE_IN_LIMIT
+        )));
     }
     builder.begin_condition();
     if values.is_empty() {
         // Prisma semantics: `in: []` matches nothing, `notIn: []` matches all.
         builder.push(if negate { "1 = 1" } else { "1 = 0" });
-        return;
+        return Ok(());
     }
     if values.len() > IN_CHUNK {
         builder.push("(");
@@ -166,7 +178,7 @@ fn push_in<T: IntoParam + Clone>(
             builder.push(")");
         }
         builder.push(")");
-        return;
+        return Ok(());
     }
     builder.push_ident(column);
     builder.push(if negate { " NOT IN (" } else { " IN (" });
@@ -177,6 +189,7 @@ fn push_in<T: IntoParam + Clone>(
         builder.push_param(value.clone().into_param());
     }
     builder.push(")");
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -279,11 +292,11 @@ impl StringFilter {
             any = true;
         }
         if let Some(values) = &self.in_ {
-            push_in(builder, column, values, false);
+            push_in(builder, column, values, false)?;
             any = true;
         }
         if let Some(values) = &self.not_in {
-            push_in(builder, column, values, true);
+            push_in(builder, column, values, true)?;
             any = true;
         }
         if let Some(value) = &self.lt {
@@ -397,6 +410,31 @@ mod tests {
         let (sql, params) = builder.finish();
         assert_eq!(sql, "\"title\" LIKE $1 ESCAPE '\\'");
         assert_eq!(params, vec![Param::Text("%50\\% off%".into())]);
+    }
+
+    #[test]
+    fn postgres_not_in_uses_all_array_binding() {
+        let mut builder = SqlBuilder::new(Dialect::Postgres);
+        let filter = ScalarFilter::<i32> {
+            not_in: Some((0..40).collect()),
+            ..Default::default()
+        };
+        filter.push(&mut builder, "id").unwrap();
+        let (sql, params) = builder.finish();
+        assert_eq!(sql, "\"id\" <> ALL($1)");
+        assert_eq!(params, vec![Param::ArrayI32((0..40).collect())]);
+    }
+
+    #[test]
+    fn sqlite_in_limit_is_reported_before_sql() {
+        let mut builder = SqlBuilder::new(Dialect::Sqlite);
+        let filter = ScalarFilter::<i32> {
+            in_: Some((0..=crate::SQLITE_IN_LIMIT as i32).collect()),
+            ..Default::default()
+        };
+        let error = filter.push(&mut builder, "id").unwrap_err();
+        assert!(matches!(error, Error::InvalidQuery(_)), "{error:?}");
+        assert!(builder.sql().is_empty());
     }
 
     #[test]

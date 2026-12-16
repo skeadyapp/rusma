@@ -48,6 +48,7 @@ pub struct Client {
 /// database is remote: `Require` encrypts the connection but does not check
 /// the certificate or host name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PgSslMode {
     Disable,
     Allow,
@@ -107,6 +108,7 @@ impl FromStr for PgSslMode {
 /// corrupt the database on power loss or an OS crash; use it only for
 /// disposable data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum SqliteSynchronous {
     #[default]
     Full,
@@ -116,7 +118,12 @@ pub enum SqliteSynchronous {
 
 /// Pool tuning. The defaults keep the per-query round trip low and still
 /// replace connections that died while idle.
+///
+/// The struct is non-exhaustive; build it from [`ClientOptions::default`] or
+/// [`ClientOptions::new`] and the `with_*` methods so new settings can be
+/// added in a minor release.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ClientOptions {
     pub max_connections: u32,
     pub acquire_timeout: Duration,
@@ -140,6 +147,47 @@ impl Default for ClientOptions {
             pg_ssl_mode: None,
             pg_ssl_root_cert: None,
         }
+    }
+}
+
+impl ClientOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_max_connections(mut self, value: u32) -> Self {
+        self.max_connections = value;
+        self
+    }
+
+    pub fn with_acquire_timeout(mut self, value: Duration) -> Self {
+        self.acquire_timeout = value;
+        self
+    }
+
+    pub fn with_test_before_acquire(mut self, value: bool) -> Self {
+        self.test_before_acquire = value;
+        self
+    }
+
+    pub fn with_idle_ping_after(mut self, value: Duration) -> Self {
+        self.idle_ping_after = value;
+        self
+    }
+
+    pub fn with_sqlite_synchronous(mut self, value: SqliteSynchronous) -> Self {
+        self.sqlite_synchronous = value;
+        self
+    }
+
+    pub fn with_pg_ssl_mode(mut self, value: Option<PgSslMode>) -> Self {
+        self.pg_ssl_mode = value;
+        self
+    }
+
+    pub fn with_pg_ssl_root_cert(mut self, value: Option<PathBuf>) -> Self {
+        self.pg_ssl_root_cert = value;
+        self
     }
 }
 
@@ -874,6 +922,7 @@ fn bind_postgres_params<'q>(
             Param::ArrayDateTime(value) => query.bind(value),
             Param::ArrayDecimal(value) => query.bind(value),
             Param::ArrayJson(value) => query.bind(value),
+            _ => query.bind(Option::<String>::None),
         };
     }
     query
@@ -903,6 +952,7 @@ fn bind_postgres_null<'q>(
         NullType::ArrayDateTime => query.bind(Option::<Vec<DateTime<Utc>>>::None),
         NullType::ArrayDecimal => query.bind(Option::<Vec<Decimal>>::None),
         NullType::ArrayJson => query.bind(Option::<Vec<Value>>::None),
+        _ => query.bind(Option::<String>::None),
     }
 }
 
@@ -946,17 +996,23 @@ fn bind_sqlite_params<'q>(
             | Param::ArrayDateTime(_)
             | Param::ArrayDecimal(_)
             | Param::ArrayJson(_) => query.bind(Option::<String>::None),
+            _ => query.bind(Option::<String>::None),
         };
     }
     query
 }
 
 fn is_sqlite_url(url: &str) -> bool {
-    url.starts_with("sqlite:")
-        || url == ":memory:"
-        || url.ends_with(".db")
-        || url.ends_with(".sqlite")
-        || url.ends_with(".sqlite3")
+    if url.starts_with("sqlite:") || url == ":memory:" {
+        return true;
+    }
+    if let Some((scheme, _)) = url.split_once("://") {
+        return scheme.eq_ignore_ascii_case("sqlite");
+    }
+    if url.contains(':') {
+        return false;
+    }
+    url.ends_with(".db") || url.ends_with(".sqlite") || url.ends_with(".sqlite3")
 }
 
 fn is_memory_sqlite(url: &str) -> bool {

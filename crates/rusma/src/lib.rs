@@ -1,5 +1,9 @@
 //! Rusma runtime. See `AGENTS.md` for the design.
 
+/// The runtime crate version, paired with `RUSMA_GENERATED_VERSION` in
+/// generated files.
+pub const RUSMA_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod client;
 pub mod error;
 pub mod filters;
@@ -38,6 +42,11 @@ pub use uuid::Uuid;
 pub type Json = serde_json::Value;
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// SQLite binds one parameter per `IN` value. Lists above this size are
+/// rejected with [`Error::InvalidQuery`] before the database sees them, leaving
+/// headroom below SQLite's default 32,766-variable ceiling for other binds.
+pub(crate) const SQLITE_IN_LIMIT: usize = 30_000;
 
 pub mod prelude {
     pub use crate::client::{Client, IntoParam};

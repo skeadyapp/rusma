@@ -17,6 +17,17 @@ async fn database() -> Client {
             UNIQUE ("a", "b"),
             UNIQUE ("a", "b", "c")
         );
+        CREATE TABLE "SingleUnique" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "code" TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE "NamedUnique" (
+            "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+            "code" TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE "SingleBlockId" (
+            "id" INTEGER PRIMARY KEY
+        );
         "#,
     )
     .await
@@ -40,6 +51,104 @@ fn assert_unique(error: rusma::Error) {
         matches!(error, rusma::Error::UniqueConstraint { .. }),
         "expected UniqueConstraint, got {error:?}"
     );
+}
+
+#[tokio::test]
+async fn single_field_block_unique_and_id_work_in_where_unique_inputs() {
+    let db = database().await;
+    let single = db
+        .single_unique()
+        .create(SingleUniqueCreateInput {
+            code: "single".into(),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    let found = db
+        .single_unique()
+        .find_unique(SingleUniqueWhereUniqueInput::code("single"))
+        .exec()
+        .await
+        .unwrap()
+        .expect("single @@unique row");
+    assert_eq!(found.id, single.id);
+    let upserted = db
+        .single_unique()
+        .upsert(
+            SingleUniqueWhereUniqueInput::code("single"),
+            SingleUniqueCreateInput {
+                code: "single".into(),
+                ..Default::default()
+            },
+            SingleUniqueUpdateInput {
+                code: Some("single".into()),
+                ..Default::default()
+            },
+        )
+        .exec()
+        .await
+        .unwrap();
+    assert_eq!(upserted.code, "single");
+
+    db.named_unique()
+        .create(NamedUniqueCreateInput {
+            code: "named".into(),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+    let found = db
+        .named_unique()
+        .find_unique(NamedUniqueWhereUniqueInput::by_code("named"))
+        .exec()
+        .await
+        .unwrap()
+        .expect("named @@unique row");
+    assert_eq!(found.code, "named");
+    let upserted = db
+        .named_unique()
+        .upsert(
+            NamedUniqueWhereUniqueInput::by_code("named"),
+            NamedUniqueCreateInput {
+                code: "named".into(),
+                ..Default::default()
+            },
+            NamedUniqueUpdateInput {
+                code: Some("named".into()),
+                ..Default::default()
+            },
+        )
+        .exec()
+        .await
+        .unwrap();
+    assert_eq!(upserted.code, "named");
+
+    db.single_block_id()
+        .create(SingleBlockIdCreateInput { id: 7 })
+        .exec()
+        .await
+        .unwrap();
+    let found = db
+        .single_block_id()
+        .find_unique(SingleBlockIdWhereUniqueInput::id(7))
+        .exec()
+        .await
+        .unwrap()
+        .expect("@@id([id]) row");
+    assert_eq!(found.id, 7);
+    let upserted = db
+        .single_block_id()
+        .upsert(
+            SingleBlockIdWhereUniqueInput::id(7),
+            SingleBlockIdCreateInput { id: 7 },
+            SingleBlockIdUpdateInput { id: Some(7) },
+        )
+        .exec()
+        .await
+        .unwrap();
+    assert_eq!(upserted.id, 7);
 }
 
 #[tokio::test]

@@ -1,4 +1,8 @@
 //! Model traits and the query builders generated delegates return.
+//!
+//! Generated code committed to user repositories implements these traits. In
+//! the 1.x line new items are limited to methods with default implementations;
+//! required methods, associated types, and associated consts do not change.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -50,6 +54,7 @@ pub trait UpdateInput: Send + Sync {
 pub trait Include: Default + Send + Sync {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SortOrder {
     Asc,
     Desc,
@@ -712,6 +717,7 @@ fn chunk_size(dialect: Dialect, columns: usize) -> usize {
     let max_params = match dialect {
         Dialect::Postgres => 60_000,
         Dialect::Sqlite => 30_000,
+        _ => 30_000,
     };
     (max_params / columns.max(1)).clamp(1, 1_000)
 }

@@ -313,6 +313,7 @@ impl<M> Order<M> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RelationKind {
     Some,
     Every,
@@ -476,15 +477,25 @@ impl ConditionKind {
                     builder.push(if negate { "1 = 1" } else { "1 = 0" });
                     return Ok(true);
                 }
-                if !negate
-                    && values.len() >= 32
+                if values.len() >= 32
                     && builder.dialect() == Dialect::Postgres
                     && rusma_sql::array_ready(&values)
                 {
                     let array =
                         rusma_sql::into_array_param(values).expect("checked by array_ready");
-                    builder.push_any_qualified(table, column, array);
+                    if negate {
+                        builder.push_not_any_qualified(table, column, array);
+                    } else {
+                        builder.push_any_qualified(table, column, array);
+                    }
                     return Ok(true);
+                }
+                if builder.dialect() == Dialect::Sqlite && values.len() > crate::SQLITE_IN_LIMIT {
+                    return Err(Error::InvalidQuery(format!(
+                        "SQLite IN/NOT IN list has {} values; the limit is {}",
+                        values.len(),
+                        crate::SQLITE_IN_LIMIT
+                    )));
                 }
                 builder.begin_condition();
                 if values.len() > 1_000 {
@@ -749,6 +760,20 @@ mod tests {
         assert!(sql.contains(" AND "));
         assert!(sql.contains(" OR "));
         assert!(sql.starts_with('('));
+    }
+
+    #[test]
+    fn not_in_uses_all_on_postgres_and_rejects_oversized_sqlite_lists() {
+        let condition = IntColumn::<User>::new("User", "id").not_in(0..40);
+        let mut builder = SqlBuilder::new(Dialect::Postgres);
+        condition.push(&mut builder).unwrap();
+        assert_eq!(builder.sql(), "\"User\".\"id\" <> ALL($1)");
+        assert_eq!(builder.params(), &[Param::ArrayI32((0..40).collect())]);
+
+        let oversized = IntColumn::<User>::new("User", "id").in_(0..=crate::SQLITE_IN_LIMIT as i32);
+        let mut builder = SqlBuilder::new(Dialect::Sqlite);
+        let error = oversized.push(&mut builder).unwrap_err();
+        assert!(matches!(error, Error::InvalidQuery(_)), "{error:?}");
     }
 
     #[test]
