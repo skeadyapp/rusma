@@ -2332,6 +2332,30 @@ model Pair {
     }
 
     #[test]
+    fn create_input_default_placeholders_are_documented_and_stable() {
+        let source = r#"
+datasource db { provider = "postgresql" }
+model Dummy {
+  id    String   @id
+  name  String
+  count Int
+  when  DateTime
+  uid   String   @db.Uuid
+}
+"#;
+        let files = generate(&schema(source), &Options::new()).unwrap();
+        let inputs = files
+            .iter()
+            .find(|(name, _)| name == "inputs.rs")
+            .map(|(_, content)| content)
+            .unwrap();
+        assert!(inputs.contains("name: String::new()"), "{inputs}");
+        assert!(inputs.contains("count: 0"), "{inputs}");
+        assert!(inputs.contains("when: rusma::Utc::now()"), "{inputs}");
+        assert!(inputs.contains("uid: rusma::Uuid::nil()"), "{inputs}");
+    }
+
+    #[test]
     fn generated_code_marks_the_generator_version() {
         let source = "datasource db { provider = \"sqlite\" }\nmodel User { id Int @id }\n";
         let files = generate(&schema(source), &Options::new()).unwrap();

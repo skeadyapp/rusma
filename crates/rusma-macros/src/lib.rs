@@ -108,15 +108,10 @@ fn load_schema() -> syn::Result<(Arc<Schema>, PathBuf)> {
         .map_err(|_| syn::Error::new(Span::call_site(), "CARGO_MANIFEST_DIR is not set"))?;
     let root = PathBuf::from(manifest);
     let mut path = root.join("prisma/schema.prisma");
-    if let Ok(text) = fs::read_to_string(root.join("rusma.toml")) {
-        for line in text.lines() {
-            let line = line.trim();
-            if let Some((key, value)) = line.split_once('=')
-                && key.trim() == "schema"
-            {
-                path = root.join(value.trim().trim_matches('"'));
-            }
-        }
+    if let Ok(text) = fs::read_to_string(root.join("rusma.toml"))
+        && let Some(configured) = toml_schema_path(&root, &text)
+    {
+        path = configured;
     }
     if let Ok(value) = std::env::var("RUSMA_SCHEMA") {
         path = root.join(value);
@@ -153,6 +148,29 @@ fn load_schema() -> syn::Result<(Arc<Schema>, PathBuf)> {
         cache.insert(key, schema.clone());
     }
     Ok((schema, path))
+}
+
+fn toml_schema_path(root: &std::path::Path, text: &str) -> Option<PathBuf> {
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        if !section.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "schema"
+        {
+            return Some(root.join(value.trim().trim_matches('"')));
+        }
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -1634,6 +1652,22 @@ mod tests {
         assert!(value_expr(&schema, field, &bad).is_err());
         let good = Value::Str(syn::LitStr::new("2026-01-02T03:04:05Z", Span::call_site()));
         assert!(value_expr(&schema, field, &good).is_ok());
+    }
+
+    #[test]
+    fn schema_path_ignores_section_keys() {
+        let root = std::path::Path::new("/project");
+        assert_eq!(
+            toml_schema_path(
+                root,
+                "schema = \"prisma/a.prisma\"\n[generate]\nschema = \"b.prisma\"\n"
+            ),
+            Some(root.join("prisma/a.prisma"))
+        );
+        assert_eq!(
+            toml_schema_path(root, "[generate]\nschema = \"b.prisma\"\n"),
+            None
+        );
     }
 
     #[test]

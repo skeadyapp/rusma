@@ -129,10 +129,12 @@ Not supported yet:
 - `Error::Database` wraps `sqlx::Error`; unique, foreign-key, and not-null variants keep the original sqlx error as `source()`. This pins sqlx 0.9 for the 1.x line; a sqlx major upgrade is a breaking change.
 - `ClientOptions` is `#[non_exhaustive]`. Build it from `ClientOptions::default()` or `new()` with `with_*` methods. `rusma_codegen::Options` follows the same pattern.
 - `ScalarFilter`, `StringFilter`, and `ListRelationFilter` keep their public fields fixed for 1.x; generated code constructs them with struct literals and `..Default::default()`.
+- Generated `*CreateInput` structs keep their `Default` implementation for 1.x struct-update syntax. Fields that Prisma marks as required without a default are filled with documented placeholders by `Default`: empty strings or byte vectors, zero numbers, `false`, `Utc::now()`, `Json::Null`, and `Uuid::nil()`. `query!` rejects omitted required fields at compile time; direct callers must set required fields explicitly.
 - Public traits implemented by generated code (`WhereInput`, `WhereUnique`, `OrderBy`, `CreateInput`, `UpdateInput`, `Include`, `Model`, `IntoParam`, `FromColumn`, `FromRusmaRow`) only gain new methods with default implementations during 1.x. Required methods, associated types, and associated consts are not added in a minor release.
 - Generated files contain `RUSMA_GENERATED_VERSION`; the runtime exports `RUSMA_VERSION`. Regenerate with the matching minor version when upgrading the runtime.
 - `Row` wraps sqlx row types. Rusma re-exports `chrono` 0.4, `uuid` 1, `serde_json` 1, `rust_decimal` 1, and `sqlx` 0.9 types; upgrading any of those majors is treated as a breaking change.
 - `rusma-schema` AST and DDL structs are build-time APIs used by the CLI and code generator. Their public fields and enum variants are unstable and may change in a minor release.
+- Model fields named `and`, `or`, or `not` are rejected by code generation because generated `WhereInput` structs reserve those names for boolean filter groups. Rename the field or map it to a different Prisma field name.
 
 ## CLI contract
 

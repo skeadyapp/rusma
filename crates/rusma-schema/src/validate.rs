@@ -844,6 +844,30 @@ fn check_named_relations(schema: &Schema, diags: &mut Vec<Diagnostic>) {
     }
 
     for ((left, right), sides) in groups {
+        let mut inverse_names: HashMap<(&str, Option<&str>), &str> = HashMap::new();
+        for side in &sides {
+            if side.owning {
+                continue;
+            }
+            if let Some(previous) =
+                inverse_names.insert((side.model.as_str(), side.name.as_deref()), &side.field)
+            {
+                let relation_name = side
+                    .name
+                    .as_deref()
+                    .map(|name| format!("name `{name}`"))
+                    .unwrap_or_else(|| "an unnamed relation".to_string());
+                push(
+                    diags,
+                    "RUS0142",
+                    format!(
+                        "relation `{}.{}` has {relation_name}, already used by inverse field `{}.{previous}` between `{left}` and `{right}`",
+                        side.model, side.field, side.model
+                    ),
+                    side.span,
+                );
+            }
+        }
         let owning_count = sides.iter().filter(|side| side.owning).count();
         if owning_count <= 1 {
             continue;

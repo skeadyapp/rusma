@@ -298,6 +298,18 @@ async fn database_defaults_are_applied() {
 }
 
 #[test]
+fn create_input_default_uses_documented_required_placeholders() {
+    let user = UserCreateInput::default();
+    assert_eq!(user.email, "");
+    assert!(user.id.is_none());
+    let post = PostCreateInput::default();
+    assert_eq!(post.title, "");
+    assert_eq!(post.author_id, 0);
+    let block = SingleBlockIdCreateInput::default();
+    assert_eq!(block.id, 0);
+}
+
+#[test]
 fn generated_and_runtime_versions_match() {
     assert_eq!(
         rusma_e2e::generated::RUSMA_GENERATED_VERSION,

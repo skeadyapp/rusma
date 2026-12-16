@@ -181,6 +181,27 @@ model Post {
             .any(|diagnostic| diagnostic.code == "RUS0142"),
         "{diagnostics:?}"
     );
+
+    let duplicate_inverse = r#"
+datasource db { provider = "postgresql" }
+model User {
+  id      Int    @id
+  first   Post[] @relation("Author")
+  second  Post[] @relation("Author")
+}
+model Post {
+  id       Int  @id
+  authorId Int
+  author   User @relation("Author", fields: [authorId], references: [id])
+}
+"#;
+    let diagnostics = parse_and_validate(duplicate_inverse).expect_err("duplicate inverse names");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "RUS0142"),
+        "{diagnostics:?}"
+    );
 }
 
 #[test]
