@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 description = "Rust code generation for Rusma"
+readme = "../../README.md"
+keywords = ["codegen", "prisma", "orm", "rust"]
+categories = ["development-tools", "database"]
 
 [dependencies]
 rusma-schema.workspace = true

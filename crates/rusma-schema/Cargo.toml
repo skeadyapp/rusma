@@ -5,5 +5,8 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 description = "Prisma schema parser, formatter and validator for Rusma"
+readme = "../../README.md"
+keywords = ["prisma", "schema", "parser", "formatter"]
+categories = ["parser-implementations", "development-tools"]
 
 [dependencies]

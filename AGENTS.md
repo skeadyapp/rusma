@@ -43,7 +43,7 @@ Already in-tree:
 
 Keep dependencies that carry real value: `sqlx`, `chrono`, `uuid`, `serde_json`, `rust_decimal`, and `tokio` (async mutex and tests).
 
-`rusma-macros` is the one exception: `syn`, `quote`, and `proc-macro2` are needed to parse Prisma-shaped syntax at compile time. The macro is behind the default `macros` feature, so `rusma` with `default-features = false` does not compile it.
+`rusma-macros` is the one exception: `syn`, `quote`, and `proc-macro2` are needed to parse Prisma-shaped syntax at compile time. The macro is behind the default `macros` feature, and PostgreSQL TLS is behind the default `tls` feature, so `rusma` with `default-features = false` compiles neither.
 
 ## Goals
 
@@ -283,7 +283,8 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - `generate` validates first and writes all files only after code generation succeeds. Files are staged as `.tmp` and renamed into place.
 - `check` runs syntax, semantics, and formatting. Exit code 3 for schema errors, 1 for formatting.
 - Database commands take `--database-url` or use `DATABASE_URL`.
-- Pool settings come from `[database]` in `rusma.toml`: `max_connections`, `acquire_timeout_secs`, and `test_before_acquire`.
+- Pool settings come from `[database]` in `rusma.toml`: `max_connections`, `acquire_timeout_secs`, `test_before_acquire`, and for SQLite `sqlite_synchronous` (`full`, `normal`, `off`).
+- PostgreSQL connections use TLS when the server asks for it (default `tls` feature, rustls with bundled roots).
 - Destructive commands require `--yes`.
 
 ## Migrations
@@ -304,6 +305,9 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - Foreign keys become relation fields, including back-relations; nullable foreign keys produce optional relation fields.
 - Tables without a primary or unique key get `@@unique` over all columns so the schema validates.
 - PostgreSQL enum types are imported as `String`.
+- Indexes are imported: a non-unique index becomes `@@index`, a standalone unique index becomes `@@unique`, and a non-default name is kept with `map:`. Indexes that only back a primary key or unique constraint are not duplicated.
+- PostgreSQL array columns keep their element type (`String[]`, `Int[]`, and `String[] @db.Uuid` for UUID arrays).
+- Partial and expression indexes cannot be expressed in a Prisma schema; `db pull` skips them.
 
 ## Security
 

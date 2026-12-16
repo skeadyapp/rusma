@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 description = "Dialect handling and SQL building for Rusma"
+readme = "../../README.md"
+keywords = ["sql", "query-builder", "postgresql", "sqlite"]
+categories = ["database"]
 
 [dependencies]
 chrono.workspace = true

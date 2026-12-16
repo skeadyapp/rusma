@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 description = "Prisma-like query macro for Rusma"
+readme = "../../README.md"
+keywords = ["macro", "prisma", "query", "orm"]
+categories = ["database", "development-tools"]
 
 [lib]
 proc-macro = true

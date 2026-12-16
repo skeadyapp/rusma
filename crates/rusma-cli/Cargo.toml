@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 description = "Command line interface for Rusma"
+readme = "../../README.md"
+keywords = ["cli", "prisma", "orm", "migration"]
+categories = ["command-line-utilities", "database", "development-tools"]
 
 [[bin]]
 name = "rusma"
