@@ -683,12 +683,13 @@ fn gen_load_includes(out: &mut String, model: &Model, schema: &Schema) -> Result
         for (index, plan) in relations.iter().enumerate() {
             gen_include_inputs(out, plan, index);
         }
+        let provider = schema.provider().unwrap_or(Provider::Sqlite);
+        let max_params = match provider {
+            Provider::Postgresql => 60_000,
+            Provider::Sqlite => 30_000,
+        };
         for (chunk_index, chunk) in relations.chunks(4).enumerate() {
-            let max_params = match schema.provider().unwrap_or(Provider::Sqlite) {
-                Provider::Postgresql => 60_000,
-                Provider::Sqlite => 30_000,
-            };
-            gen_include_chunk(out, chunk, chunk_index * 4, max_params)?;
+            gen_include_chunk(out, chunk, chunk_index * 4, max_params, provider)?;
         }
         out.push_str("            Ok(())\n");
     }
@@ -795,12 +796,13 @@ fn gen_include_chunk(
     chunk: &[RelationPlan],
     base: usize,
     max_params: usize,
+    provider: Provider,
 ) -> Result<(), String> {
     if chunk.len() == 1 {
         let plan = &chunk[0];
         let index = base;
         let _ = writeln!(out, "            let related_{index} = async move {{");
-        gen_include_fetch(out, plan, index, max_params);
+        gen_include_fetch(out, plan, index, max_params, provider);
         let _ = writeln!(out, "            }}.await?;");
     } else {
         let futures = chunk
@@ -810,7 +812,7 @@ fn gen_include_chunk(
                 let index = base + offset;
                 let mut buffer = String::new();
                 let _ = writeln!(&mut buffer, "                async move {{");
-                gen_include_fetch(&mut buffer, plan, index, max_params);
+                gen_include_fetch(&mut buffer, plan, index, max_params, provider);
                 buffer.push_str("                }");
                 buffer
             })
@@ -839,30 +841,61 @@ fn gen_include_chunk(
 }
 
 /// Write the body of the async block that fetches one included relation.
-fn gen_include_fetch(out: &mut String, plan: &RelationPlan, index: usize, max_params: usize) {
+fn gen_include_fetch(
+    out: &mut String,
+    plan: &RelationPlan,
+    index: usize,
+    max_params: usize,
+    provider: Provider,
+) {
     let target_where = &plan.target_where;
     if plan.keys.len() == 1 {
         let key = &plan.keys[0];
-        let filter = if key.filter_type == "rusma::StringFilter" {
-            format!("rusma::StringFilter {{ in_: Some(ids_{index}), ..Default::default() }}")
+        let path = if key.filter_type.contains('<') {
+            key.filter_type.replacen('<', "::<", 1)
         } else {
-            let path = if key.filter_type.contains('<') {
-                key.filter_type.replacen('<', "::<", 1)
-            } else {
-                key.filter_type.clone()
-            };
-            format!("{path} {{ in_: Some(ids_{index}), ..Default::default() }}")
+            key.filter_type.clone()
         };
+        let filter =
+            |values: &str| format!("{path} {{ in_: Some({values}), ..Default::default() }}");
         let _ = writeln!(
             out,
             "                if !include_{index} || ids_{index}.is_empty() {{ return Ok::<Vec<{}>, rusma::Error>(Vec::new()); }}",
             plan.target_name
         );
-        let _ = writeln!(
-            out,
-            "                db_{index}.{}().find_many().where_({target_where} {{ {}: Some({filter}), ..Default::default() }}).exec().await",
-            plan.target_delegate, key.target_field
-        );
+        if provider == Provider::Sqlite {
+            // SQLite binds one parameter per IN value and caps the count, so
+            // parents arrive in several queries instead of one oversized list.
+            let chunk = max_params.clamp(1, 500);
+            let filter = filter("chunk.to_vec()");
+            let _ = writeln!(
+                out,
+                "                let mut related: Vec<{}> = Vec::new();",
+                plan.target_name
+            );
+            let _ = writeln!(
+                out,
+                "                for chunk in ids_{index}.chunks({chunk}) {{"
+            );
+            let _ = writeln!(
+                out,
+                "                    related.extend(db_{index}.{}().find_many().where_({target_where} {{ {}: Some({filter}), ..Default::default() }}).exec().await?);",
+                plan.target_delegate, key.target_field
+            );
+            let _ = writeln!(out, "                }}");
+            let _ = writeln!(
+                out,
+                "                Ok::<Vec<{}>, rusma::Error>(related)",
+                plan.target_name
+            );
+        } else {
+            let filter = filter(&format!("ids_{index}"));
+            let _ = writeln!(
+                out,
+                "                db_{index}.{}().find_many().where_({target_where} {{ {}: Some({filter}), ..Default::default() }}).exec().await",
+                plan.target_delegate, key.target_field
+            );
+        }
     } else {
         let _ = writeln!(
             out,

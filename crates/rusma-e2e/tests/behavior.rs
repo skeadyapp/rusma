@@ -349,6 +349,48 @@ async fn include_without_children_returns_empty_collections() {
 }
 
 #[tokio::test]
+async fn single_key_include_chunks_large_parent_sets_on_sqlite() {
+    const PARENTS: usize = 33_000;
+    let db = database().await;
+    let users: Vec<UserCreateInput> = (0..PARENTS)
+        .map(|index| user(&format!("bulk{index}@example.com"), None))
+        .collect();
+    db.user().create_many(users).exec().await.unwrap();
+    db.post()
+        .create(PostCreateInput {
+            title: "last".into(),
+            author_id: PARENTS as i32,
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .unwrap();
+
+    let users = db
+        .user()
+        .find_many()
+        .include(UserInclude::posts())
+        .exec()
+        .await
+        .expect("include must not exceed SQLite's bind-parameter limit");
+    assert_eq!(users.len(), PARENTS);
+    let linked = users
+        .iter()
+        .find(|user| user.id == PARENTS as i32)
+        .expect("last user");
+    let posts = linked.posts.as_ref().expect("posts included");
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].title, "last");
+    assert_eq!(
+        users
+            .iter()
+            .filter(|user| user.posts.as_ref().is_some_and(|posts| !posts.is_empty()))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn raw_queries_return_none_and_affected_rows() {
     let db = database().await;
     db.user()
