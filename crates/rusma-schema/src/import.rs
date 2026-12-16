@@ -173,7 +173,10 @@ fn parse_create_index(
     let mut unsupported = false;
     while let Some(token) = tokens.get(position) {
         match token {
-            Tok::Sym('(') => depth += 1,
+            Tok::Sym('(') => {
+                unsupported = true;
+                depth += 1;
+            }
             Tok::Sym(')') if depth == 0 => {
                 position += 1;
                 break;
@@ -201,11 +204,9 @@ fn parse_create_index(
                     });
                 }
             }
-            _ => {
-                if depth == 0 {
-                    unsupported = true;
-                }
-            }
+            // Operators and nested parentheses only appear in expressions,
+            // which Prisma indexes cannot express.
+            _ => unsupported = true,
         }
         position += 1;
     }
@@ -612,14 +613,31 @@ fn format_default(tokens: &[Tok]) -> String {
                 }
                 out.push_str(value);
             }
-            Tok::Sym('(') => out.push('('),
-            Tok::Sym(')') => out.push(')'),
-            Tok::Sym(',') => out.push(','),
-            Tok::Sym(':') => out.push(':'),
+            Tok::Sym(ch) => out.push(*ch),
             _ => {}
         }
     }
     out
+}
+
+fn push_char_utf8(value: &mut Vec<u8>, ch: char) {
+    let mut buffer = [0u8; 4];
+    value.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+}
+
+fn read_hex_escape(chars: &[char], start: usize, digits: usize) -> Result<u32, String> {
+    let mut value = 0u32;
+    for offset in 0..digits {
+        let ch = chars
+            .get(start + offset)
+            .copied()
+            .ok_or_else(|| "incomplete Unicode escape in string literal".to_string())?;
+        let digit = ch
+            .to_digit(16)
+            .ok_or_else(|| "invalid Unicode escape in string literal".to_string())?;
+        value = (value << 4) | digit;
+    }
+    Ok(value)
 }
 
 fn lex(input: &str) -> Result<Vec<Tok>, String> {
@@ -652,24 +670,76 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
             'e' | 'E' if chars.get(position + 1) == Some(&'\'') => {
                 // PostgreSQL escape string literal: E'it\'s'.
                 position += 2;
-                let mut value = String::new();
+                let mut value: Vec<u8> = Vec::new();
                 let mut closed = false;
                 while position < chars.len() {
                     let current = chars[position];
                     if current == '\\' && position + 1 < chars.len() {
                         let next = chars[position + 1];
-                        value.push(match next {
-                            'n' => '\n',
-                            't' => '\t',
-                            'r' => '\r',
-                            other => other,
-                        });
                         position += 2;
+                        match next {
+                            'b' => value.push(0x08),
+                            'f' => value.push(0x0c),
+                            'n' => value.push(b'\n'),
+                            'r' => value.push(b'\r'),
+                            't' => value.push(b'\t'),
+                            'x' => {
+                                let first = chars
+                                    .get(position)
+                                    .copied()
+                                    .and_then(|ch| ch.to_digit(16))
+                                    .ok_or_else(|| {
+                                        "invalid hexadecimal escape in string literal".to_string()
+                                    })?;
+                                position += 1;
+                                let code = if let Some(second) =
+                                    chars.get(position).and_then(|ch| ch.to_digit(16))
+                                {
+                                    position += 1;
+                                    first * 16 + second
+                                } else {
+                                    first
+                                };
+                                value.push(code as u8);
+                            }
+                            '0'..='7' => {
+                                let mut code = next as u32 - '0' as u32;
+                                let mut digits = 1;
+                                while digits < 3 {
+                                    let Some(digit) =
+                                        chars.get(position).and_then(|ch| ch.to_digit(8))
+                                    else {
+                                        break;
+                                    };
+                                    code = code * 8 + digit;
+                                    position += 1;
+                                    digits += 1;
+                                }
+                                if code > 255 {
+                                    return Err(
+                                        "octal escape out of range in string literal".into()
+                                    );
+                                }
+                                value.push(code as u8);
+                            }
+                            'u' | 'U' => {
+                                let digits = if next == 'u' { 4 } else { 8 };
+                                let code = read_hex_escape(&chars, position, digits)?;
+                                position += digits;
+                                let ch = char::from_u32(code).ok_or_else(|| {
+                                    "invalid Unicode code point in string literal".to_string()
+                                })?;
+                                push_char_utf8(&mut value, ch);
+                            }
+                            // PostgreSQL takes any other escaped character
+                            // literally (`\\` and `\'` land here too).
+                            other => push_char_utf8(&mut value, other),
+                        }
                         continue;
                     }
                     if current == '\'' {
                         if chars.get(position + 1) == Some(&'\'') {
-                            value.push('\'');
+                            value.push(b'\'');
                             position += 2;
                             continue;
                         }
@@ -677,12 +747,14 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                         closed = true;
                         break;
                     }
-                    value.push(current);
+                    push_char_utf8(&mut value, current);
                     position += 1;
                 }
                 if !closed {
                     return Err("unterminated string literal".into());
                 }
+                let value = String::from_utf8(value)
+                    .map_err(|_| "invalid UTF-8 in escape string literal".to_string())?;
                 tokens.push(Tok::Str(value));
             }
             '"' | '`' => {
@@ -738,6 +810,17 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                 tokens.push(Tok::Str(value));
             }
             '(' | ')' | ',' | ';' | '.' | '=' | ':' => {
+                tokens.push(Tok::Sym(ch));
+                position += 1;
+            }
+            _ if ch.is_ascii_punctuation()
+                && !(ch == '-'
+                    && chars
+                        .get(position + 1)
+                        .is_some_and(|next| next.is_ascii_digit())) =>
+            {
+                // Operators in partial index predicates (`>`, `!=`, `||`, ...)
+                // are still tokens; parse_create_index marks them unsupported.
                 tokens.push(Tok::Sym(ch));
                 position += 1;
             }
@@ -1301,6 +1384,19 @@ mod tests {
     }
 
     #[test]
+    fn decodes_postgres_escape_string_literals() {
+        let tokens = lex(r#"E'\b\f\n\r\t\x41\101\u00e9\U0001F600\\\''"#).unwrap();
+        assert_eq!(
+            tokens,
+            vec![Tok::Str("\u{8}\u{c}\n\r\tAA\u{e9}\u{1f600}\\'".to_string())],
+            "{tokens:?}"
+        );
+        assert!(lex(r#"E'\xZZ'"#).is_err());
+        assert!(lex(r#"E'\u12'"#).is_err());
+        assert!(lex(r#"E'\400'"#).is_err());
+    }
+
+    #[test]
     fn skips_partial_and_expression_indexes() {
         let sql = r#"
             CREATE TABLE "User" ("id" INTEGER PRIMARY KEY, "email" TEXT, "deletedAt" DATETIME);
@@ -1314,6 +1410,31 @@ mod tests {
         assert!(!schema.contains("@@unique"), "{schema}");
         assert!(!schema.contains("lower"), "{schema}");
         assert!(schema.contains("@@index([deletedAt, email]"), "{schema}");
+    }
+
+    #[test]
+    fn skips_partial_indexes_with_operator_predicates() {
+        let sql = r#"
+            CREATE TABLE "T" (
+                "id" INTEGER PRIMARY KEY,
+                "a" INTEGER,
+                "email" TEXT,
+                "deleted_at" TEXT,
+                "attempts" INTEGER
+            );
+            CREATE INDEX "T_a_pos" ON "T" ("a") WHERE a > 0;
+            CREATE UNIQUE INDEX "T_email_active" ON "T" ("email")
+                WHERE deleted_at IS NOT NULL AND attempts != 0;
+            CREATE INDEX "T_expression" ON "T" ("a" + "attempts");
+            CREATE INDEX "T_a_idx" ON "T" ("a");
+        "#;
+        let tables = parse_sql(sql).unwrap();
+        let names = tables[0]
+            .indexes
+            .iter()
+            .map(|index| index.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["T_a_idx"], "{names:?}");
     }
 
     #[test]

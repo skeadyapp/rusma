@@ -72,6 +72,64 @@ fn init_generate_migrate_and_check() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn migrate_deploy_accepts_and_upgrades_legacy_checksums() {
+    let dir = temp_dir("legacy-checksum");
+    let output = run(&dir, &["init"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run(&dir, &["migrate", "dev", "--name", "init"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let migrations_dir = dir.join("prisma/migrations");
+    let migration_dir = fs::read_dir(&migrations_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let migration_sql = migration_dir.join("migration.sql");
+    let sql = fs::read_to_string(&migration_sql).unwrap();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in sql.trim_end().bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let legacy = format!("{hash:016x}");
+
+    let db_url = format!(
+        "sqlite:{}",
+        dir.join("dev.db").to_string_lossy().replace('\\', "/")
+    );
+    let db = rusma::Client::connect(&db_url).await.expect("connect");
+    db.execute(&format!(
+        "UPDATE \"_rusma_migrations\" SET \"checksum\" = '{legacy}'"
+    ))
+    .await
+    .unwrap();
+    drop(db);
+
+    let output = run(&dir, &["migrate", "deploy"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("0 migration(s) applied"));
+
+    let db = rusma::Client::connect(&db_url).await.expect("reconnect");
+    let stored: (String,) = db
+        .query_raw("SELECT \"checksum\" FROM \"_rusma_migrations\"")
+        .fetch_one()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.0.len(), 64, "{}", stored.0);
+    assert!(stored.0.chars().all(|ch| ch.is_ascii_hexdigit()));
+    drop(db);
+
+    fs::write(&migration_sql, format!("{sql}\n-- edited\n")).unwrap();
+    let output = run(&dir, &["migrate", "deploy"]);
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    assert!(stderr(&output).contains("modified after it was applied"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn fmt_check_detects_messy_schema() {
     let dir = temp_dir("fmt");
@@ -114,6 +172,67 @@ fn import_sql_writes_schema() {
     let schema = fs::read_to_string(dir.join("out.prisma")).unwrap();
     assert!(schema.contains("model Tag"));
     assert!(schema.contains("@unique"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn db_pull_and_import_sql_skip_partial_indexes_with_operators() {
+    let dir = temp_dir("partial-ops");
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"sqlite:dev.db\"\n",
+    )
+    .unwrap();
+    let ddl = r#"
+        CREATE TABLE "Item" (
+            "id" INTEGER PRIMARY KEY,
+            "a" INTEGER,
+            "email" TEXT,
+            "deleted_at" TEXT,
+            "attempts" INTEGER
+        );
+        CREATE INDEX "Item_a_pos" ON "Item" ("a") WHERE a > 0;
+        CREATE UNIQUE INDEX "Item_email_active" ON "Item" ("email")
+            WHERE deleted_at IS NOT NULL AND attempts != 0;
+        CREATE INDEX "Item_a_idx" ON "Item" ("a");
+    "#;
+    let db_url = format!(
+        "sqlite:{}",
+        dir.join("dev.db").to_string_lossy().replace('\\', "/")
+    );
+    let db = rusma::Client::connect(&db_url).await.expect("connect");
+    for statement in ddl.split(';').map(str::trim).filter(|sql| !sql.is_empty()) {
+        db.execute(statement).await.expect(statement);
+    }
+    drop(db);
+
+    let output = run(&dir, &["db", "pull"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let schema = fs::read_to_string(dir.join("prisma/schema.prisma")).unwrap();
+    assert!(schema.contains("@@index([a]"), "{schema}");
+    assert!(!schema.contains("@@unique"), "{schema}");
+    assert!(!schema.contains("Item_a_pos"), "{schema}");
+    assert!(!schema.contains("Item_email_active"), "{schema}");
+
+    fs::write(dir.join("input.sql"), ddl).unwrap();
+    let output = run(
+        &dir,
+        &[
+            "import",
+            "sql",
+            "input.sql",
+            "--provider",
+            "sqlite",
+            "--out",
+            "out.prisma",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let imported = fs::read_to_string(dir.join("out.prisma")).unwrap();
+    assert!(imported.contains("@@index([a]"), "{imported}");
+    assert!(!imported.contains("@@unique"), "{imported}");
+    assert!(!imported.contains("Item_a_pos"), "{imported}");
+    assert!(!imported.contains("Item_email_active"), "{imported}");
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -160,6 +160,7 @@ fn apply_toml(config: &mut Config, text: &str) -> Result<(), String> {
 fn safe_relative(value: &str, key: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(value);
     if path.is_absolute()
+        || has_drive_prefix(value)
         || path.components().any(|component| {
             matches!(
                 component,
@@ -174,6 +175,13 @@ fn safe_relative(value: &str, key: &str) -> Result<PathBuf, String> {
         ));
     }
     Ok(path)
+}
+
+/// On Unix, `C:/path` looks like a relative path. Reject drive-letter prefixes
+/// on every platform so a shared `rusma.toml` stays inside the project.
+fn has_drive_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn expand(value: &str) -> Result<String, String> {
@@ -287,6 +295,13 @@ mod tests {
             assert!(Config::load(&dir).is_err(), "{toml}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_windows_drive_paths_on_every_platform() {
+        assert!(safe_relative("C:/escape/schema.prisma", "schema").is_err());
+        assert!(safe_relative("c:\\escape\\schema.prisma", "schema").is_err());
+        assert!(safe_relative("prisma/schema.prisma", "schema").is_ok());
     }
 
     #[test]

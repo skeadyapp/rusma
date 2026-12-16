@@ -418,11 +418,19 @@ async fn migrate_deploy(config: &Config, url: &str) -> i32 {
             }
         };
         if let Some(checksum) = stored.get(id.as_str()) {
-            if *checksum != migrate::checksum(&sql) {
-                eprintln!("migration {id} was modified after it was applied");
-                return 5;
+            let current = migrate::checksum(&sql);
+            if *checksum == current {
+                continue;
             }
-            continue;
+            if migrate::legacy_checksum_matches(checksum, &sql) {
+                if let Err(error) = migrate::update_checksum(&client, &id, &current).await {
+                    eprintln!("cannot upgrade the checksum for {id}: {error}");
+                    return 5;
+                }
+                continue;
+            }
+            eprintln!("migration {id} was modified after it was applied");
+            return 5;
         }
         pending.push((id, sql));
     }

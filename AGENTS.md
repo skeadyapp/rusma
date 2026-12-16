@@ -292,7 +292,7 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - SQL lives in `prisma/migrations/<UTC timestamp>_<name>/migration.sql`.
 - History lives in `_rusma_migrations`.
 - `migrate dev` introspects the live database, diffs the schema, writes SQL, and applies it in a transaction.
-- `migrate deploy` checks the stored checksum of applied migrations and refuses to run when a file changed. Checksums are SHA-256 of the file with trailing whitespace trimmed.
+- `migrate deploy` checks the stored checksum of applied migrations and refuses to run when a file changed. Checksums are SHA-256 of the file with trailing whitespace trimmed. A stored 16-character FNV-1a checksum from an earlier build is accepted when it matches and rewritten as SHA-256.
 - A failed `migrate dev` removes the migration directory it wrote, so a later deploy never picks up an unapplied file.
 - `db push` applies the diff in one transaction without history.
 - The diff creates missing tables, columns, and indexes. It never drops objects, and it prints a warning for changes it cannot apply yet: unique constraints on existing tables, new foreign keys, primary key, type, nullability, and default changes.

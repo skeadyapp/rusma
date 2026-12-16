@@ -1000,17 +1000,37 @@ pub fn write_migration(
             "invalid migration name `{name}`; use letters, digits, `_` or `-`"
         ));
     }
-    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+    write_migration_at(root, name, &timestamp, statements)
+}
+
+fn write_migration_at(
+    root: &Path,
+    name: &str,
+    timestamp: &str,
+    statements: &[String],
+) -> Result<(String, String), String> {
+    let migrations = root.join("prisma/migrations");
+    fs::create_dir_all(&migrations).map_err(|error| error.to_string())?;
     let id = format!("{timestamp}_{name}");
-    let directory = root.join("prisma/migrations").join(&id);
-    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let directory = migrations.join(&id);
+    match fs::create_dir(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("migration `{id}` already exists"));
+        }
+        Err(error) => return Err(error.to_string()),
+    }
     let sql = statements
         .iter()
         .map(|statement| format!("{};", statement.trim_end_matches(';')))
         .collect::<Vec<_>>()
         .join("\n\n");
     let contents = format!("{sql}\n");
-    fs::write(directory.join("migration.sql"), &contents).map_err(|error| error.to_string())?;
+    if let Err(error) = fs::write(directory.join("migration.sql"), &contents) {
+        let _ = fs::remove_dir_all(&directory);
+        return Err(error.to_string());
+    }
     Ok((id, contents))
 }
 
@@ -1036,6 +1056,38 @@ pub fn checksum(sql: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// The pre-1.0 checksum format, kept so existing `_rusma_migrations` rows can
+/// be verified and upgraded instead of being reported as modified.
+pub fn legacy_checksum(sql: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in sql.trim_end().bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+pub fn legacy_checksum_matches(stored: &str, sql: &str) -> bool {
+    stored.len() == 16
+        && stored.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && stored.eq_ignore_ascii_case(&legacy_checksum(sql))
+}
+
+pub async fn update_checksum(client: &Client, id: &str, checksum: &str) -> Result<(), String> {
+    let statement = match client.dialect() {
+        Dialect::Postgres => "UPDATE \"_rusma_migrations\" SET \"checksum\" = $1 WHERE \"id\" = $2",
+        Dialect::Sqlite => "UPDATE \"_rusma_migrations\" SET \"checksum\" = ? WHERE \"id\" = ?",
+    };
+    client
+        .query_raw(statement)
+        .bind(checksum)
+        .bind(id)
+        .execute()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn short(sql: &str) -> String {
@@ -1116,6 +1168,51 @@ mod tests {
     fn checksum_ignores_trailing_whitespace() {
         assert_eq!(checksum("SELECT 1;"), checksum("SELECT 1;\n\n"));
         assert_ne!(checksum("SELECT 1;"), checksum("SELECT 2;"));
+    }
+
+    #[test]
+    fn legacy_checksum_matches_fnv1a_and_only_accepts_matching_files() {
+        assert_eq!(legacy_checksum(""), "cbf29ce484222325");
+        assert_eq!(legacy_checksum("a"), "af63dc4c8601ec8c");
+        let legacy = legacy_checksum("SELECT 1;");
+        assert!(legacy_checksum_matches(&legacy, "SELECT 1;\n"));
+        assert!(!legacy_checksum_matches(&legacy, "SELECT 2;"));
+        assert!(!legacy_checksum_matches(
+            &checksum("SELECT 1;"),
+            "SELECT 1;"
+        ));
+    }
+
+    #[test]
+    fn write_migration_refuses_to_reuse_an_existing_timestamp() {
+        let root = std::env::temp_dir().join(format!(
+            "rusma-migration-collision-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let first = write_migration_at(
+            &root,
+            "init",
+            "20260101000000",
+            &["CREATE TABLE t (id INTEGER PRIMARY KEY)".to_string()],
+        )
+        .unwrap();
+        let path = root
+            .join("prisma/migrations")
+            .join(&first.0)
+            .join("migration.sql");
+        let before = fs::read_to_string(&path).unwrap();
+
+        let second = write_migration_at(
+            &root,
+            "init",
+            "20260101000000",
+            &["DROP TABLE t".to_string()],
+        );
+        assert!(second.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1230,9 +1327,11 @@ mod tests {
     async fn sqlite_introspection_skips_partial_and_expression_indexes() {
         let client = Client::connect("sqlite::memory:").await.expect("connect");
         for statement in [
-            "CREATE TABLE \"User\" (\"id\" INTEGER PRIMARY KEY, \"email\" TEXT, \"deletedAt\" DATETIME)",
+            "CREATE TABLE \"User\" (\"id\" INTEGER PRIMARY KEY, \"email\" TEXT, \"deletedAt\" DATETIME, \"a\" INTEGER, \"attempts\" INTEGER)",
             "CREATE UNIQUE INDEX \"User_email_active\" ON \"User\" (\"email\") WHERE \"deletedAt\" IS NULL",
             "CREATE INDEX \"User_lower_email\" ON \"User\" (lower(\"email\"))",
+            "CREATE INDEX \"User_a_pos\" ON \"User\" (\"a\") WHERE \"a\" > 0",
+            "CREATE UNIQUE INDEX \"User_attempts\" ON \"User\" (\"email\") WHERE \"a\" IS NOT NULL AND \"attempts\" != 0",
             "CREATE INDEX \"User_deleted_idx\" ON \"User\" (\"deletedAt\", \"email\")",
         ] {
             client.execute(statement).await.expect(statement);
