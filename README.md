@@ -199,15 +199,27 @@ rusma import sql schema.sql --provider postgresql
 [generate]
 out = "src/rusma"
 
-[database]
+#[database]
 url = "${DATABASE_URL}"
 # Optional pool tuning:
 # max_connections = 10
 # acquire_timeout_secs = 30
 # test_before_acquire = false
-# SQLite only: full (default), normal, or off
+# SQLite only: full (default), normal, or off. `off` can corrupt the
+# database on power loss; `normal` is the usual WAL pairing.
 # sqlite_synchronous = "normal"
+# PostgreSQL TLS. Without these, the URL's sslmode applies (sqlx defaults to
+# prefer, which falls back to plaintext). Use verify-full for remote servers.
+# sslmode = "verify-full"
+# ssl_root_cert = "certs/ca.pem"
 ```
+
+`sslmode` follows libpq: `disable`, `allow`, `prefer`, `require`, `verify-ca`,
+or `verify-full`. Only `verify-ca` and `verify-full` check the server
+certificate; `require` encrypts without verifying the certificate or host name.
+For any database reached over a network, set `sslmode = "verify-full"` (or pass
+`?sslmode=verify-full` in the URL) and point `ssl_root_cert` at the CA that
+issued the server certificate.
 
 `rusma` enables PostgreSQL TLS by default (rustls with bundled Mozilla roots), so `sslmode=require` works against hosted databases. `default-features = false` turns off both the `macros` and `tls` features; use `features = ["macros"]` or `features = ["tls"]` to pick one.
 

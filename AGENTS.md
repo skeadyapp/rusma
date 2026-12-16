@@ -283,8 +283,8 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - `generate` validates first and writes all files only after code generation succeeds. Files are staged as `.tmp` and renamed into place.
 - `check` runs syntax, semantics, and formatting. Exit code 3 for schema errors, 1 for formatting.
 - Database commands take `--database-url` or use `DATABASE_URL`.
-- Pool settings come from `[database]` in `rusma.toml`: `max_connections`, `acquire_timeout_secs`, `test_before_acquire`, and for SQLite `sqlite_synchronous` (`full`, `normal`, `off`).
-- PostgreSQL connections use TLS when the server asks for it (default `tls` feature, rustls with bundled roots).
+- Pool settings come from `[database]` in `rusma.toml`: `max_connections`, `acquire_timeout_secs`, `test_before_acquire`, and for SQLite `sqlite_synchronous` (`full`, `normal`, `off`; `off` can corrupt the database on power loss).
+- PostgreSQL connections use TLS when the server asks for it (default `tls` feature, rustls with bundled roots). `[database] sslmode` and `ssl_root_cert` override the URL; use `verify-full` for remote servers because `require` does not verify the certificate or host name.
 - Destructive commands require `--yes`.
 
 ## Migrations
@@ -292,7 +292,8 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - SQL lives in `prisma/migrations/<UTC timestamp>_<name>/migration.sql`.
 - History lives in `_rusma_migrations`.
 - `migrate dev` introspects the live database, diffs the schema, writes SQL, and applies it in a transaction.
-- `migrate deploy` checks the stored checksum of applied migrations and refuses to run when a file changed.
+- `migrate deploy` checks the stored checksum of applied migrations and refuses to run when a file changed. Checksums are SHA-256 of the file with trailing whitespace trimmed.
+- A failed `migrate dev` removes the migration directory it wrote, so a later deploy never picks up an unapplied file.
 - `db push` applies the diff in one transaction without history.
 - The diff creates missing tables, columns, and indexes. It never drops objects, and it prints a warning for changes it cannot apply yet: unique constraints on existing tables, new foreign keys, primary key, type, nullability, and default changes.
 - PostgreSQL and SQLite both apply migrations transactionally.
@@ -305,9 +306,10 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - Foreign keys become relation fields, including back-relations; nullable foreign keys produce optional relation fields.
 - Tables without a primary or unique key get `@@unique` over all columns so the schema validates.
 - PostgreSQL enum types are imported as `String`.
-- Indexes are imported: a non-unique index becomes `@@index`, a standalone unique index becomes `@@unique`, and a non-default name is kept with `map:`. Indexes that only back a primary key or unique constraint are not duplicated.
+- Indexes are imported: a non-unique index becomes `@@index`, a standalone unique index becomes `@@unique`, and a non-default name is kept with `map:`. Indexes that only back a primary key or unique constraint are not duplicated. For a unique index, `map:` is the constraint/index name rather than a separate index name.
 - PostgreSQL array columns keep their element type (`String[]`, `Int[]`, and `String[] @db.Uuid` for UUID arrays).
-- Partial and expression indexes cannot be expressed in a Prisma schema; `db pull` skips them.
+- Partial and expression indexes cannot be expressed in a Prisma schema; `import sql` and `db pull` skip them (SQLite predicates and expressions, PostgreSQL `indpred`, `indexprs`, `INCLUDE` columns, invalid and exclusion indexes).
+- `@ignore` and `@@ignore` are rejected with a diagnostic instead of silently generating or migrating ignored fields.
 
 ## Security
 
@@ -315,6 +317,8 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - Identifiers are quoted, and embedded quotes are doubled. Tests include a table and column name containing `"; DROP TABLE "User"; --`.
 - LIKE patterns escape `%`, `_`, and `\`.
 - Raw SQL is explicitly marked with `sqlx::AssertSqlSafe`. Users must not interpolate values into the SQL string.
+- Unsupported URL errors report only the scheme, never user info or passwords.
+- `query!` validates enum, DateTime and UUID literals at expansion time instead of panicking at run time.
 - `dbgenerated("...")` content is emitted into the DDL as-is and executed by migrations. Treat imported SQL defaults as code.
 - `rusma import sql` never executes imported SQL.
 - Migration statements are built from schema identifiers and quoted before execution.
@@ -324,7 +328,9 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - `cargo test --workspace`.
 - SQLite integration: CRUD, filters, sorting, pagination, include, relation filters, `AND`/`OR`/`NOT`, composite unique, mapped columns, cascade delete, transactions, upsert, identifier quoting, held connections.
 - Relations: composite foreign keys, self-references, and include matching on every key column.
-- `rusma::query!`: Prisma-shaped reads, writes, and `select`/`omit` through the macro.
+- `rusma::query!`: Prisma-shaped reads, writes, and `select`/`omit` through the macro. The expansion includes the schema via `include_str!` so edits re-expand, and validates literals at compile time.
+- Security: injection payloads through filters, writes, unique inputs, raw binds and identifiers; `import sql` never executes SQL; DDL quoting.
+- Compatibility: a realistic Prisma 7 schema parses, validates and formats idempotently; invalid schemas report `RUSxxxx` codes.
 - Drizzle-shaped column filters, logical conditions, ordering, relation filters, and includes.
 - Behavior: missing rows, invalid inputs, empty batches, zero limits, pagination, nullable update semantics, defaults, typed FK/unique errors, raw queries, transaction read-your-writes, concurrent pool queries.
 - Unique constraints: single, composite, nullable, upsert conflict targets, atomic create_many, rollback, injection, delete by composite key.
