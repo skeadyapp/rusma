@@ -11,7 +11,10 @@ use serde_json::Value;
 use sqlx::AssertSqlSafe;
 use sqlx::postgres::{PgArguments, PgPool, PgPoolOptions};
 use sqlx::query::Query;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
+    SqliteSynchronous as SqlxSynchronous,
+};
 use sqlx::{Connection as _, Postgres, Sqlite};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -36,6 +39,19 @@ pub struct Client {
     pub(crate) conn: Arc<Conn>,
 }
 
+/// SQLite's `PRAGMA synchronous` level.
+///
+/// `Full` is the durable default. `Normal` is the usual production pairing
+/// with WAL: commits survive a process crash, and only a power failure can
+/// lose the last transactions, at a large write-throughput gain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SqliteSynchronous {
+    #[default]
+    Full,
+    Normal,
+    Off,
+}
+
 /// Pool tuning. The defaults keep the per-query round trip low and still
 /// replace connections that died while idle.
 #[derive(Debug, Clone)]
@@ -44,6 +60,7 @@ pub struct ClientOptions {
     pub acquire_timeout: Duration,
     pub test_before_acquire: bool,
     pub idle_ping_after: Duration,
+    pub sqlite_synchronous: SqliteSynchronous,
 }
 
 impl Default for ClientOptions {
@@ -53,6 +70,7 @@ impl Default for ClientOptions {
             acquire_timeout: Duration::from_secs(30),
             test_before_acquire: false,
             idle_ping_after: Duration::from_secs(60),
+            sqlite_synchronous: SqliteSynchronous::Full,
         }
     }
 }
@@ -110,7 +128,13 @@ impl Client {
                 .foreign_keys(true)
                 .busy_timeout(Duration::from_secs(5));
             if !memory && !read_only {
-                connect_options = connect_options.journal_mode(SqliteJournalMode::Wal);
+                connect_options = connect_options
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .synchronous(match options.sqlite_synchronous {
+                        SqliteSynchronous::Full => SqlxSynchronous::Full,
+                        SqliteSynchronous::Normal => SqlxSynchronous::Normal,
+                        SqliteSynchronous::Off => SqlxSynchronous::Off,
+                    });
             }
             let max_connections = if memory { 1 } else { options.max_connections };
             let pool = SqlitePoolOptions::new()

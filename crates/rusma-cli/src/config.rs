@@ -15,6 +15,7 @@ pub struct Config {
     pub max_connections: u32,
     pub acquire_timeout_secs: u64,
     pub test_before_acquire: bool,
+    pub sqlite_synchronous: rusma::SqliteSynchronous,
 }
 
 impl Config {
@@ -28,6 +29,7 @@ impl Config {
             max_connections: 10,
             acquire_timeout_secs: 30,
             test_before_acquire: false,
+            sqlite_synchronous: rusma::SqliteSynchronous::Full,
             root: root.clone(),
         };
         if let Ok(env_text) = std::fs::read_to_string(root.join(".env")) {
@@ -55,6 +57,7 @@ impl Config {
             max_connections: self.max_connections,
             acquire_timeout: std::time::Duration::from_secs(self.acquire_timeout_secs),
             test_before_acquire: self.test_before_acquire,
+            sqlite_synchronous: self.sqlite_synchronous,
             ..rusma::ClientOptions::default()
         }
     }
@@ -106,6 +109,18 @@ fn apply_toml(config: &mut Config, text: &str) -> Result<(), String> {
                 config.test_before_acquire = value
                     .parse()
                     .map_err(|_| format!("invalid test_before_acquire `{value}`"))?;
+            }
+            ("database", "sqlite_synchronous") => {
+                config.sqlite_synchronous = match value.as_str() {
+                    "full" => rusma::SqliteSynchronous::Full,
+                    "normal" => rusma::SqliteSynchronous::Normal,
+                    "off" => rusma::SqliteSynchronous::Off,
+                    other => {
+                        return Err(format!(
+                            "invalid sqlite_synchronous `{other}`; use full, normal or off"
+                        ));
+                    }
+                };
             }
             _ => {}
         }
@@ -160,5 +175,49 @@ fn load_env(text: &str) {
         let value = value.trim().trim_matches('"').trim_matches('\'');
         // SAFETY: the CLI is single-threaded before any worker starts.
         unsafe { std::env::set_var(key, value) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pool_and_sqlite_options() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusma-config-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("rusma.toml"),
+            "[database]\nurl = \"sqlite:dev.db\"\nmax_connections = 4\n\
+             test_before_acquire = true\nsqlite_synchronous = \"normal\"\n",
+        )
+        .unwrap();
+        let config = Config::load(&dir).unwrap();
+        assert_eq!(config.max_connections, 4);
+        assert!(config.test_before_acquire);
+        assert_eq!(config.sqlite_synchronous, rusma::SqliteSynchronous::Normal);
+        assert_eq!(config.url.as_deref(), Some("sqlite:dev.db"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_unknown_sqlite_synchronous() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusma-config-bad-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("rusma.toml"),
+            "[database]\nurl = \"sqlite:dev.db\"\nsqlite_synchronous = \"fast\"\n",
+        )
+        .unwrap();
+        assert!(Config::load(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

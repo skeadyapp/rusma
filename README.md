@@ -201,7 +201,15 @@ out = "src/rusma"
 
 [database]
 url = "${DATABASE_URL}"
+# Optional pool tuning:
+# max_connections = 10
+# acquire_timeout_secs = 30
+# test_before_acquire = false
+# SQLite only: full (default), normal, or off
+# sqlite_synchronous = "normal"
 ```
+
+`rusma` enables PostgreSQL TLS by default (rustls with bundled Mozilla roots), so `sslmode=require` works against hosted databases. `default-features = false` turns off both the `macros` and `tls` features; use `features = ["macros"]` or `features = ["tls"]` to pick one.
 
 Generated code lives in `src/rusma/` and is meant to be committed, so `cargo build` works without running the CLI first.
 

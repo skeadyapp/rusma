@@ -4,6 +4,7 @@ pub mod client;
 pub mod error;
 pub mod filters;
 pub mod id;
+pub mod join;
 pub mod model;
 pub mod query;
 pub mod row;
@@ -12,9 +13,10 @@ pub mod row;
 pub use rusma_macros::query;
 
 pub use chrono::{DateTime, Utc};
-pub use client::{Client, ClientOptions, IntoParam, RawQuery, Transaction};
+pub use client::{Client, ClientOptions, IntoParam, RawQuery, SqliteSynchronous, Transaction};
 pub use error::Error;
 pub use filters::{ListRelationFilter, QueryMode, ScalarFilter, StringFilter};
+pub use join::{join2, join3, join4};
 pub use model::{
     Count, Create, CreateInput, CreateMany, Delete, DeleteMany, FindFirst, FindMany, FindUnique,
     Include, Model, OrderBy, SortOrder, Update, UpdateInput, UpdateMany, Upsert, WhereInput,

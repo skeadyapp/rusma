@@ -376,6 +376,40 @@ async fn raw_queries_return_none_and_affected_rows() {
 }
 
 #[tokio::test]
+async fn sqlite_synchronous_option_reaches_the_connection() {
+    let path = std::env::temp_dir().join(format!(
+        "rusma-sync-{}-{}.db",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&path);
+    let file = path.to_string_lossy().replace('\\', "/");
+    let options = rusma::ClientOptions {
+        sqlite_synchronous: rusma::SqliteSynchronous::Normal,
+        ..Default::default()
+    };
+    let db = Client::new_with_options(&format!("sqlite:{file}"), options)
+        .await
+        .expect("connect");
+    let mode: (i64,) = db
+        .query_raw("PRAGMA synchronous")
+        .fetch_one()
+        .await
+        .unwrap()
+        .expect("pragma");
+    // 0 = OFF, 1 = NORMAL, 2 = FULL.
+    assert_eq!(mode.0, 1);
+    db.execute_raw("CREATE TABLE \"t\" (\"id\" INTEGER PRIMARY KEY)")
+        .await
+        .unwrap();
+
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[tokio::test]
 async fn read_only_sqlite_opens_without_touching_the_journal_mode() {
     let path = std::env::temp_dir().join(format!(
         "rusma-read-only-{}-{}.db",

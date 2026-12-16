@@ -668,22 +668,173 @@ fn gen_load_includes(out: &mut String, model: &Model, schema: &Schema) -> Result
     out.push_str(
         "    fn load_includes<'a>(\n        client: &'a rusma::Client,\n        rows: &'a mut [Self],\n        include: &'a Self::Include,\n    ) -> std::pin::Pin<Box<dyn Future<Output = rusma::Result<()>> + Send + 'a>> {\n        Box::pin(async move {\n",
     );
-    let relations: Vec<&Field> = model
+    let relations = model
         .fields
         .iter()
         .filter(|field| is_relation(field, schema))
-        .collect();
+        .map(|field| relation_plan(model, field, schema))
+        .collect::<Result<Vec<_>, String>>()?;
     if relations.is_empty() {
         out.push_str("            let _ = (client, rows, include);\n            Ok(())\n");
     } else {
         out.push_str("            let db = super::Client::from_rusma(client.clone());\n");
-        for field in &relations {
-            gen_include_block(out, model, field, schema)?;
+        // Read every lookup key from the parent rows before any row is
+        // mutated, so all child queries can run concurrently.
+        for (index, plan) in relations.iter().enumerate() {
+            gen_include_inputs(out, plan, index);
+        }
+        for (chunk_index, chunk) in relations.chunks(4).enumerate() {
+            gen_include_chunk(out, chunk, chunk_index * 4)?;
         }
         out.push_str("            Ok(())\n");
     }
     out.push_str("        })\n    }\n");
     Ok(())
+}
+
+/// Declare the key list and client clone one include needs before the
+/// concurrent fetch starts.
+fn gen_include_inputs(out: &mut String, plan: &RelationPlan, index: usize) {
+    let field = &plan.relation_field;
+    let _ = writeln!(out, "            let include_{index} = include.{field};");
+    let _ = writeln!(out, "            let db_{index} = db.clone();");
+    if plan.keys.len() == 1 {
+        let key = &plan.keys[0];
+        let ids = if key.parent_optional {
+            format!(
+                "rows.iter().filter_map(|row| row.{}.clone()).collect()",
+                key.parent_field
+            )
+        } else {
+            format!(
+                "rows.iter().map(|row| row.{}.clone()).collect()",
+                key.parent_field
+            )
+        };
+        let _ = writeln!(
+            out,
+            "            let mut ids_{index}: Vec<{}> = if include_{index} {{ {ids} }} else {{ Vec::new() }};",
+            key.parent_type
+        );
+        if !matches!(key.parent_type.as_str(), "f64" | "rusma::Json" | "Vec<u8>") {
+            let _ = writeln!(out, "            ids_{index}.sort_unstable();");
+            let _ = writeln!(out, "            ids_{index}.dedup();");
+        }
+        return;
+    }
+    let target_where = &plan.target_where;
+    let _ = writeln!(
+        out,
+        "            let clauses_{index}: Vec<{target_where}> = if include_{index} {{"
+    );
+    let _ = writeln!(
+        out,
+        "                let mut clauses: Vec<{target_where}> = Vec::new();"
+    );
+    let _ = writeln!(out, "                for row in rows.iter() {{");
+    let _ = writeln!(
+        out,
+        "                    let mut clause = {target_where}::default();"
+    );
+    for key in &plan.keys {
+        let value = if key.parent_optional {
+            format!("row.{}.clone()", key.parent_field)
+        } else {
+            format!("Some(row.{}.clone())", key.parent_field)
+        };
+        let _ = writeln!(
+            out,
+            "                    clause.{} = Some({});",
+            key.target_field,
+            equality_filter(&key.filter_type, value)
+        );
+    }
+    let _ = writeln!(out, "                    clauses.push(clause);");
+    let _ = writeln!(out, "                }}");
+    let _ = writeln!(out, "                clauses");
+    let _ = writeln!(out, "            }} else {{ Vec::new() }};");
+}
+
+/// Emit one batch of up to four includes: their child queries are awaited
+/// together, then each result is assigned to the rows.
+fn gen_include_chunk(out: &mut String, chunk: &[RelationPlan], base: usize) -> Result<(), String> {
+    if chunk.len() == 1 {
+        let plan = &chunk[0];
+        let index = base;
+        let _ = writeln!(out, "            let related_{index} = async move {{");
+        gen_include_fetch(out, plan, index);
+        let _ = writeln!(out, "            }}.await?;");
+    } else {
+        let futures = chunk
+            .iter()
+            .enumerate()
+            .map(|(offset, plan)| {
+                let index = base + offset;
+                let mut buffer = String::new();
+                let _ = writeln!(&mut buffer, "                async move {{");
+                gen_include_fetch(&mut buffer, plan, index);
+                buffer.push_str("                }");
+                buffer
+            })
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let names = (base..base + chunk.len())
+            .map(|index| format!("related_{index}"))
+            .collect::<Vec<_>>();
+        let _ = writeln!(
+            out,
+            "            let ({}) = rusma::join{}(\n{futures}\n            ).await;",
+            names.join(", "),
+            chunk.len()
+        );
+        for name in &names {
+            let _ = writeln!(out, "            let {name} = {name}?;");
+        }
+    }
+    for (offset, plan) in chunk.iter().enumerate() {
+        let index = base + offset;
+        let _ = writeln!(out, "            if include_{index} {{");
+        gen_include_assign(out, plan, &format!("related_{index}"));
+        let _ = writeln!(out, "            }}");
+    }
+    Ok(())
+}
+
+/// Write the body of the async block that fetches one included relation.
+fn gen_include_fetch(out: &mut String, plan: &RelationPlan, index: usize) {
+    let target_where = &plan.target_where;
+    if plan.keys.len() == 1 {
+        let key = &plan.keys[0];
+        let filter = if key.filter_type == "rusma::StringFilter" {
+            format!("rusma::StringFilter {{ in_: Some(ids_{index}), ..Default::default() }}")
+        } else {
+            let path = if key.filter_type.contains('<') {
+                key.filter_type.replacen('<', "::<", 1)
+            } else {
+                key.filter_type.clone()
+            };
+            format!("{path} {{ in_: Some(ids_{index}), ..Default::default() }}")
+        };
+        let _ = writeln!(
+            out,
+            "                if !include_{index} || ids_{index}.is_empty() {{ return Ok(Vec::new()); }}"
+        );
+        let _ = writeln!(
+            out,
+            "                db_{index}.{}().find_many().where_({target_where} {{ {}: Some({filter}), ..Default::default() }}).exec().await",
+            plan.target_delegate, key.target_field
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "                if !include_{index} || clauses_{index}.is_empty() {{ return Ok(Vec::new()); }}"
+        );
+        let _ = writeln!(
+            out,
+            "                db_{index}.{}().find_many().where_({target_where} {{ or: Some(clauses_{index}), ..Default::default() }}).exec().await",
+            plan.target_delegate
+        );
+    }
 }
 
 struct RelationKey {
@@ -833,7 +984,23 @@ fn match_predicate(key: &RelationKey) -> String {
     }
 }
 
-fn gen_include_assign(out: &mut String, plan: &RelationPlan) {
+/// Emit the assignment step for one included relation.
+fn gen_include_assign(out: &mut String, plan: &RelationPlan, related: &str) {
+    if plan.keys.len() == 1 {
+        let key = &plan.keys[0];
+        if matches!(key.parent_type.as_str(), "f64" | "rusma::Json") {
+            gen_include_assign_linear(out, plan, related);
+        } else {
+            gen_include_assign_grouped(out, plan, related);
+        }
+    } else if keys_hashable(plan) {
+        gen_include_assign_tuple(out, plan, related);
+    } else {
+        gen_include_assign_linear(out, plan, related);
+    }
+}
+
+fn gen_include_assign_linear(out: &mut String, plan: &RelationPlan, related: &str) {
     let predicate = plan
         .keys
         .iter()
@@ -843,20 +1010,20 @@ fn gen_include_assign(out: &mut String, plan: &RelationPlan) {
     if plan.list {
         let _ = writeln!(
             out,
-            "                    for row in rows.iter_mut() {{ row.{}.replace(related.iter().filter(|item| {predicate}).cloned().collect()); }}",
+            "                for row in rows.iter_mut() {{ row.{}.replace({related}.iter().filter(|item| {predicate}).cloned().collect()); }}",
             plan.relation_field
         );
     } else {
         let _ = writeln!(
             out,
-            "                    for row in rows.iter_mut() {{ row.{} = related.iter().find(|item| {predicate}).cloned().map(Box::new); }}",
+            "                for row in rows.iter_mut() {{ row.{} = {related}.iter().find(|item| {predicate}).cloned().map(Box::new); }}",
             plan.relation_field
         );
     }
 }
 
 /// Hash the children by the parent key once instead of scanning them per row.
-fn gen_include_assign_grouped(out: &mut String, plan: &RelationPlan) {
+fn gen_include_assign_grouped(out: &mut String, plan: &RelationPlan, related: &str) {
     let key = &plan.keys[0];
     let item_key = if key.target_optional {
         format!("item.{}.clone()", key.target_field)
@@ -870,26 +1037,26 @@ fn gen_include_assign_grouped(out: &mut String, plan: &RelationPlan) {
     };
     let _ = writeln!(
         out,
-        "                    let mut grouped: std::collections::HashMap<_, Vec<{}>> = std::collections::HashMap::new();",
+        "                let mut grouped: std::collections::HashMap<_, Vec<{}>> = std::collections::HashMap::new();",
         plan.target_name
     );
-    let _ = writeln!(out, "                    for item in related {{");
-    let _ = writeln!(out, "                        let key = {item_key};");
+    let _ = writeln!(out, "                for item in {related} {{");
+    let _ = writeln!(out, "                    let key = {item_key};");
     let _ = writeln!(
         out,
-        "                        if key.is_some() {{ grouped.entry(key).or_default().push(item); }}"
+        "                    if key.is_some() {{ grouped.entry(key).or_default().push(item); }}"
     );
-    let _ = writeln!(out, "                    }}");
+    let _ = writeln!(out, "                }}");
     if plan.list {
         let _ = writeln!(
             out,
-            "                    for row in rows.iter_mut() {{ row.{}.replace(grouped.remove(&({row_key})).unwrap_or_default()); }}",
+            "                for row in rows.iter_mut() {{ row.{}.replace(grouped.remove(&({row_key})).unwrap_or_default()); }}",
             plan.relation_field
         );
     } else {
         let _ = writeln!(
             out,
-            "                    for row in rows.iter_mut() {{ row.{} = grouped.remove(&({row_key})).and_then(|mut items| items.pop()).map(Box::new); }}",
+            "                for row in rows.iter_mut() {{ row.{} = grouped.remove(&({row_key})).and_then(|mut items| items.pop()).map(Box::new); }}",
             plan.relation_field
         );
     }
@@ -897,30 +1064,30 @@ fn gen_include_assign_grouped(out: &mut String, plan: &RelationPlan) {
 
 /// Hash the children by the full composite key instead of scanning them once
 /// per row.
-fn gen_include_assign_tuple(out: &mut String, plan: &RelationPlan) {
+fn gen_include_assign_tuple(out: &mut String, plan: &RelationPlan, related: &str) {
     let item_key = tuple_key(plan, "item", true);
     let row_key = tuple_key(plan, "row", false);
     let _ = writeln!(
         out,
-        "                    let mut grouped: std::collections::HashMap<_, Vec<{}>> = std::collections::HashMap::new();",
+        "                let mut grouped: std::collections::HashMap<_, Vec<{}>> = std::collections::HashMap::new();",
         plan.target_name
     );
-    let _ = writeln!(out, "                    for item in related {{");
+    let _ = writeln!(out, "                for item in {related} {{");
     let _ = writeln!(
         out,
-        "                        grouped.entry({item_key}).or_default().push(item);"
+        "                    grouped.entry({item_key}).or_default().push(item);"
     );
-    let _ = writeln!(out, "                    }}");
+    let _ = writeln!(out, "                }}");
     if plan.list {
         let _ = writeln!(
             out,
-            "                    for row in rows.iter_mut() {{ row.{}.replace(grouped.remove(&({row_key})).unwrap_or_default()); }}",
+            "                for row in rows.iter_mut() {{ row.{}.replace(grouped.remove(&({row_key})).unwrap_or_default()); }}",
             plan.relation_field
         );
     } else {
         let _ = writeln!(
             out,
-            "                    for row in rows.iter_mut() {{ row.{} = grouped.remove(&({row_key})).and_then(|mut items| items.pop()).map(Box::new); }}",
+            "                for row in rows.iter_mut() {{ row.{} = grouped.remove(&({row_key})).and_then(|mut items| items.pop()).map(Box::new); }}",
             plan.relation_field
         );
     }
@@ -953,126 +1120,6 @@ fn keys_hashable(plan: &RelationPlan) -> bool {
     plan.keys
         .iter()
         .all(|key| !matches!(key.parent_type.as_str(), "f64" | "rusma::Json"))
-}
-
-fn gen_include_empty(out: &mut String, plan: &RelationPlan) {
-    if plan.list {
-        let _ = writeln!(
-            out,
-            "                    for row in rows.iter_mut() {{ row.{} = Some(Vec::new()); }}",
-            plan.relation_field
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "                    for row in rows.iter_mut() {{ row.{} = None; }}",
-            plan.relation_field
-        );
-    }
-}
-
-fn gen_include_block(
-    out: &mut String,
-    model: &Model,
-    field: &Field,
-    schema: &Schema,
-) -> Result<(), String> {
-    let plan = relation_plan(model, field, schema)?;
-    let target_where = &plan.target_where;
-    let _ = writeln!(out, "            if include.{} {{", plan.relation_field);
-
-    if plan.keys.len() == 1 {
-        let key = &plan.keys[0];
-        let ids = if key.parent_optional {
-            format!(
-                "rows.iter().filter_map(|row| row.{}.clone()).collect()",
-                key.parent_field
-            )
-        } else {
-            format!(
-                "rows.iter().map(|row| row.{}.clone()).collect()",
-                key.parent_field
-            )
-        };
-        let _ = writeln!(
-            out,
-            "                let ids: Vec<{}> = {ids};",
-            key.parent_type
-        );
-        if !matches!(key.parent_type.as_str(), "f64" | "rusma::Json" | "Vec<u8>") {
-            out.push_str(
-                "                let mut ids = ids;\n                ids.sort_unstable();\n                ids.dedup();\n",
-            );
-        }
-        let filter = if key.filter_type == "rusma::StringFilter" {
-            "rusma::StringFilter { in_: Some(ids), ..Default::default() }".to_string()
-        } else {
-            let path = if key.filter_type.contains('<') {
-                key.filter_type.replacen('<', "::<", 1)
-            } else {
-                key.filter_type.clone()
-            };
-            format!("{path} {{ in_: Some(ids), ..Default::default() }}")
-        };
-        let _ = writeln!(out, "                if !ids.is_empty() {{");
-        let _ = writeln!(
-            out,
-            "                    let related = db.{}().find_many().where_({target_where} {{ {}: Some({filter}), ..Default::default() }}).exec().await?;",
-            plan.target_delegate, key.target_field
-        );
-        // Only hash keys that implement `Eq + Hash`; float and JSON keys fall
-        // back to a linear scan.
-        let grouped = !matches!(key.parent_type.as_str(), "f64" | "rusma::Json");
-        if grouped {
-            gen_include_assign_grouped(out, &plan);
-        } else {
-            gen_include_assign(out, &plan);
-        }
-        let _ = writeln!(out, "                }} else {{");
-        gen_include_empty(out, &plan);
-        let _ = writeln!(out, "                }}");
-    } else {
-        let _ = writeln!(
-            out,
-            "                let mut clauses: Vec<{target_where}> = Vec::new();"
-        );
-        let _ = writeln!(out, "                for row in rows.iter() {{");
-        let _ = writeln!(
-            out,
-            "                    let mut clause = {target_where}::default();"
-        );
-        for key in &plan.keys {
-            let value = if key.parent_optional {
-                format!("row.{}.clone()", key.parent_field)
-            } else {
-                format!("Some(row.{}.clone())", key.parent_field)
-            };
-            let _ = writeln!(
-                out,
-                "                    clause.{} = Some({});",
-                key.target_field,
-                equality_filter(&key.filter_type, value)
-            );
-        }
-        let _ = writeln!(out, "                    clauses.push(clause);");
-        let _ = writeln!(out, "                }}");
-        let _ = writeln!(out, "                if !clauses.is_empty() {{");
-        let _ = writeln!(
-            out,
-            "                    let related = db.{}().find_many().where_({target_where} {{ or: Some(clauses), ..Default::default() }}).exec().await?;",
-            plan.target_delegate
-        );
-        if keys_hashable(&plan) {
-            gen_include_assign_tuple(out, &plan);
-        } else {
-            gen_include_assign(out, &plan);
-        }
-        let _ = writeln!(out, "                }} else {{");
-        gen_include_empty(out, &plan);
-        let _ = writeln!(out, "                }}");
-    }
-    let _ = writeln!(out, "            }}");
-    Ok(())
 }
 
 fn gen_inputs(schema: &Schema) -> Result<String, String> {
@@ -1738,7 +1785,7 @@ fn gen_client(schema: &Schema, single_file: bool) -> Result<String, String> {
     };
     let _ = writeln!(
         out,
-        "    pub async fn new(url: &str) -> rusma::Result<Self> {{\n        let inner = rusma::Client::connect(url).await?;\n        if inner.dialect() != rusma::Dialect::{dialect} {{\n            return Err(rusma::Error::InvalidQuery(format!(\n                \"schema provider is {name} but the database connection is {{:?}}\",\n                inner.dialect()\n            )));\n        }}\n        Ok(Self {{ inner }})\n    }}\n"
+        "    pub async fn new(url: &str) -> rusma::Result<Self> {{\n        Self::new_with_options(url, rusma::ClientOptions::default()).await\n    }}\n\n    pub async fn new_with_options(url: &str, options: rusma::ClientOptions) -> rusma::Result<Self> {{\n        let inner = rusma::Client::connect_with(url, options).await?;\n        if inner.dialect() != rusma::Dialect::{dialect} {{\n            return Err(rusma::Error::InvalidQuery(format!(\n                \"schema provider is {name} but the database connection is {{:?}}\",\n                inner.dialect()\n            )));\n        }}\n        Ok(Self {{ inner }})\n    }}\n"
     );
     out.push_str(
         "    pub fn from_rusma(inner: rusma::Client) -> Self {\n        Self { inner }\n    }\n\n",

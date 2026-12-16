@@ -271,6 +271,55 @@ async fn self_relation_filters_correlate_the_inner_row() {
         .expect("nested where relation filter");
     assert_eq!(nested_where.len(), 1);
     assert_eq!(nested_where[0].id, root.id);
+
+    // Both directions on the same model run in one joined batch.
+    let with_both = db
+        .node()
+        .find_many()
+        .where_(NodeWhereInput {
+            id: Some(root.id.into()),
+            ..Default::default()
+        })
+        .include(NodeInclude {
+            parent: true,
+            children: true,
+        })
+        .exec()
+        .await
+        .expect("include both directions");
+    assert_eq!(with_both.len(), 1);
+    assert!(with_both[0].parent.is_none());
+    let children = with_both[0].children.as_ref().expect("children included");
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].id, child.id);
+
+    let child_row = db
+        .node()
+        .find_many()
+        .where_(NodeWhereInput {
+            id: Some(child.id.into()),
+            ..Default::default()
+        })
+        .include(NodeInclude {
+            parent: true,
+            children: true,
+        })
+        .exec()
+        .await
+        .expect("include parent and children");
+    assert_eq!(child_row.len(), 1);
+    assert_eq!(
+        child_row[0].parent.as_ref().expect("parent included").id,
+        root.id
+    );
+    assert_eq!(
+        child_row[0]
+            .children
+            .as_ref()
+            .expect("children included")
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
