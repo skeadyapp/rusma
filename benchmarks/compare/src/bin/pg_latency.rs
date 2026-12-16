@@ -43,11 +43,12 @@ async fn bench_prepared_pool(pool: &PgPool) -> Vec<f64> {
         let start = Instant::now();
         for index in 0..N {
             let id = (index % 10_000) as i32 + 1;
-            let _: PgRow = sqlx::query("SELECT \"id\", \"value\" FROM \"Latency\" WHERE \"id\" = $1")
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .expect("prepared");
+            let _: PgRow =
+                sqlx::query("SELECT \"id\", \"value\" FROM \"Latency\" WHERE \"id\" = $1")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .expect("prepared");
         }
         runs.push(qps(start.elapsed()));
     }
@@ -60,12 +61,13 @@ async fn bench_unnamed_pool(pool: &PgPool) -> Vec<f64> {
         let start = Instant::now();
         for index in 0..N {
             let id = (index % 10_000) as i32 + 1;
-            let _: PgRow = sqlx::query("SELECT \"id\", \"value\" FROM \"Latency\" WHERE \"id\" = $1")
-                .persistent(false)
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .expect("unnamed");
+            let _: PgRow =
+                sqlx::query("SELECT \"id\", \"value\" FROM \"Latency\" WHERE \"id\" = $1")
+                    .persistent(false)
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .expect("unnamed");
         }
         runs.push(qps(start.elapsed()));
     }
@@ -96,11 +98,12 @@ async fn bench_acquire(pool: &PgPool) -> Vec<f64> {
         for index in 0..N {
             let id = (index % 10_000) as i32 + 1;
             let mut connection = pool.acquire().await.expect("acquire");
-            let _: PgRow = sqlx::query("SELECT \"id\", \"value\" FROM \"Latency\" WHERE \"id\" = $1")
-                .bind(id)
-                .fetch_one(&mut *connection)
-                .await
-                .expect("acquire query");
+            let _: PgRow =
+                sqlx::query("SELECT \"id\", \"value\" FROM \"Latency\" WHERE \"id\" = $1")
+                    .bind(id)
+                    .fetch_one(&mut *connection)
+                    .await
+                    .expect("acquire query");
         }
         runs.push(qps(start.elapsed()));
     }
@@ -125,11 +128,12 @@ async fn bench_single_prepared(connection: &mut PgConnection) -> Vec<f64> {
         let start = Instant::now();
         for index in 0..N {
             let id = (index % 10_000) as i32 + 1;
-            let _: PgRow = sqlx::query("SELECT \"id\", \"value\" FROM \"Latency\" WHERE \"id\" = $1")
-                .bind(id)
-                .fetch_one(&mut *connection)
-                .await
-                .expect("single prepared");
+            let _: PgRow =
+                sqlx::query("SELECT \"id\", \"value\" FROM \"Latency\" WHERE \"id\" = $1")
+                    .bind(id)
+                    .fetch_one(&mut *connection)
+                    .await
+                    .expect("single prepared");
         }
         runs.push(qps(start.elapsed()));
     }
@@ -142,12 +146,13 @@ async fn bench_single_unnamed(connection: &mut PgConnection) -> Vec<f64> {
         let start = Instant::now();
         for index in 0..N {
             let id = (index % 10_000) as i32 + 1;
-            let _: PgRow = sqlx::query("SELECT \"id\", \"value\" FROM \"Latency\" WHERE \"id\" = $1")
-                .persistent(false)
-                .bind(id)
-                .fetch_one(&mut *connection)
-                .await
-                .expect("single unnamed");
+            let _: PgRow =
+                sqlx::query("SELECT \"id\", \"value\" FROM \"Latency\" WHERE \"id\" = $1")
+                    .persistent(false)
+                    .bind(id)
+                    .fetch_one(&mut *connection)
+                    .await
+                    .expect("single unnamed");
         }
         runs.push(qps(start.elapsed()));
     }
@@ -208,7 +213,10 @@ async fn run() {
         "prepared + no-test pool",
         bench_prepared_pool(&fast_pool).await,
     );
-    report("unnamed + no-test pool", bench_unnamed_pool(&fast_pool).await);
+    report(
+        "unnamed + no-test pool",
+        bench_unnamed_pool(&fast_pool).await,
+    );
     report("simple + no-test pool", bench_simple_pool(&fast_pool).await);
     report("acquire per query", bench_acquire(&pool).await);
     report("acquire only", bench_acquire_only(&fast_pool).await);
