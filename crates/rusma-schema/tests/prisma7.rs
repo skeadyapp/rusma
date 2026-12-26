@@ -655,6 +655,47 @@ model Post {
 "#,
             "RUS0142",
         ),
+        (
+            "emulated relations",
+            r#"
+datasource db {
+  provider     = "postgresql"
+  relationMode = "prisma"
+}
+model A {
+  id Int @id
+}
+"#,
+            "RUS0155",
+        ),
+        (
+            "datasource extensions",
+            r#"
+datasource db {
+  provider   = "postgresql"
+  extensions = [pg_trgm]
+}
+model A {
+  id Int @id
+}
+"#,
+            "RUS0156",
+        ),
+        (
+            "implicit many-to-many",
+            r#"
+datasource db { provider = "postgresql" }
+model Post {
+  id   Int    @id
+  tags Tag[]
+}
+model Tag {
+  id    Int    @id
+  posts Post[]
+}
+"#,
+            "RUS0157",
+        ),
     ];
 
     for (label, input, expected) in cases {
@@ -676,4 +717,107 @@ model Post {
             "{label}: diagnostics must use RUSxxxx codes: {diagnostics:?}"
         );
     }
+}
+
+#[test]
+fn datasource_relation_mode_and_implicit_many_to_many_messages() {
+    let schema = parse_and_validate(
+        r#"
+datasource db {
+  provider     = "sqlite"
+  relationMode = "foreignKeys"
+}
+model A {
+  id Int @id
+}
+"#,
+    )
+    .expect("relationMode = foreignKeys is the default");
+    assert!(format(&schema).contains("relationMode = \"foreignKeys\""));
+
+    let cases = [
+        (
+            "relationMode = prisma",
+            r#"
+datasource db {
+  provider     = "postgresql"
+  relationMode = "prisma"
+}
+model A { id Int @id }
+"#,
+            "RUS0155",
+            "not supported",
+        ),
+        (
+            "invalid relationMode",
+            r#"
+datasource db {
+  provider     = "postgresql"
+  relationMode = "bogus"
+}
+model A { id Int @id }
+"#,
+            "RUS0155",
+            "unsupported relationMode",
+        ),
+        (
+            "extensions",
+            r#"
+datasource db {
+  provider   = "postgresql"
+  extensions = [pg_trgm]
+}
+model A { id Int @id }
+"#,
+            "RUS0156",
+            "extensions",
+        ),
+        (
+            "implicit many-to-many",
+            r#"
+datasource db { provider = "postgresql" }
+model Post {
+  id   Int    @id
+  tags Tag[]
+}
+model Tag {
+  id    Int    @id
+  posts Post[]
+}
+"#,
+            "RUS0157",
+            "implicit many-to-many",
+        ),
+    ];
+    for (label, input, expected_code, needle) in cases {
+        let diagnostics = parse_and_validate(input)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: expected diagnostics"));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == expected_code
+                    && diagnostic.message.contains(needle)),
+            "{label}: expected {expected_code} containing `{needle}`, got {diagnostics:?}"
+        );
+    }
+
+    let diagnostics = parse_and_validate(
+        r#"
+datasource db {
+  provider = "postgresql"
+  schema   = "public"
+}
+model A { id Int @id }
+"#,
+    )
+    .expect_err("unknown key");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "RUS0152"
+                && diagnostic.message.contains("relationMode")
+                && diagnostic.message.contains("extensions")),
+        "{diagnostics:?}"
+    );
 }

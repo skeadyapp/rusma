@@ -386,14 +386,16 @@ enum PrismaError {
 }
 
 fn run_prisma_validate(path: &Path) -> Result<(), PrismaError> {
-    let mut command = match prisma_command() {
+    let args = [
+        std::ffi::OsStr::new("validate"),
+        std::ffi::OsStr::new("--schema"),
+        path.as_os_str(),
+    ];
+    let mut command = match prisma_command(&args) {
         Ok(command) => command,
         Err(error) => return Err(PrismaError::Unavailable(error)),
     };
     let status = command
-        .arg("validate")
-        .arg("--schema")
-        .arg(path)
         .status()
         .map_err(|error| PrismaError::Unavailable(error.to_string()))?;
     if status.success() {
@@ -404,7 +406,9 @@ fn run_prisma_validate(path: &Path) -> Result<(), PrismaError> {
 }
 
 #[cfg(windows)]
-fn prisma_command() -> Result<Command, String> {
+fn prisma_command(args: &[&std::ffi::OsStr]) -> Result<Command, String> {
+    use std::os::windows::process::CommandExt;
+
     // npm installs `prisma.cmd` on Windows, which CreateProcess cannot run
     // directly. Find it on PATH and let cmd.exe execute the batch shim.
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -423,19 +427,49 @@ fn prisma_command() -> Result<Command, String> {
                     });
                 if is_batch {
                     let mut command = Command::new("cmd");
-                    command.arg("/C").arg(&candidate);
+                    // cmd.exe has its own quoting rules; the C runtime escaping
+                    // `Command::arg` applies does not protect paths with spaces
+                    // here. `/D` disables AutoRun, `/S` makes quote stripping
+                    // predictable, and the outer quotes wrap the whole command.
+                    let mut line = format!("/D /S /C \"{}", quote_cmd_arg(candidate.as_os_str()));
+                    for arg in args {
+                        line.push(' ');
+                        line.push_str(&quote_cmd_arg(arg));
+                    }
+                    line.push('"');
+                    command.raw_arg(line);
                     return Ok(command);
                 }
-                return Ok(Command::new(candidate));
+                let mut command = Command::new(candidate);
+                command.args(args);
+                return Ok(command);
             }
         }
     }
     Err("prisma was not found on PATH".to_string())
 }
 
+#[cfg(windows)]
+fn quote_cmd_arg(value: &std::ffi::OsStr) -> String {
+    let text = value.to_string_lossy();
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for ch in text.chars() {
+        if ch == '"' {
+            quoted.push('"');
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 #[cfg(not(windows))]
-fn prisma_command() -> Result<Command, String> {
-    Ok(Command::new("prisma"))
+fn prisma_command(args: &[&std::ffi::OsStr]) -> Result<Command, String> {
+    let mut command = Command::new("prisma");
+    command.args(args);
+    Ok(command)
 }
 
 fn cmd_migrate(args: &[String]) -> i32 {
@@ -989,6 +1023,10 @@ fn write_schema(path: &Path, generated: &str) -> i32 {
             return 3;
         }
     };
+    if let Err(error) = rusma_codegen::check(&schema) {
+        eprintln!("{}: code generation check failed: {error}", path.display());
+        return 3;
+    }
     let formatted = rusma_schema::format(&schema);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()

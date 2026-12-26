@@ -116,6 +116,8 @@ Supported:
 Not supported yet:
 
 - PostgreSQL native enum columns and `@db.Date`/`@db.Time`; validation and `db pull` reject them explicitly. Use `String` for enum-like values and `DateTime` for timestamps.
+- Implicit many-to-many relations (`Post[]` on both sides with no `@relation` fields). Validation rejects them as unsupported (`RUS0157`); add an explicit join model with `@relation(fields: ..., references: ...)`.
+- Emulated relations (`relationMode = "prisma"`; `RUS0155`) and datasource `extensions` declarations (`RUS0156`). `relationMode = "foreignKeys"` is accepted because it matches Rusma's default. Create PostgreSQL extensions outside Rusma migrations.
 - `aggregate`, `group_by`, `distinct`, and cursor pagination.
 - Nested writes (`create` with nested `posts`).
 - Multi-file schemas, views, and composite types.
@@ -140,15 +142,15 @@ Not supported yet:
 
 Exit codes: `0` success, `1` formatting check failure or unknown command, `2` usage/config/I/O error, `3` schema or code generation error, `4` database connection error, `5` migration or introspection failure.
 
-Diagnostics use `RUSxxxx` codes: `RUS0001`-`RUS0004` and `RUS0010` cover lexer/parser errors; `RUS0100`-`RUS0154` cover datasource, type, relation, default, attribute, key, and mapping validation. New checks add new codes rather than reusing an old one for a different meaning.
+Diagnostics use `RUSxxxx` codes: `RUS0001`-`RUS0004` and `RUS0010` cover lexer/parser errors; `RUS0100`-`RUS0157` cover datasource, type, relation, default, attribute, key, and mapping validation. New checks add new codes rather than reusing an old one for a different meaning.
 
-`check` runs every check `generate` performs without writing files, so a schema that fails `generate` also fails `check` with exit code 3. Validation rejects multiple primary-key declarations, keys on relation or list fields, optional fields in `@@id`, empty or duplicate key blocks, duplicate unique criteria or constraint names, unknown datasource keys, `@@schema`/`@@fulltext`, and unsupported attribute arguments (`RUS0144`-`RUS0154`).
+`check` runs every check `generate` performs without writing files, so a schema that fails `generate` also fails `check` with exit code 3. Validation rejects multiple primary-key declarations, keys on relation or list fields, optional fields in `@@id`, empty or duplicate key blocks, duplicate unique criteria or constraint names, unknown datasource keys, `@@schema`/`@@fulltext`, and unsupported attribute arguments (`RUS0144`-`RUS0154`). `relationMode = "prisma"` (`RUS0155`), datasource `extensions` (`RUS0156`), and implicit many-to-many relations (`RUS0157`) are rejected as unsupported; `relationMode = "foreignKeys"` is accepted.
 
 Value flags (`--schema`, `--out`, `--name`, `--provider`, `--database-url`) require a value and exit 2 when the value is missing, empty, or replaced by another flag. Paths in `rusma.toml` must stay inside the project (`..` and absolute paths are rejected). `--schema` and `--out` cannot point at the project root; `--out .` and `--out ""` exit 2.
 
 For SQLite, `migrate deploy`, `migrate reset`, and `db pull` exit 4 when the database file is missing instead of creating an empty one. `migrate status` is read-only. `migrate reset --yes` on PostgreSQL drops only base tables in `public` (including `_rusma_migrations`) inside a transaction instead of running `DROP SCHEMA public CASCADE`; unrelated views, functions, extensions, ownership, and grants survive, while dependent objects follow PostgreSQL `CASCADE` rules. On SQLite it drops all user tables and views.
 
-`db pull` and `import sql` validate the generated schema, copy an existing schema to a new backup (`schema.prisma.bak`, then `.bak.1`, and so on; existing backups are never overwritten), and replace the schema through a temporary file and rename. A failed backup or validation aborts without touching the schema. `fmt` also writes through a temporary file and rename. `generate` removes staged `.rs.tmp` files and reports files already replaced when a rename fails.
+`db pull` and `import sql` validate and run code generation checks on the generated schema before touching files, copy an existing schema to a new backup (`schema.prisma.bak`, then `.bak.1`, and so on; existing backups are never overwritten), and replace the schema through a temporary file and rename. A failed validation, codegen check, or backup aborts with exit code 3 or 2 without touching the schema. `fmt` also writes through a temporary file and rename. `generate` removes staged `.rs.tmp` files and reports files already replaced when a rename fails.
 
 `import sql` accepts an optional `public.` qualifier on table, index, and `REFERENCES` names; other schemas are rejected. An unclosed `CREATE TABLE` is an error. The lexer and parser borrow tokens from the input where possible.
 

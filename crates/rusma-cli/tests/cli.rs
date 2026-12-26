@@ -749,6 +749,49 @@ fn check_prisma_runs_a_cmd_shim_on_path() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(windows)]
+#[test]
+fn check_prisma_runs_cmd_shim_with_spaces_in_bin_and_schema_paths() {
+    let dir = temp_dir("prisma-cmd-spaces");
+    let schema_dir = dir.join("schema dir");
+    fs::create_dir_all(&schema_dir).unwrap();
+    let schema_path = schema_dir.join("schema file.prisma");
+    fs::write(
+        &schema_path,
+        "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id Int @id\n}\n",
+    )
+    .unwrap();
+    let bin = dir.join("bin with space");
+    fs::create_dir_all(&bin).unwrap();
+    let marker = dir.join("prisma-args.txt");
+    fs::write(
+        bin.join("prisma.cmd"),
+        format!(
+            "@echo off\r\necho %* > \"{}\"\r\nexit /b 0\r\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rusma"))
+        .args([
+            "check",
+            "--prisma",
+            "--schema",
+            "schema dir/schema file.prisma",
+        ])
+        .current_dir(&dir)
+        .env("PATH", &bin)
+        .env("PATHEXT", ".CMD")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let args = fs::read_to_string(&marker).expect("prisma.cmd should run");
+    assert!(args.contains("validate"), "{args}");
+    assert!(args.contains("schema dir"), "{args}");
+    assert!(args.contains("schema file.prisma"), "{args}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn invalid_schema_exits_with_schema_code() {
     let dir = temp_dir("invalid");
@@ -1143,6 +1186,78 @@ fn import_sql_accepts_public_qualified_postgres_names() {
     assert!(schema.contains("@@index([authorId]"), "{schema}");
     let output = run(&dir, &["check", "--schema", "out.prisma"]);
     assert!(output.status.success(), "{}", stderr(&output));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_sql_does_not_save_schema_that_fails_codegen() {
+    let dir = temp_dir("import-codegen");
+    fs::write(
+        dir.join("input.sql"),
+        "CREATE TABLE \"Item\" (\"id\" INTEGER PRIMARY KEY, \"and\" TEXT NOT NULL);",
+    )
+    .unwrap();
+    let original = "original schema\n";
+    fs::write(dir.join("out.prisma"), original).unwrap();
+    let output = run(
+        &dir,
+        &[
+            "import",
+            "sql",
+            "input.sql",
+            "--provider",
+            "sqlite",
+            "--out",
+            "out.prisma",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("code generation check failed"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("out.prisma")).unwrap(),
+        original
+    );
+    assert!(!dir.join("out.prisma.bak").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn db_pull_does_not_save_schema_that_fails_codegen() {
+    let dir = temp_dir("pull-codegen");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"sqlite:dev.db\"\n",
+    )
+    .unwrap();
+    let db_url = format!(
+        "sqlite:{}",
+        dir.join("dev.db").to_string_lossy().replace('\\', "/")
+    );
+    let db = rusma::Client::connect(&db_url).await.expect("connect");
+    db.execute("CREATE TABLE \"Item\" (\"id\" INTEGER PRIMARY KEY, \"and\" TEXT NOT NULL)")
+        .await
+        .unwrap();
+    drop(db);
+    let original = "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel Keep {\n  id Int @id\n}\n";
+    fs::write(dir.join("prisma/schema.prisma"), original).unwrap();
+
+    let output = run(&dir, &["db", "pull"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("code generation check failed"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("prisma/schema.prisma")).unwrap(),
+        original
+    );
+    assert!(!dir.join("prisma/schema.prisma.bak").exists());
     let _ = fs::remove_dir_all(&dir);
 }
 

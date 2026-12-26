@@ -89,11 +89,38 @@ fn check_datasource(schema: &Schema, diags: &mut Vec<Diagnostic>) {
             // Prisma 7 deprecates url/directUrl/shadowDatabaseUrl. Accept them
             // for compatibility, but do not use them.
             "provider" | "url" | "directUrl" | "shadowDatabaseUrl" => {}
+            "relationMode" => match &entry.value {
+                Expr::String(value) if value == "foreignKeys" => {}
+                Expr::String(value) if value == "prisma" => push(
+                    diags,
+                    "RUS0155",
+                    "`relationMode = \"prisma\"` is not supported; Rusma uses database foreign keys (use `foreignKeys` or omit relationMode)",
+                    entry.span,
+                ),
+                Expr::String(value) => push(
+                    diags,
+                    "RUS0155",
+                    format!("unsupported relationMode `{value}`; only `foreignKeys` is supported"),
+                    entry.span,
+                ),
+                _ => push(
+                    diags,
+                    "RUS0155",
+                    "`relationMode` must be a string (`foreignKeys`)",
+                    entry.span,
+                ),
+            },
+            "extensions" => push(
+                diags,
+                "RUS0156",
+                "`extensions` in datasource is not supported; create PostgreSQL extensions outside Rusma migrations",
+                entry.span,
+            ),
             other => push(
                 diags,
                 "RUS0152",
                 format!(
-                    "unknown datasource key `{other}`; allowed keys are provider, url, directUrl, and shadowDatabaseUrl"
+                    "unknown datasource key `{other}`; recognized keys are provider, url, directUrl, shadowDatabaseUrl, relationMode, and extensions"
                 ),
                 entry.span,
             ),
@@ -1291,6 +1318,7 @@ fn check_named_relations(schema: &Schema, diags: &mut Vec<Diagnostic>) {
         target: String,
         name: Option<String>,
         owning: bool,
+        list: bool,
         span: Span,
     }
 
@@ -1321,6 +1349,7 @@ fn check_named_relations(schema: &Schema, diags: &mut Vec<Diagnostic>) {
                     target: field.ty.base.clone(),
                     name,
                     owning,
+                    list: field.is_list(),
                     span: field.span,
                 });
         }
@@ -1353,16 +1382,28 @@ fn check_named_relations(schema: &Schema, diags: &mut Vec<Diagnostic>) {
         }
         let owning_count = sides.iter().filter(|side| side.owning).count();
         if owning_count == 0 {
+            let implicit_many_to_many = sides.len() > 1 && sides.iter().all(|side| side.list);
             for side in &sides {
-                push(
-                    diags,
-                    "RUS0142",
-                    format!(
-                        "relation `{}.{}` has no owning `@relation(fields: ..., references: ...)` between `{left}` and `{right}`",
-                        side.model, side.field
-                    ),
-                    side.span,
-                );
+                if implicit_many_to_many {
+                    push(
+                        diags,
+                        "RUS0157",
+                        format!(
+                            "implicit many-to-many relation between `{left}` and `{right}` is not supported; add an explicit join model with `@relation(fields: ..., references: ...)`"
+                        ),
+                        side.span,
+                    );
+                } else {
+                    push(
+                        diags,
+                        "RUS0142",
+                        format!(
+                            "relation `{}.{}` has no owning `@relation(fields: ..., references: ...)` between `{left}` and `{right}`",
+                            side.model, side.field
+                        ),
+                        side.span,
+                    );
+                }
             }
             continue;
         }
