@@ -290,6 +290,17 @@ impl EnumDef {
     pub fn values(&self) -> impl Iterator<Item = &str> {
         self.variants.iter().map(|variant| variant.name.as_str())
     }
+
+    /// Database type name, from `@@map` or the enum name.
+    pub fn db_name(&self) -> &str {
+        self.attribute("map")
+            .and_then(Attribute::first_string)
+            .unwrap_or(&self.name)
+    }
+
+    pub fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.attributes.iter().find(|attr| attr.name == name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -299,6 +310,19 @@ pub struct EnumVariant {
     pub leading: Vec<Comment>,
     pub trailing: Option<Comment>,
     pub span: Span,
+}
+
+impl EnumVariant {
+    /// Database label, from `@map` or the variant name.
+    pub fn db_name(&self) -> &str {
+        self.attribute("map")
+            .and_then(Attribute::first_string)
+            .unwrap_or(&self.name)
+    }
+
+    pub fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.attributes.iter().find(|attr| attr.name == name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

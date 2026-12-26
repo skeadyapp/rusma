@@ -4,6 +4,9 @@
 
 ### Added
 
+- Native enums. PostgreSQL creates a real enum type (`CREATE TYPE`); SQLite stores the labels as `TEXT`. Enum values are scalar and optional only; lists are rejected (`RUS0112`). Generated code derives `Display`, `FromStr`, and `Default`, and `as_str()` returns the `@map` database label while `@@map` names the database type.
+- PostgreSQL `DateTime @db.Date` and `DateTime @db.Time`, mapped to `rusma::Date` and `rusma::Time`. `@db.Timetz` and `Date`/`Time` on SQLite are rejected (`RUS0143`, `RUS0109`).
+- `rusma::Param::Enum`/`NullEnum`, `Param::Date`/`Time`, matching `NullType` variants, row getters, and `DateColumn`/`TimeColumn` filters.
 - Named multi-relation support: relation sides pair by `@relation("Name")`, including named self-relations; ambiguous unnamed relations and duplicate inverse relation names are rejected with `RUS0142`.
 - Single-field `@@unique` and `@@id` criteria in `WhereUniqueInput`.
 - Rust identifier collision detection before code generation.
@@ -44,6 +47,5 @@
 
 ### Removed / Rejected
 
-- PostgreSQL native enum columns and `@db.Date` / `@db.Time` are rejected explicitly by validation and introspection (`RUS0112`, `RUS0143`). Use `String` and `DateTime`.
-- Enum fields are no longer accepted for PostgreSQL; enum blocks still parse and format.
 - Multiple primary-key declarations, keys on relation/list fields, optional `@@id` fields, duplicate unique criteria/names, unknown datasource keys, `@@schema`/`@@fulltext`, unsupported attribute arguments, `relationMode = "prisma"`, datasource `extensions`, and implicit many-to-many relations are rejected instead of silently generating or migrating them. Use an explicit join model for many-to-many and create extensions outside Rusma migrations.
+- Enum lists (`RUS0112`), `@db.Timetz` (`RUS0143`), and `@db.Date`/`@db.Time` on SQLite (`RUS0109`) are rejected.

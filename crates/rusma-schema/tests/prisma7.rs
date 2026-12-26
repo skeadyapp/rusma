@@ -251,22 +251,7 @@ model A {
             "RUS0129",
         ),
         (
-            "sqlite enum",
-            r#"
-datasource db { provider = "sqlite" }
-enum Role {
-  USER
-  ADMIN
-}
-model A {
-  id   Int  @id
-  role Role
-}
-"#,
-            "RUS0112",
-        ),
-        (
-            "postgresql native enum",
+            "enum list",
             r#"
 datasource db { provider = "postgresql" }
 enum Role {
@@ -274,19 +259,19 @@ enum Role {
   ADMIN
 }
 model A {
-  id   Int  @id
-  role Role
+  id    Int    @id
+  roles Role[]
 }
 "#,
             "RUS0112",
         ),
         (
-            "postgresql date native type",
+            "postgresql timetz native type",
             r#"
 datasource db { provider = "postgresql" }
 model A {
   id   Int      @id
-  day  DateTime @db.Date
+  at   DateTime @db.Timetz
 }
 "#,
             "RUS0143",

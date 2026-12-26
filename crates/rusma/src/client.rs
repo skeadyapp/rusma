@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlx::AssertSqlSafe;
@@ -861,6 +861,8 @@ impl_into_param!(f64, F64, F64);
 impl_into_param!(String, Text, Text);
 impl_into_param!(Vec<u8>, Bytes, Bytes);
 impl_into_param!(DateTime<Utc>, DateTime, DateTime);
+impl_into_param!(NaiveDate, Date, Date);
+impl_into_param!(NaiveTime, Time, Time);
 impl_into_param!(Decimal, Decimal, Decimal);
 impl_into_param!(Value, Json, Json);
 impl_into_param!(Uuid, Uuid, Uuid);
@@ -918,6 +920,12 @@ fn bind_postgres_params<'q>(
             Param::Text(value) => query.bind(value),
             Param::Bytes(value) => query.bind(value),
             Param::DateTime(value) => query.bind(value),
+            Param::Date(value) => query.bind(value),
+            Param::Time(value) => query.bind(value),
+            // Enum values travel as text; the SQL carries the cast to the
+            // enum type.
+            Param::Enum { value, .. } => query.bind(value),
+            Param::NullEnum(_) => query.bind(Option::<String>::None),
             Param::Decimal(value) => query.bind(value),
             Param::Json(value) => query.bind(value),
             Param::Uuid(value) => query.bind(value),
@@ -948,6 +956,8 @@ fn bind_postgres_null<'q>(
         NullType::Text => query.bind(Option::<String>::None),
         NullType::Bytes => query.bind(Option::<Vec<u8>>::None),
         NullType::DateTime => query.bind(Option::<DateTime<Utc>>::None),
+        NullType::Date => query.bind(Option::<NaiveDate>::None),
+        NullType::Time => query.bind(Option::<NaiveTime>::None),
         NullType::Decimal => query.bind(Option::<Decimal>::None),
         NullType::Json => query.bind(Option::<Value>::None),
         NullType::Uuid => query.bind(Option::<Uuid>::None),
@@ -992,6 +1002,10 @@ fn bind_sqlite_params<'q>(
             Param::Text(value) => query.bind(value),
             Param::Bytes(value) => query.bind(value),
             Param::DateTime(value) => query.bind(value),
+            Param::Date(value) => query.bind(value),
+            Param::Time(value) => query.bind(value),
+            Param::Enum { value, .. } => query.bind(value),
+            Param::NullEnum(_) => query.bind(Option::<String>::None),
             Param::Decimal(value) => query.bind(value.to_string()),
             Param::Json(value) => query.bind(value.to_string()),
             Param::Uuid(value) => query.bind(value.to_string()),

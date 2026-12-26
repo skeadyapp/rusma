@@ -72,6 +72,9 @@ impl SortOrder {
 pub trait Model: Sized + Send + Sync + 'static {
     const TABLE: &'static str;
     const COLUMNS: &'static [&'static str];
+    /// Columns stored as PostgreSQL enum types. Reads cast them to `text`
+    /// because the runtime decodes enums as strings.
+    const TEXT_COLUMNS: &'static [&'static str] = &[];
     const SELECT_ALL_SQL: &'static str;
     const FIND_UNIQUE_SQL: Option<&'static str>;
     const COUNT_SQL: &'static str;
@@ -141,12 +144,22 @@ fn columns_for<C: CreateInput>(mask: u128) -> Vec<&'static str> {
         .collect()
 }
 
+/// Push one selected column, casting PostgreSQL enum columns to `text` so the
+/// runtime can decode them as strings.
+fn push_select_column<M: Model>(builder: &mut SqlBuilder, column: &'static str) {
+    builder.push_ident(column);
+    if builder.dialect() == Dialect::Postgres && M::TEXT_COLUMNS.contains(&column) {
+        builder.push("::text AS ");
+        builder.push_ident(column);
+    }
+}
+
 pub fn push_columns<M: Model>(builder: &mut SqlBuilder) {
     for (index, column) in M::COLUMNS.iter().enumerate() {
         if index > 0 {
             builder.push(", ");
         }
-        builder.push_ident(column);
+        push_select_column::<M>(builder, column);
     }
 }
 
@@ -299,7 +312,7 @@ impl<'a, M: Model> FindMany<'a, M> {
             if index > 0 {
                 builder.push(", ");
             }
-            builder.push_ident(column);
+            push_select_column::<M>(&mut builder, column);
         }
         builder.push(" FROM ");
         builder.push_ident(M::TABLE);
@@ -441,7 +454,7 @@ impl<'a, M: Model> FindUnique<'a, M> {
             if index > 0 {
                 builder.push(", ");
             }
-            builder.push_ident(column);
+            push_select_column::<M>(&mut builder, column);
         }
         builder.push(" FROM ");
         builder.push_ident(M::TABLE);

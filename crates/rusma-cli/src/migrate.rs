@@ -5,7 +5,9 @@ use std::fs;
 use std::path::Path;
 
 use rusma::{Client, Dialect};
-use rusma_schema::ddl::{Column, ColumnType, ForeignKey, Index, IndexColumn, Table, quote};
+use rusma_schema::ddl::{
+    Column, ColumnType, EnumType, ForeignKey, Index, IndexColumn, Table, quote,
+};
 use rusma_schema::{Expr, Field, Model, Provider, Schema};
 
 pub fn tables_from_schema(schema: &Schema, provider: Provider) -> Result<Vec<Table>, String> {
@@ -62,7 +64,7 @@ fn table_from_model(model: &Model, schema: &Schema, provider: Provider) -> Resul
             name: field.db_name().to_string(),
             ty,
             nullable: field.is_optional(),
-            default: column_default(field),
+            default: column_default(field, schema),
             auto_increment,
         });
     }
@@ -202,7 +204,17 @@ fn table_from_model(model: &Model, schema: &Schema, provider: Provider) -> Resul
 }
 
 fn column_type(field: &Field, schema: &Schema, provider: Provider) -> ColumnType {
-    if schema.enum_def(&field.ty.base).is_some() {
+    if let Some(en) = schema.enum_def(&field.ty.base) {
+        if provider == Provider::Postgresql {
+            return ColumnType::Enum(rusma_schema::ddl::EnumType {
+                name: en.db_name().to_string(),
+                values: en
+                    .variants
+                    .iter()
+                    .map(|variant| variant.db_name().to_string())
+                    .collect(),
+            });
+        }
         return ColumnType::Text;
     }
     if let Some(native) = field
@@ -253,7 +265,7 @@ fn column_type(field: &Field, schema: &Schema, provider: Provider) -> ColumnType
     }
 }
 
-fn column_default(field: &Field) -> Option<String> {
+fn column_default(field: &Field, schema: &Schema) -> Option<String> {
     if field.has_attribute("updatedAt") {
         return Some("CURRENT_TIMESTAMP".into());
     }
@@ -276,7 +288,16 @@ fn column_default(field: &Field) -> Option<String> {
         } else {
             "false".into()
         }),
-        Expr::Ident(value) => Some(format!("'{}'", value.replace('\'', "''"))),
+        Expr::Ident(value) => {
+            // `@default(USER)` names a Prisma variant; the column stores the
+            // `@map` label when the variant has one.
+            let label = schema
+                .enum_def(&field.ty.base)
+                .and_then(|en| en.variants.iter().find(|variant| variant.name == *value))
+                .map(|variant| variant.db_name())
+                .unwrap_or(value);
+            Some(format!("'{}'", label.replace('\'', "''")))
+        }
         _ => None,
     }
 }
@@ -328,13 +349,32 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
         .await
         .map_err(|error| error.to_string())?;
 
+    let mut enums: BTreeMap<String, EnumType> = BTreeMap::new();
+    let enum_rows: Vec<(String, String)> = client
+        .query_raw(
+            "SELECT t.typname, e.enumlabel \
+             FROM pg_type t \
+             JOIN pg_enum e ON e.enumtypid = t.oid \
+             JOIN pg_namespace n ON n.oid = t.typnamespace \
+             WHERE n.nspname = 'public' \
+             ORDER BY t.typname, e.enumsortorder",
+        )
+        .fetch_all()
+        .await
+        .map_err(|error| error.to_string())?;
+    for (name, label) in enum_rows {
+        enums
+            .entry(name.clone())
+            .or_insert_with(|| EnumType {
+                name,
+                values: Vec::new(),
+            })
+            .values
+            .push(label);
+    }
+
     let mut tables: BTreeMap<String, Table> = BTreeMap::new();
     for (table_name, column_name, data_type, udt_name, is_nullable, default) in columns {
-        if data_type.eq_ignore_ascii_case("user-defined") {
-            return Err(format!(
-                "PostgreSQL column `{table_name}.{column_name}` uses native enum/user-defined type `{udt_name}`, which Rusma does not support; store enum values as text and map the field to String"
-            ));
-        }
         let entry = tables.entry(table_name.clone()).or_insert_with(|| Table {
             name: table_name.clone(),
             columns: Vec::new(),
@@ -347,13 +387,14 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
             .as_deref()
             .is_some_and(|value| value.contains("nextval"));
         let ty = if data_type == "ARRAY" {
+            let element = udt_name.strip_prefix('_').unwrap_or(&udt_name);
+            if enums.contains_key(element) {
+                return Err(format!(
+                    "PostgreSQL array column `{table_name}.{column_name}` uses enum type `{element}`; enum lists are not supported"
+                ));
+            }
             let inner = postgres_array_type(&udt_name);
             match inner {
-                ColumnType::Date | ColumnType::Time => {
-                    return Err(format!(
-                        "PostgreSQL DATE/TIME column `{table_name}.{column_name}` is not supported; use TIMESTAMP or TIMESTAMPTZ"
-                    ));
-                }
                 ColumnType::Unsupported(name) => {
                     return Err(format!(
                         "PostgreSQL array column `{table_name}.{column_name}` uses unsupported element type `{name}`"
@@ -361,14 +402,18 @@ async fn introspect_postgres(client: &Client) -> Result<Vec<Table>, String> {
                 }
                 inner => ColumnType::Array(Box::new(inner)),
             }
+        } else if data_type.eq_ignore_ascii_case("user-defined") {
+            match enums.get(&udt_name) {
+                Some(enum_type) => ColumnType::Enum(enum_type.clone()),
+                None => {
+                    return Err(format!(
+                        "PostgreSQL column `{table_name}.{column_name}` uses user-defined type `{udt_name}`, which Rusma does not support"
+                    ));
+                }
+            }
         } else {
             let ty = postgres_type(&data_type);
             match ty {
-                ColumnType::Date | ColumnType::Time => {
-                    return Err(format!(
-                        "PostgreSQL DATE/TIME column `{table_name}.{column_name}` is not supported; use TIMESTAMP or TIMESTAMPTZ"
-                    ));
-                }
                 ColumnType::Unsupported(name) => {
                     return Err(format!(
                         "PostgreSQL column `{table_name}.{column_name}` uses unsupported type `{name}`"
@@ -617,6 +662,16 @@ fn same_action(left: Option<&str>, right: Option<&str>) -> bool {
     left.unwrap_or("").eq_ignore_ascii_case(right.unwrap_or(""))
 }
 
+/// Compare column types, treating an enum as its storage type so a label change
+/// is reported once by the enum warning instead of again as a type change.
+fn type_changed(old: &ColumnType, new: &ColumnType) -> bool {
+    match (old, new) {
+        (ColumnType::Enum(left), ColumnType::Enum(right)) => left.name != right.name,
+        (ColumnType::Enum(_), ColumnType::Text) | (ColumnType::Text, ColumnType::Enum(_)) => false,
+        _ => old != new,
+    }
+}
+
 fn same_foreign_key_columns(left: &ForeignKey, right: &ForeignKey) -> bool {
     left.columns == right.columns
         && left.ref_table == right.ref_table
@@ -637,6 +692,30 @@ pub fn diff(current: &[Table], desired: &[Table], dialect: &str) -> Diff {
     let desired_names: HashSet<&str> = desired.iter().map(|table| table.name.as_str()).collect();
     let mut statements = Vec::new();
     let mut warnings = Vec::new();
+    // PostgreSQL needs every enum type before the first table that uses it.
+    for enum_type in rusma_schema::ddl::enum_types(desired) {
+        match current
+            .iter()
+            .flat_map(|table| table.columns.iter())
+            .find_map(|column| match &column.ty {
+                ColumnType::Enum(existing) if existing.name == enum_type.name => Some(existing),
+                _ => None,
+            }) {
+            None => {
+                if let Some(create) = enum_type.render_create(dialect) {
+                    statements.push(create);
+                }
+            }
+            Some(existing) => {
+                if existing.values != enum_type.values {
+                    warnings.push(format!(
+                        "enum `{}` value change is not applied; add or remove the labels with SQL",
+                        enum_type.name
+                    ));
+                }
+            }
+        }
+    }
     for table in current {
         if !desired_names.contains(table.name.as_str()) {
             warnings.push(format!(
@@ -676,7 +755,7 @@ pub fn diff(current: &[Table], desired: &[Table], dialect: &str) -> Diff {
                             statements.push(table.render_add_column(column, dialect));
                         }
                         Some(old) => {
-                            if old.ty != column.ty {
+                            if type_changed(&old.ty, &column.ty) {
                                 warnings.push(format!(
                                     "type change on `{}.{}` is not applied",
                                     table.name, column.name
@@ -1572,14 +1651,41 @@ mod tests {
             "DROP TABLE IF EXISTS \"NativeEnumProbe\"",
             "DROP TYPE IF EXISTS \"MoodProbe\"",
             "CREATE TYPE \"MoodProbe\" AS ENUM ('happy', 'sad')",
-            "CREATE TABLE \"NativeEnumProbe\" (\"id\" INTEGER PRIMARY KEY, \"mood\" \"MoodProbe\" NOT NULL)",
+            "CREATE TABLE \"NativeEnumProbe\" (\"id\" INTEGER PRIMARY KEY, \"mood\" \"MoodProbe\" NOT NULL, \"other\" \"MoodProbe\")",
         ] {
             client.execute(statement).await.expect(statement);
         }
-        let error = introspect(&client, Provider::Postgresql)
+        let tables = introspect(&client, Provider::Postgresql)
             .await
-            .expect_err("native enum must be rejected");
-        assert!(error.contains("native enum"), "{error}");
+            .expect("native enum is importable");
+        let probe = tables
+            .iter()
+            .find(|table| table.name == "NativeEnumProbe")
+            .expect("probe table");
+        assert_eq!(
+            probe.columns[1].ty,
+            ColumnType::Enum(EnumType {
+                name: "MoodProbe".into(),
+                values: vec!["happy".into(), "sad".into()],
+            }),
+            "{:?}",
+            probe.columns[1].ty
+        );
+        assert!(probe.columns[2].nullable);
+        let only = |name: &str| {
+            tables
+                .iter()
+                .filter(|table| table.name == name)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let schema = rusma_schema::import::to_prisma_schema(&only("NativeEnumProbe"), "postgresql");
+        assert!(schema.contains("enum MoodProbe"), "{schema}");
+        assert!(schema.contains("mood MoodProbe"), "{schema}");
+        assert!(
+            rusma_schema::parse_and_validate(&schema).is_ok(),
+            "imported enum schema must validate:\n{schema}"
+        );
         for statement in [
             "DROP TABLE IF EXISTS \"NativeEnumProbe\"",
             "DROP TYPE IF EXISTS \"MoodProbe\"",
@@ -1597,10 +1703,23 @@ mod tests {
             )
             .await
             .unwrap();
-        let error = introspect(&client, Provider::Postgresql)
+        let tables = introspect(&client, Provider::Postgresql)
             .await
-            .expect_err("DATE/TIME must be rejected");
-        assert!(error.contains("DATE/TIME"), "{error}");
+            .expect("DATE/TIME is importable");
+        let probe = tables
+            .iter()
+            .find(|table| table.name == "DateTimeProbe")
+            .expect("probe table");
+        assert_eq!(probe.columns[1].ty, ColumnType::Date);
+        assert_eq!(probe.columns[2].ty, ColumnType::Time);
+        let probe_table = vec![probe.clone()];
+        let schema = rusma_schema::import::to_prisma_schema(&probe_table, "postgresql");
+        assert!(schema.contains("@db.Date"), "{schema}");
+        assert!(schema.contains("@db.Time"), "{schema}");
+        assert!(
+            rusma_schema::parse_and_validate(&schema).is_ok(),
+            "imported date/time schema must validate:\n{schema}"
+        );
         client
             .execute("DROP TABLE IF EXISTS \"DateTimeProbe\"")
             .await
@@ -1747,6 +1866,107 @@ model Profile {
     fn rejects_migration_names_that_escape_the_directory() {
         assert!(write_migration(Path::new("."), "../evil", &[]).is_err());
         assert!(write_migration(Path::new("."), "", &[]).is_err());
+    }
+
+    #[test]
+    fn diff_creates_enum_types_before_tables_and_warns_on_label_changes() {
+        let role = |values: &[&str]| EnumType {
+            name: "Role".into(),
+            values: values.iter().map(|value| value.to_string()).collect(),
+        };
+        let item = |values: &[&str]| Table {
+            name: "Item".to_string(),
+            columns: vec![
+                Column {
+                    name: "id".to_string(),
+                    ty: ColumnType::Integer,
+                    nullable: false,
+                    default: None,
+                    auto_increment: false,
+                },
+                Column {
+                    name: "role".to_string(),
+                    ty: ColumnType::Enum(role(values)),
+                    nullable: false,
+                    default: None,
+                    auto_increment: false,
+                },
+            ],
+            primary_key: vec!["id".to_string()],
+            unique: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+        };
+
+        // New type and table: the type has to exist before the column uses it.
+        let postgres = diff(&[], &[item(&["USER", "ADMIN"])], "postgresql");
+        assert_eq!(
+            postgres.statements.first().map(String::as_str),
+            Some("CREATE TYPE \"Role\" AS ENUM ('USER', 'ADMIN')"),
+            "{:?}",
+            postgres.statements
+        );
+        assert!(
+            postgres
+                .statements
+                .iter()
+                .any(|statement| statement.contains("CREATE TABLE \"Item\"")),
+            "{:?}",
+            postgres.statements
+        );
+
+        // SQLite has no enum type, so the table alone is created.
+        let sqlite = diff(&[], &[item(&["USER", "ADMIN"])], "sqlite");
+        assert_eq!(sqlite.statements.len(), 1, "{:?}", sqlite.statements);
+        assert!(sqlite.statements[0].contains("\"role\" TEXT NOT NULL"));
+    }
+
+    #[test]
+    fn diff_warns_when_enum_labels_change() {
+        let role = |values: &[&str]| EnumType {
+            name: "Role".into(),
+            values: values.iter().map(|value| value.to_string()).collect(),
+        };
+        let item = |values: &[&str]| Table {
+            name: "Item".to_string(),
+            columns: vec![
+                Column {
+                    name: "id".to_string(),
+                    ty: ColumnType::Integer,
+                    nullable: false,
+                    default: None,
+                    auto_increment: false,
+                },
+                Column {
+                    name: "role".to_string(),
+                    ty: ColumnType::Enum(role(values)),
+                    nullable: false,
+                    default: None,
+                    auto_increment: false,
+                },
+            ],
+            primary_key: vec!["id".to_string()],
+            unique: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+        };
+        let current = vec![item(&["USER"])];
+        let desired = vec![item(&["USER", "ADMIN"])];
+        let diff = diff(&current, &desired, "postgresql");
+        assert!(
+            diff.warnings
+                .iter()
+                .any(|warning| warning.contains("enum `Role`")),
+            "{:?}",
+            diff.warnings
+        );
+        assert!(
+            diff.statements
+                .iter()
+                .all(|statement| !statement.contains("CREATE TYPE")),
+            "{:?}",
+            diff.statements
+        );
     }
 
     #[test]

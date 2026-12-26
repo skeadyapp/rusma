@@ -459,11 +459,19 @@ fn check_native_type(
             attribute.span,
         );
     }
-    if is_pg && matches!(native, "Date" | "Time" | "Timetz") {
+    if is_pg && matches!(native, "Date" | "Time" | "Timetz") && field.ty.base != "DateTime" {
+        push(
+            diags,
+            "RUS0110",
+            format!("`@db.{native}` is only valid on DateTime fields"),
+            attribute.span,
+        );
+    }
+    if is_pg && native == "Timetz" {
         push(
             diags,
             "RUS0143",
-            format!("PostgreSQL `@db.{native}` is not supported yet; use DateTime"),
+            "PostgreSQL `@db.Timetz` is not supported yet; use `@db.Time`",
             attribute.span,
         );
     }
@@ -500,14 +508,14 @@ fn check_field_type(
         return;
     }
     if index.is_enum(&field.ty.base) {
-        let message = match provider {
-            Some(Provider::Sqlite) => "SQLite does not support enums",
-            Some(Provider::Postgresql) => {
-                "PostgreSQL native enum columns are not supported; use String and validate values in Rust"
-            }
-            None => "enums are not supported",
-        };
-        push(diags, "RUS0112", message, field.span);
+        if field.is_list() {
+            push(
+                diags,
+                "RUS0112",
+                "enum lists are not supported; use a scalar enum field",
+                field.span,
+            );
+        }
         return;
     }
     if index.is_model(&field.ty.base) {
@@ -615,7 +623,10 @@ fn check_default(
             other => {
                 if let Some(en) = schema.enum_def(other) {
                     match value {
-                        Expr::Ident(value) => en.values().any(|candidate| candidate == value),
+                        Expr::Ident(value) => en
+                            .variants
+                            .iter()
+                            .any(|variant| variant.name == *value || variant.db_name() == value),
                         _ => false,
                     }
                 } else {
@@ -1242,12 +1253,25 @@ fn check_enum(en: &crate::ast::EnumDef, diags: &mut Vec<Diagnostic>) {
         );
     }
     let mut seen = HashSet::new();
+    let mut db_seen = HashSet::new();
     for variant in &en.variants {
         if !seen.insert(variant.name.as_str()) {
             push(
                 diags,
                 "RUS0135",
                 format!("enum value `{}` is declared more than once", variant.name),
+                variant.span,
+            );
+        }
+        if !db_seen.insert(variant.db_name()) {
+            push(
+                diags,
+                "RUS0135",
+                format!(
+                    "enum value `{}` maps to database value `{}`, which is already used",
+                    variant.name,
+                    variant.db_name()
+                ),
                 variant.span,
             );
         }
@@ -1485,6 +1509,7 @@ fn check_named_relations(schema: &Schema, diags: &mut Vec<Diagnostic>) {
 
 fn check_mapped_names(schema: &Schema, diags: &mut Vec<Diagnostic>) {
     let mut models: HashMap<&str, Span> = HashMap::new();
+    let mut table_names: HashMap<&str, Span> = HashMap::new();
     for model in schema.models() {
         if let Some(previous) = models.insert(model.db_name(), model.span) {
             push(
@@ -1499,6 +1524,7 @@ fn check_mapped_names(schema: &Schema, diags: &mut Vec<Diagnostic>) {
                 model.span,
             );
         }
+        table_names.insert(model.db_name(), model.span);
         let mut fields: HashMap<&str, Span> = HashMap::new();
         for field in &model.fields {
             if let Some(previous) = fields.insert(field.db_name(), field.span) {
@@ -1515,6 +1541,21 @@ fn check_mapped_names(schema: &Schema, diags: &mut Vec<Diagnostic>) {
                     field.span,
                 );
             }
+        }
+    }
+    for en in schema.enums() {
+        if let Some(previous) = table_names.insert(en.db_name(), en.span) {
+            push(
+                diags,
+                "RUS0138",
+                format!(
+                    "database type name `{}` is already used by another type (first at {}:{})",
+                    en.db_name(),
+                    previous.line,
+                    previous.col
+                ),
+                en.span,
+            );
         }
     }
 }

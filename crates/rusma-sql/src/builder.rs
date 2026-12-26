@@ -19,6 +19,8 @@ pub enum NullType {
     Text,
     Bytes,
     DateTime,
+    Date,
+    Time,
     Decimal,
     Json,
     Uuid,
@@ -44,6 +46,17 @@ pub enum Param {
     Text(String),
     Bytes(Vec<u8>),
     DateTime(chrono::DateTime<chrono::Utc>),
+    Date(chrono::NaiveDate),
+    Time(chrono::NaiveTime),
+    /// An enum value, sent as its database label. `type_name` is the
+    /// PostgreSQL enum type; PostgreSQL needs the bind cast to it because the
+    /// driver sends it as text.
+    Enum {
+        value: String,
+        type_name: &'static str,
+    },
+    /// A NULL for an enum column. PostgreSQL needs the cast to type the NULL.
+    NullEnum(&'static str),
     Decimal(rust_decimal::Decimal),
     Json(serde_json::Value),
     Uuid(uuid::Uuid),
@@ -69,6 +82,10 @@ impl fmt::Display for Param {
             Param::Text(value) => write!(f, "{value}"),
             Param::Bytes(value) => write!(f, "<{} bytes>", value.len()),
             Param::DateTime(value) => write!(f, "{value}"),
+            Param::Date(value) => write!(f, "{value}"),
+            Param::Time(value) => write!(f, "{value}"),
+            Param::Enum { value, .. } => write!(f, "{value}"),
+            Param::NullEnum(_) => f.write_str("NULL"),
             Param::Decimal(value) => write!(f, "{value}"),
             Param::Json(value) => write!(f, "{value}"),
             Param::Uuid(value) => write!(f, "{value}"),
@@ -306,6 +323,15 @@ impl SqlBuilder {
         match self.dialect {
             Dialect::Postgres => {
                 let _ = fmt::Write::write_fmt(&mut self.sql, format_args!("${}", self.next_param));
+                // Enum binds travel as text, so PostgreSQL needs the cast to
+                // the enum type for writes, comparisons and IN lists alike.
+                match &param {
+                    Param::Enum { type_name, .. } | Param::NullEnum(type_name) => {
+                        self.sql.push_str("::");
+                        write_quoted(&mut self.sql, type_name);
+                    }
+                    _ => {}
+                }
             }
             Dialect::Sqlite => self.sql.push('?'),
         }
@@ -478,5 +504,56 @@ mod tests {
         builder.restore(mark);
         assert_eq!(builder.sql(), "SELECT * FROM t");
         assert!(builder.params().is_empty());
+    }
+
+    #[test]
+    fn enum_params_cast_to_the_enum_type_on_postgres() {
+        let mut builder = SqlBuilder::new(Dialect::Postgres);
+        builder.begin_condition();
+        builder.push_eq(
+            "role",
+            Param::Enum {
+                value: "admin".into(),
+                type_name: "UserRole",
+            },
+        );
+        builder.begin_condition();
+        builder.push_eq("role", Param::NullEnum("UserRole"));
+        let (sql, params) = builder.finish();
+        assert_eq!(
+            sql,
+            "\"role\" = $1::\"UserRole\" AND \"role\" = $2::\"UserRole\""
+        );
+        assert_eq!(params.len(), 2);
+    }
+
+    #[test]
+    fn enum_params_stay_plain_on_sqlite() {
+        let mut builder = SqlBuilder::new(Dialect::Sqlite);
+        builder.push_eq(
+            "role",
+            Param::Enum {
+                value: "admin".into(),
+                type_name: "UserRole",
+            },
+        );
+        let (sql, _) = builder.finish();
+        assert_eq!(sql, "\"role\" = ?");
+    }
+
+    #[test]
+    fn enum_params_never_become_arrays() {
+        let values = vec![
+            Param::Enum {
+                value: "a".into(),
+                type_name: "E",
+            },
+            Param::Enum {
+                value: "b".into(),
+                type_name: "E",
+            },
+        ];
+        assert!(!array_ready(&values));
+        assert!(array_param(&values).is_none());
     }
 }

@@ -147,17 +147,72 @@ model Post {
 }
 
 #[test]
-fn rejects_sqlite_enums() {
+fn accepts_enums_on_both_providers() {
     let input = r#"
 datasource db { provider = "sqlite" }
-enum Role { USER ADMIN }
+enum Role {
+  USER
+  ADMIN @map("admin")
+}
 model User {
   id   Int  @id
-  role Role
+  role Role @default(USER)
+}
+"#;
+    let schema = parse_and_validate(input).expect("SQLite enums map to TEXT");
+    let role = schema.enum_def("Role").expect("enum");
+    assert_eq!(role.db_name(), "Role");
+    assert_eq!(role.variants[1].db_name(), "admin");
+
+    let postgres = r#"
+datasource db { provider = "postgresql" }
+model Item {
+  id  Int      @id
+  day DateTime @db.Date
+  at  DateTime @db.Time
+}
+"#;
+    parse_and_validate(postgres).expect("PostgreSQL date and time");
+}
+
+#[test]
+fn rejects_enum_defaults_that_are_not_labels() {
+    let input = r#"
+datasource db { provider = "postgresql" }
+enum Role {
+  USER
+  ADMIN @map("admin")
+}
+model User {
+  id   Int  @id
+  role Role @default(BOGUS)
 }
 "#;
     let diagnostics = parse_and_validate(input).unwrap_err();
-    assert!(diagnostics.iter().any(|d| d.code == "RUS0112"));
+    assert!(
+        diagnostics.iter().any(|d| d.code == "RUS0117"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn rejects_enum_lists() {
+    let input = r#"
+datasource db { provider = "postgresql" }
+enum Role {
+  USER
+  ADMIN
+}
+model User {
+  id    Int    @id
+  roles Role[]
+}
+"#;
+    let diagnostics = parse_and_validate(input).unwrap_err();
+    assert!(
+        diagnostics.iter().any(|d| d.code == "RUS0112"),
+        "{diagnostics:?}"
+    );
 }
 
 #[test]

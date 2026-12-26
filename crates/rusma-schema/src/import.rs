@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use crate::ddl::{Column, ColumnType, ForeignKey, Index, IndexColumn, Table};
+use crate::ddl::{Column, ColumnType, EnumType, ForeignKey, Index, IndexColumn, Table};
 use crate::formatter::quote_string;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +35,10 @@ impl Tok<'_> {
 
 pub fn parse_sql(input: &str) -> Result<Vec<Table>, String> {
     let tokens = lex(input)?;
+    let mut enums: Vec<EnumType> = Vec::new();
+    // Pre-scan `CREATE TYPE ... AS ENUM` so column definitions can resolve the
+    // type names even when the type is declared after the table.
+    collect_enum_types(&tokens, &mut enums)?;
     let mut tables: Vec<Table> = Vec::new();
     let mut indexes: Vec<(String, Index)> = Vec::new();
     let mut position = 0;
@@ -44,7 +48,7 @@ pub fn parse_sql(input: &str) -> Result<Vec<Table>, String> {
                 position += 1;
                 if matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("TABLE"))
                 {
-                    let (table, next) = parse_create_table(&tokens, position + 1)?;
+                    let (table, next) = parse_create_table(&tokens, position + 1, &enums)?;
                     tables.push(table);
                     position = next;
                 } else if matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("UNIQUE") || value.eq_ignore_ascii_case("INDEX"))
@@ -72,6 +76,53 @@ pub fn parse_sql(input: &str) -> Result<Vec<Table>, String> {
         }
     }
     Ok(tables)
+}
+
+/// Read `CREATE TYPE <name> AS ENUM (...)` statements into their labels.
+fn collect_enum_types(tokens: &[Tok<'_>], enums: &mut Vec<EnumType>) -> Result<(), String> {
+    let mut position = 0;
+    while position < tokens.len() {
+        let is_create_type = matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("CREATE"))
+            && matches!(tokens.get(position + 1), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("TYPE"));
+        if !is_create_type {
+            position += 1;
+            continue;
+        }
+        let mut cursor = position + 2;
+        if matches!(tokens.get(cursor), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("IF"))
+        {
+            cursor += 1;
+            if matches!(tokens.get(cursor), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("NOT"))
+            {
+                cursor += 1;
+            }
+            if matches!(tokens.get(cursor), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("EXISTS"))
+            {
+                cursor += 1;
+            }
+        }
+        let name = parse_qualified_name(tokens, &mut cursor, "CREATE TYPE")?;
+        let is_enum = matches!(tokens.get(cursor), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("AS"))
+            && matches!(tokens.get(cursor + 1), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("ENUM"))
+            && matches!(tokens.get(cursor + 2), Some(Tok::Sym('(')));
+        if !is_enum {
+            position = skip_statement(tokens, position + 1);
+            continue;
+        }
+        let mut values = Vec::new();
+        let mut index = cursor + 3;
+        while let Some(token) = tokens.get(index) {
+            match token {
+                Tok::Str(value) => values.push(value.to_string()),
+                Tok::Sym(')') => break,
+                _ => {}
+            }
+            index += 1;
+        }
+        enums.push(EnumType { name, values });
+        position = index + 1;
+    }
+    Ok(())
 }
 
 /// Read an identifier, optionally prefixed by the `public.` schema that
@@ -105,7 +156,11 @@ fn parse_qualified_name(
     }
 }
 
-fn parse_create_table(tokens: &[Tok<'_>], mut position: usize) -> Result<(Table, usize), String> {
+fn parse_create_table(
+    tokens: &[Tok<'_>],
+    mut position: usize,
+    enums: &[EnumType],
+) -> Result<(Table, usize), String> {
     if matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("IF")) {
         position += 1;
         if matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("NOT"))
@@ -138,7 +193,7 @@ fn parse_create_table(tokens: &[Tok<'_>], mut position: usize) -> Result<(Table,
             Tok::Sym('(') => depth += 1,
             Tok::Sym(')') if depth == 0 => {
                 if start < position {
-                    parse_definition(&tokens[start..position], &mut table)?;
+                    parse_definition(&tokens[start..position], &mut table, enums)?;
                 }
                 position += 1;
                 closed = true;
@@ -146,7 +201,7 @@ fn parse_create_table(tokens: &[Tok<'_>], mut position: usize) -> Result<(Table,
             }
             Tok::Sym(')') => depth = depth.saturating_sub(1),
             Tok::Sym(',') if depth == 0 => {
-                parse_definition(&tokens[start..position], &mut table)?;
+                parse_definition(&tokens[start..position], &mut table, enums)?;
                 start = position + 1;
             }
             _ => {}
@@ -313,7 +368,11 @@ fn skip_statement(tokens: &[Tok<'_>], start: usize) -> usize {
     position
 }
 
-fn parse_definition(tokens: &[Tok<'_>], table: &mut Table) -> Result<(), String> {
+fn parse_definition(
+    tokens: &[Tok<'_>],
+    table: &mut Table,
+    enums: &[EnumType],
+) -> Result<(), String> {
     if tokens.is_empty() {
         return Ok(());
     }
@@ -342,7 +401,7 @@ fn parse_definition(tokens: &[Tok<'_>], table: &mut Table) -> Result<(), String>
             return Ok(());
         }
     }
-    parse_column(tokens, table)
+    parse_column(tokens, table, enums)
 }
 
 fn parse_foreign_key(tokens: &[Tok<'_>], position: usize, table: &mut Table) -> Result<(), String> {
@@ -413,7 +472,7 @@ fn find_action(tokens: &[Tok<'_>], start: usize, action: &str) -> Option<String>
     None
 }
 
-fn parse_column(tokens: &[Tok<'_>], table: &mut Table) -> Result<(), String> {
+fn parse_column(tokens: &[Tok<'_>], table: &mut Table, enums: &[EnumType]) -> Result<(), String> {
     let name = tokens
         .first()
         .and_then(Tok::ident)
@@ -443,7 +502,22 @@ fn parse_column(tokens: &[Tok<'_>], table: &mut Table) -> Result<(), String> {
                 }
                 type_words.push(inner);
             }
-            Tok::QuotedIdent(value) => type_words.push(value.to_string()),
+            Tok::QuotedIdent(value) => {
+                // `TEXT[]` lexes the brackets as an empty quoted identifier,
+                // because SQL Server-style `[name]` uses the same tokens.
+                if value.is_empty() && !type_words.is_empty() {
+                    if let Some(last) = type_words.last_mut() {
+                        last.push_str("[]");
+                    }
+                } else {
+                    type_words.push(value.to_string());
+                }
+            }
+            // A schema-qualified type (`public."MoodProbe"`) keeps only the
+            // final segment.
+            Tok::Sym('.') => {
+                type_words.clear();
+            }
             _ => break,
         }
         position += 1;
@@ -451,7 +525,7 @@ fn parse_column(tokens: &[Tok<'_>], table: &mut Table) -> Result<(), String> {
     let type_sql = type_words.join(" ");
     let mut column = Column {
         name,
-        ty: map_sql_type(&type_sql),
+        ty: map_column_type(&type_sql, enums),
         nullable: true,
         default: None,
         auto_increment: type_sql.to_ascii_lowercase().contains("serial"),
@@ -571,6 +645,26 @@ fn is_constraint_word(value: &str) -> bool {
     .any(|candidate| value.eq_ignore_ascii_case(candidate))
 }
 
+/// Map a column type, resolving names declared by `CREATE TYPE ... AS ENUM`.
+fn map_column_type(value: &str, enums: &[EnumType]) -> ColumnType {
+    let trimmed = value.trim();
+    if let Some(inner) = trimmed.strip_suffix("[]") {
+        return ColumnType::Array(Box::new(map_column_type(inner, enums)));
+    }
+    if let Some(enum_type) = enums
+        .iter()
+        .find(|enum_type| enum_type.name == trimmed)
+        .or_else(|| {
+            enums
+                .iter()
+                .find(|enum_type| enum_type.name.eq_ignore_ascii_case(trimmed))
+        })
+    {
+        return ColumnType::Enum(enum_type.clone());
+    }
+    map_sql_type(trimmed)
+}
+
 pub fn map_sql_type(value: &str) -> ColumnType {
     let lower = value.to_ascii_lowercase();
     let base = lower.split('(').next().unwrap_or(&lower).trim();
@@ -629,8 +723,12 @@ fn format_default(tokens: &[Tok<'_>]) -> String {
                 }
                 out.push_str(value);
             }
+            Tok::QuotedIdent(value) => {
+                out.push('"');
+                out.push_str(&value.replace('"', "\"\""));
+                out.push('"');
+            }
             Tok::Sym(ch) => out.push(*ch),
-            _ => {}
         }
     }
     out
@@ -1034,6 +1132,25 @@ pub fn to_prisma_schema(tables: &[Table], provider: &str) -> String {
     let _ = writeln!(out, "  provider = \"{provider}\"");
     let _ = writeln!(out, "}}\n");
 
+    if provider == "postgresql" {
+        for enum_type in crate::ddl::enum_types(tables) {
+            let name = prisma_ident(&enum_type.name);
+            let _ = writeln!(out, "enum {name} {{");
+            for value in &enum_type.values {
+                let variant = prisma_enum_value(value);
+                if variant == *value {
+                    let _ = writeln!(out, "  {variant}");
+                } else {
+                    let _ = writeln!(out, "  {variant} @map({})", quote_string(value));
+                }
+            }
+            if name != enum_type.name {
+                let _ = writeln!(out, "  @@map({})", quote_string(&enum_type.name));
+            }
+            let _ = writeln!(out, "}}\n");
+        }
+    }
+
     for table in tables {
         let model = model_names.get(&table.name).unwrap();
         let _ = writeln!(out, "model {model} {{");
@@ -1057,7 +1174,7 @@ pub fn to_prisma_schema(tables: &[Table], provider: &str) -> String {
             if column.auto_increment {
                 annotations.push("@default(autoincrement())".to_string());
             } else if let Some(default) = &column.default
-                && let Some(value) = prisma_default(default)
+                && let Some(value) = prisma_default_for(&column.ty, default)
             {
                 annotations.push(format!("@default({value})"));
             }
@@ -1072,9 +1189,15 @@ pub fn to_prisma_schema(tables: &[Table], provider: &str) -> String {
                 annotations.push(format!("@map({})", quote_string(&column.name)));
             }
             let type_suffix = if optional { "?" } else { "" };
+            // Prisma puts the optional marker on the scalar, before any
+            // attribute: `DateTime? @db.Date`, not `DateTime @db.Date?`.
+            let (type_base, type_attribute) = match ty.split_once(' ') {
+                Some((base, attribute)) => (base, format!(" {attribute}")),
+                None => (ty.as_str(), String::new()),
+            };
             let _ = writeln!(
                 out,
-                "  {field} {ty}{type_suffix}{}",
+                "  {field} {type_base}{type_suffix}{type_attribute}{}",
                 if annotations.is_empty() {
                     String::new()
                 } else {
@@ -1249,7 +1372,21 @@ fn prisma_type(ty: &ColumnType, provider: &str) -> String {
         ColumnType::BigInt => "BigInt".into(),
         ColumnType::Real | ColumnType::Double => "Float".into(),
         ColumnType::Boolean => "Boolean".into(),
-        ColumnType::DateTime | ColumnType::Date | ColumnType::Time => "DateTime".into(),
+        ColumnType::DateTime => "DateTime".into(),
+        ColumnType::Date => {
+            if provider == "postgresql" {
+                "DateTime @db.Date".into()
+            } else {
+                "DateTime".into()
+            }
+        }
+        ColumnType::Time => {
+            if provider == "postgresql" {
+                "DateTime @db.Time".into()
+            } else {
+                "DateTime".into()
+            }
+        }
         ColumnType::Json | ColumnType::Jsonb => "Json".into(),
         ColumnType::Bytes => "Bytes".into(),
         ColumnType::Uuid => {
@@ -1260,7 +1397,21 @@ fn prisma_type(ty: &ColumnType, provider: &str) -> String {
             }
         }
         ColumnType::Decimal => "Decimal".into(),
+        ColumnType::Enum(value) => {
+            if provider == "postgresql" {
+                prisma_ident(&value.name)
+            } else {
+                "String".into()
+            }
+        }
         ColumnType::Array(inner) => match inner.as_ref() {
+            ColumnType::Enum(value) => {
+                if provider == "postgresql" {
+                    format!("{}[]", prisma_ident(&value.name))
+                } else {
+                    "String".into()
+                }
+            }
             ColumnType::Uuid if provider == "postgresql" => "String[] @db.Uuid".into(),
             other => format!("{}[]", prisma_type(other, provider)),
         },
@@ -1268,8 +1419,46 @@ fn prisma_type(ty: &ColumnType, provider: &str) -> String {
     }
 }
 
-fn prisma_default(value: &str) -> Option<String> {
+fn prisma_default_for(ty: &ColumnType, value: &str) -> Option<String> {
+    if let ColumnType::Enum(enum_type) = ty {
+        let label = strip_default_cast(value)?;
+        let label = label
+            .strip_prefix('\'')
+            .and_then(|inner| inner.strip_suffix('\''))
+            .map(|inner| inner.replace("''", "'"))?;
+        // The variant name is what the generated `enum` block declares; a label
+        // that is not a Prisma identifier got a sanitized name with `@map`.
+        if !enum_type.values.contains(&label) {
+            return None;
+        }
+        return Some(prisma_enum_value(&label));
+    }
+    prisma_default(value)
+}
+
+/// Drop the PostgreSQL `'...'::type` cast that `pg_get_expr` reports.
+fn strip_default_cast(value: &str) -> Option<&str> {
     let trimmed = value.trim();
+    let index = trimmed.rfind("::")?;
+    let (head, cast) = trimmed.split_at(index);
+    let cast = cast[2..].trim();
+    let cast = cast
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(cast);
+    if !cast.is_empty()
+        && cast
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == ' ')
+    {
+        Some(head.trim())
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn prisma_default(value: &str) -> Option<String> {
+    let trimmed = strip_default_cast(value).unwrap_or(value);
     if trimmed.is_empty() {
         return None;
     }
@@ -1362,6 +1551,22 @@ fn pluralize(value: &str) -> String {
     }
 }
 
+/// A valid Prisma enum value. Values that are not identifiers keep the
+/// database label through `@map`.
+fn prisma_enum_value(value: &str) -> String {
+    let candidate = prisma_ident(value);
+    let valid = candidate
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        && candidate == value;
+    if valid {
+        candidate
+    } else {
+        format!("_{candidate}")
+    }
+}
+
 fn prisma_ident(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -1383,6 +1588,59 @@ fn prisma_ident(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_postgres_enum_types_and_date_time() {
+        let sql = r#"
+            CREATE TYPE "Mood" AS ENUM ('happy', 'very sad');
+            CREATE TABLE "Entry" (
+                "id" INTEGER PRIMARY KEY,
+                "mood" "Mood" NOT NULL DEFAULT 'happy'::"Mood",
+                "day" DATE NOT NULL,
+                "at" TIME NOT NULL
+            );
+        "#;
+        let tables = parse_sql(sql).unwrap();
+        let entry = &tables[0];
+        assert_eq!(
+            entry.columns[1].ty,
+            ColumnType::Enum(EnumType {
+                name: "Mood".into(),
+                values: vec!["happy".into(), "very sad".into()],
+            })
+        );
+        assert_eq!(entry.columns[2].ty, ColumnType::Date);
+        assert_eq!(entry.columns[3].ty, ColumnType::Time);
+        assert_eq!(
+            entry.columns[1].default.as_deref(),
+            Some("'happy'::\"Mood\"")
+        );
+
+        let schema = to_prisma_schema(&tables, "postgresql");
+        assert!(schema.contains("enum Mood {"), "{schema}");
+        assert!(schema.contains("  happy"), "{schema}");
+        assert!(schema.contains("@map(\"very sad\")"), "{schema}");
+        assert!(schema.contains("@db.Date"), "{schema}");
+        assert!(schema.contains("@db.Time"), "{schema}");
+        assert!(schema.contains("@default(happy)"), "{schema}");
+        crate::parse_and_validate(&schema).unwrap_or_else(|errors| panic!("{errors:?}\n{schema}"));
+    }
+
+    #[test]
+    fn arrays_of_date_are_not_imported_as_enum_lists() {
+        let sql = r#"
+            CREATE TYPE "Mood" AS ENUM ('happy');
+            CREATE TABLE "Entry" ("id" INTEGER PRIMARY KEY, "moods" "Mood"[] NOT NULL);
+        "#;
+        let tables = parse_sql(sql).unwrap();
+        assert!(matches!(tables[0].columns[1].ty, ColumnType::Array(_)));
+        let schema = to_prisma_schema(&tables, "postgresql");
+        let errors = crate::parse_and_validate(&schema).unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.code == "RUS0112"),
+            "{errors:?}\n{schema}"
+        );
+    }
 
     #[test]
     fn parses_sqlite_tables() {

@@ -3,7 +3,7 @@
 //! `Row` wraps sqlx row types; major upgrades of sqlx or the re-exported value
 //! crates are treated as breaking changes.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlx::Row as SqlxRow;
@@ -80,6 +80,8 @@ impl Row {
     simple_getters!(get_f64, get_opt_f64, f64);
     simple_getters!(get_string, get_opt_string, String);
     simple_getters!(get_bytes, get_opt_bytes, Vec<u8>);
+    simple_getters!(get_date, get_opt_date, NaiveDate);
+    simple_getters!(get_time, get_opt_time, NaiveTime);
 
     pub fn get_datetime(&self, index: usize) -> Result<DateTime<Utc>, Error> {
         match self {
@@ -238,6 +240,8 @@ impl_from_column!(f64, get_f64, get_opt_f64);
 impl_from_column!(String, get_string, get_opt_string);
 impl_from_column!(Vec<u8>, get_bytes, get_opt_bytes);
 impl_from_column!(DateTime<Utc>, get_datetime, get_opt_datetime);
+impl_from_column!(NaiveDate, get_date, get_opt_date);
+impl_from_column!(NaiveTime, get_time, get_opt_time);
 impl_from_column!(Uuid, get_uuid, get_opt_uuid);
 impl_from_column!(Value, get_json, get_opt_json);
 impl_from_column!(Decimal, get_decimal, get_opt_decimal);
@@ -280,6 +284,8 @@ impl_from_row_scalar!(
     String,
     Vec<u8>,
     DateTime<Utc>,
+    NaiveDate,
+    NaiveTime,
     Uuid,
     Value,
     Decimal,

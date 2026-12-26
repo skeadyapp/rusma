@@ -644,3 +644,176 @@ async fn postgres_named_multi_relations_pair_the_right_columns() {
     assert_eq!(every_reports.len(), 1);
     assert_eq!(every_reports[0].id, middle.id);
 }
+
+async fn prepare_events(db: &Client) {
+    for statement in [
+        "DROP TABLE IF EXISTS \"Event\"",
+        "DROP TYPE IF EXISTS \"Status\" CASCADE",
+        "DROP TYPE IF EXISTS \"moods\" CASCADE",
+        "CREATE TYPE \"Status\" AS ENUM ('ACTIVE', 'archived')",
+        "CREATE TYPE \"moods\" AS ENUM ('HAPPY', 'SAD')",
+        "CREATE TABLE \"Event\" (\"id\" SERIAL PRIMARY KEY, \"title\" TEXT NOT NULL, \"status\" \"Status\" NOT NULL DEFAULT 'ACTIVE', \"previous\" \"Status\", \"mood\" \"moods\" NOT NULL DEFAULT 'HAPPY', \"day\" DATE NOT NULL, \"at\" TIME NOT NULL)",
+    ] {
+        db.execute_raw(statement).await.expect(statement);
+    }
+}
+
+#[tokio::test]
+async fn postgres_enums_dates_and_times() {
+    let _guard = exclusive().await;
+    let Some(db) = connect().await else {
+        eprintln!("skipping: RUSMA_TEST_PG_URL is not set");
+        return;
+    };
+    prepare_events(&db).await;
+
+    let day = rusma::Date::from_ymd_opt(2026, 1, 2).unwrap();
+    let at = rusma::Time::from_hms_opt(9, 30, 15).unwrap();
+    let event = db
+        .event()
+        .create(EventCreateInput {
+            title: "Launch".into(),
+            day,
+            at,
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("create event");
+    assert_eq!(event.status, Status::ACTIVE);
+    assert_eq!(event.mood, Mood::HAPPY);
+    assert_eq!(event.previous, None);
+    assert_eq!(event.day, day);
+    assert_eq!(event.at, at);
+
+    // Enum columns read back through a `::text` cast, so the raw column keeps
+    // the database label set by the type itself.
+    let stored: (String, String, String) = db
+        .query_raw("SELECT \"status\"::text, \"mood\"::text, \"day\"::text FROM \"Event\" WHERE \"id\" = $1")
+        .bind(event.id)
+        .fetch_one()
+        .await
+        .expect("raw read")
+        .expect("row");
+    assert_eq!(stored.0, "ACTIVE");
+    assert_eq!(stored.1, "HAPPY");
+
+    let archived = db
+        .event()
+        .create(EventCreateInput {
+            title: "Retired".into(),
+            status: Some(Status::ARCHIVED),
+            previous: Some(Status::ACTIVE),
+            mood: Some(Mood::SAD),
+            day: rusma::Date::from_ymd_opt(2026, 2, 3).unwrap(),
+            at: rusma::Time::from_hms_opt(23, 59, 59).unwrap(),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("create archived");
+    assert_eq!(archived.status, Status::ARCHIVED);
+    assert_eq!(archived.previous, Some(Status::ACTIVE));
+
+    let filtered = db
+        .event()
+        .find_many()
+        .where_(EventWhereInput {
+            status: Some(rusma::ScalarFilter::equals(Status::ARCHIVED)),
+            day: Some(rusma::ScalarFilter {
+                gte: Some(rusma::Date::from_ymd_opt(2026, 1, 15).unwrap()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .order_by(EventOrderByInput::day(SortOrder::Desc))
+        .exec()
+        .await
+        .expect("filter");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, archived.id);
+
+    // More values than the array threshold: enums have no array parameter, so
+    // the builder must fall back to a literal IN list with one cast per value.
+    let many: Vec<EventCreateInput> = (0..40)
+        .map(|index| EventCreateInput {
+            title: format!("Event {index}"),
+            status: Some(if index % 2 == 0 {
+                Status::ACTIVE
+            } else {
+                Status::ARCHIVED
+            }),
+            day,
+            at,
+            ..Default::default()
+        })
+        .collect();
+    let inserted = db.event().create_many(many).exec().await.expect("batch");
+    assert_eq!(inserted, 40);
+    let in_list = db
+        .event()
+        .find_many()
+        .where_(EventWhereInput {
+            status: Some(rusma::ScalarFilter {
+                in_: Some(vec![Status::ACTIVE]),
+                ..Default::default()
+            }),
+            title: Some(StringFilter::starts_with("Event ")),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("in filter");
+    assert_eq!(in_list.len(), 20);
+
+    let not_in_list = db
+        .event()
+        .find_many()
+        .where_(EventWhereInput {
+            status: Some(rusma::ScalarFilter {
+                not_in: Some(vec![Status::ACTIVE]),
+                ..Default::default()
+            }),
+            title: Some(StringFilter::starts_with("Event ")),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("not in filter");
+    assert_eq!(not_in_list.len(), 20);
+
+    let cleared = db
+        .event()
+        .update(EventWhereUniqueInput::id(archived.id))
+        .data(EventUpdateInput {
+            previous: Some(None),
+            status: Some(Status::ACTIVE),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("update");
+    assert_eq!(cleared.previous, None);
+    assert_eq!(cleared.status, Status::ACTIVE);
+
+    let counted = db
+        .event()
+        .count()
+        .where_(EventWhereInput {
+            mood: Some(rusma::ScalarFilter::equals(Mood::SAD)),
+            ..Default::default()
+        })
+        .exec()
+        .await
+        .expect("count");
+    assert_eq!(counted, 1);
+
+    let by_column = db
+        .event()
+        .find_many()
+        .filter(event::status().eq(Status::ARCHIVED))
+        .exec()
+        .await
+        .expect("column filter");
+    assert_eq!(by_column.len(), 20);
+}

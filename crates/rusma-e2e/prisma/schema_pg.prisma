@@ -84,3 +84,25 @@ model Employee {
   mentor    Employee?  @relation("Mentors", fields: [mentorId], references: [id])
   mentees   Employee[] @relation("Mentors")
 }
+
+enum Status {
+  ACTIVE
+  ARCHIVED @map("archived")
+}
+
+enum Mood {
+  HAPPY
+  SAD
+
+  @@map("moods")
+}
+
+model Event {
+  id       Int      @id @default(autoincrement())
+  title    String
+  status   Status   @default(ACTIVE)
+  previous Status?
+  mood     Mood     @default(HAPPY)
+  day      DateTime @db.Date
+  at       DateTime @db.Time
+}

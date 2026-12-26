@@ -147,3 +147,14 @@ model SingleBlockId {
 
   @@id([id])
 }
+
+enum Level {
+  LOW
+  HIGH @map("high")
+}
+
+model Ticket {
+  id    Int    @id @default(autoincrement())
+  level Level  @default(LOW)
+  prev  Level?
+}

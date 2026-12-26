@@ -124,7 +124,7 @@ Prisma 7 deprecates `url`, `directUrl`, and `shadowDatabaseUrl` in `datasource`.
 ### Validation
 
 - Syntax errors and semantic errors report `file:line:col` and a `RUSxxxx` code.
-- Checks include unknown attributes, undefined types, missing unique criteria, relation column mismatches, duplicate model and field names, duplicate mapped names, ambiguous unnamed relations, SQLite scalar lists, invalid defaults, and unsupported native types. Enum fields are rejected for both providers (`RUS0112`): SQLite has no enums, and PostgreSQL native enum columns are not supported yet. `@db.Date` and `@db.Time` are rejected for PostgreSQL (`RUS0143`).
+- Checks include unknown attributes, undefined types, missing unique criteria, relation column mismatches, duplicate model and field names, duplicate mapped names, ambiguous unnamed relations, SQLite scalar lists, invalid defaults, and unsupported native types. Enum fields are scalar on both providers (`RUS0112` rejects enum lists): PostgreSQL creates a native enum type, SQLite stores the labels as `TEXT`. `@db.Date` and `@db.Time` are supported for PostgreSQL on `DateTime` fields; `@db.Timetz` is rejected (`RUS0143`).
 - Key and attribute validation adds `RUS0144`-`RUS0154`: multiple primary-key declarations, keys on non-scalar or list fields, optional fields in `@@id`, empty or duplicate key blocks, duplicate unique criteria or constraint names, unknown datasource keys, `@@schema`/`@@fulltext`, and unsupported attribute arguments. `relationMode = "foreignKeys"` is accepted as the default; `relationMode = "prisma"` (`RUS0155`), datasource `extensions` (`RUS0156`), and implicit many-to-many relations (`RUS0157`) are rejected as unsupported.
 - `rusma_codegen::check(schema)` runs every codegen check without writing files; `rusma check` calls it so validation, codegen, and formatting stay in parity.
 - Unsupported features fail loudly. Nothing is silently dropped.
@@ -162,8 +162,12 @@ Prisma 7 deprecates `url`, `directUrl`, and `shadowDatabaseUrl` in `datasource`.
 | `Bytes` | `Vec<u8>` |
 | `Uuid` | `rusma::Uuid` |
 | enum | generated enum |
+| `DateTime @db.Date` | `rusma::Date` (PostgreSQL) |
+| `DateTime @db.Time` | `rusma::Time` (PostgreSQL) |
 | `T?` | `Option<T>` |
 | `T[]` | `Vec<T>` (PostgreSQL) |
+
+Enums resolve to one scalar kind. `String`, `Date`, `Time`, and `Enum` each drive the Rust type, filters, parameter binding, row getter, and DDL, so a new native type only has to be classified once. Enum values never use sqlx type derivation: they travel as strings. PostgreSQL reads cast the column to `text`, writes and comparisons cast the parameter to the enum type (with one cast per `IN`/`NOT IN` value, so lists stay a literal `IN (...)` rather than a single array parameter), and nullable updates cast `NULL` too. SQLite uses no casts.
 
 ### Output
 
@@ -300,7 +304,8 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - `db push` applies the diff in one transaction without history.
 - The diff creates missing tables, columns, and indexes. It never drops objects, and it prints a warning for changes it cannot apply yet: unique constraints on existing tables, new foreign keys, foreign-key referential-action changes, index definition changes, primary key, type, nullability, and default changes, plus columns, tables, indexes, unique constraints, and foreign keys that are no longer in the schema.
 - Relation sides are paired by `@relation("Name")`; multiple relations between the same two models must be named, and unnamed ambiguous relations are rejected during validation.
-- PostgreSQL native enum columns and `DATE`/`TIME` columns are rejected by validation (`RUS0112`/`RUS0143`) and `db pull`.
+- Enum columns are created as a PostgreSQL enum type; `migrate dev` emits `CREATE TYPE` before the tables that use it, and `migrate reset` drops the schema's enum types so re-applying works. Enum label changes (adding, renaming, or reordering existing labels) only warn.
+- PostgreSQL `@db.Date` and `@db.Time` columns are created as `DATE` and `TIME`.
 - PostgreSQL and SQLite both apply migrations transactionally.
 - `migrate reset --yes` on PostgreSQL drops only base tables in `public` (excluding `spatial_ref_sys`) inside a transaction, not the schema; unrelated views and functions survive. On SQLite it drops user views first and then tables with deferred foreign keys.
 - `split_sql` scans bytes and tracks trigger block depth incrementally, keeping large `CREATE TRIGGER` bodies linear.
@@ -312,7 +317,7 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - `rusma db pull` introspects `sqlite_master` or `information_schema` read-only and writes `schema.prisma`; a missing SQLite file is an error, not an empty database.
 - Foreign keys become relation fields, including back-relations; nullable foreign keys produce optional relation fields.
 - Tables without a primary or unique key get `@@unique` over all columns so the schema validates.
-- PostgreSQL native enum columns and `DATE`/`TIME` columns are rejected by introspection with an explicit error instead of being silently mapped to text/timestamps.
+- PostgreSQL enum columns become enum blocks with `@map` labels, and `DATE`/`TIME` columns become `DateTime @db.Date` / `DateTime @db.Time`; both round-trip through validation and `rusma_codegen::check`.
 - PostgreSQL `_rusma_migrations` and `_prisma_migrations` tables are excluded from introspection.
 - Indexes are imported: a non-unique index becomes `@@index`, a standalone unique index becomes `@@unique`, and a non-default name is kept with `map:`. Indexes that only back a primary key or unique constraint are not duplicated. For a unique index, `map:` is the constraint/index name rather than a separate index name. Single-field `@@unique` and `@@id` become single-field `WhereUniqueInput` criteria.
 - PostgreSQL array columns keep their element type (`String[]`, `Int[]`, and `String[] @db.Uuid` for UUID arrays).
@@ -344,7 +349,8 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - Unique constraints: single, composite, nullable, upsert conflict targets, atomic create_many, rollback, injection, delete by composite key.
 - Formatter: golden fixture produced by `prisma format` 7.10.1.
 - SQL injection: classic payloads, LIKE wildcards, update/delete scoping, unique inputs, raw query binding.
-- PostgreSQL: the same flows plus scalar arrays and UUID columns, named multi-relations, and large `IN`/`NOT IN` lists, gated by `RUSMA_TEST_PG_URL`.
+- PostgreSQL: the same flows plus scalar arrays and UUID columns, native enums, `@db.Date`/`@db.Time`, named multi-relations, and large `IN`/`NOT IN` lists, gated by `RUSMA_TEST_PG_URL`.
+- Enums: SQLite and PostgreSQL round trips, `@map`/`@@map` labels, filters, ordering, `in`/`notIn`, nullable updates, counts, column filters, `query!` literals and projections, and invalid labels read from SQLite returning an error instead of panicking.
 - CLI: init, check, generate, migrate, status, db pull, fmt, import, invalid schema exit codes, missing flag values, root path rejection, non-overwriting backups, atomic writes, partial generate cleanup, SQLite view reset, `public.` import qualifiers, and a Windows `prisma.cmd` shim test.
 - Config: shared `rusma-schema::config` parsing for CLI and macro, including `.env`, `${VAR}`, and safe relative paths.
 - Performance: `split_sql` large-trigger linear scan regression.

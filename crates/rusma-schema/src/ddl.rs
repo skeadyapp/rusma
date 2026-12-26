@@ -19,8 +19,36 @@ pub enum ColumnType {
     Bytes,
     Uuid,
     Decimal,
+    Enum(EnumType),
     Array(Box<ColumnType>),
     Unsupported(String),
+}
+
+/// A PostgreSQL enum type. SQLite stores the values as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumType {
+    pub name: String,
+    pub values: Vec<String>,
+}
+
+impl EnumType {
+    /// `CREATE TYPE "Name" AS ENUM ('a', 'b')`. SQLite has no enum types, so
+    /// this returns `None` for it.
+    pub fn render_create(&self, dialect: &str) -> Option<String> {
+        if dialect == "sqlite" {
+            return None;
+        }
+        let values = self
+            .values
+            .iter()
+            .map(|value| format!("'{}'", value.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "CREATE TYPE {} AS ENUM ({values})",
+            quote(&self.name)
+        ))
+    }
 }
 
 impl ColumnType {
@@ -95,6 +123,13 @@ impl ColumnType {
                     "NUMERIC(65,30)".into()
                 }
             }
+            Self::Enum(value) => {
+                if sqlite {
+                    "TEXT".into()
+                } else {
+                    quote(&value.name)
+                }
+            }
             Self::Array(inner) => {
                 if sqlite {
                     "TEXT".into()
@@ -104,6 +139,29 @@ impl ColumnType {
             }
             Self::Unsupported(value) => value.clone(),
         }
+    }
+}
+
+/// Distinct enum types used by these tables, in first-appearance order.
+pub fn enum_types(tables: &[Table]) -> Vec<EnumType> {
+    let mut out: Vec<EnumType> = Vec::new();
+    for table in tables {
+        for column in &table.columns {
+            collect_enum(&column.ty, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_enum(ty: &ColumnType, out: &mut Vec<EnumType>) {
+    match ty {
+        ColumnType::Enum(value) => {
+            if !out.iter().any(|existing| existing.name == value.name) {
+                out.push(value.clone());
+            }
+        }
+        ColumnType::Array(inner) => collect_enum(inner, out),
+        _ => {}
     }
 }
 
@@ -380,5 +438,51 @@ mod tests {
         table.name = "x\"; DROP TABLE users; --".into();
         let sql = table.render_create("postgresql");
         assert!(sql.contains("\"x\"\"; DROP TABLE users; --\""));
+    }
+
+    #[test]
+    fn renders_enum_columns_per_dialect() {
+        let enum_type = EnumType {
+            name: "Role".into(),
+            values: vec!["USER".into(), "ADMIN".into()],
+        };
+        let mut table = users();
+        table.columns.push(Column {
+            name: "role".into(),
+            ty: ColumnType::Enum(enum_type),
+            nullable: false,
+            default: None,
+            auto_increment: false,
+        });
+        let postgres = table.render_create("postgresql");
+        assert!(
+            postgres.contains("\"role\" \"Role\" NOT NULL"),
+            "{postgres}"
+        );
+        let sqlite = table.render_create("sqlite");
+        assert!(sqlite.contains("\"role\" TEXT NOT NULL"), "{sqlite}");
+    }
+
+    #[test]
+    fn creates_enum_types_for_postgres_only() {
+        let enum_type = EnumType {
+            name: "Role".into(),
+            values: vec!["USER".into(), "ADMIN".into()],
+        };
+        let mut table = users();
+        table.columns.push(Column {
+            name: "role".into(),
+            ty: ColumnType::Enum(enum_type.clone()),
+            nullable: false,
+            default: None,
+            auto_increment: false,
+        });
+        let types = enum_types(std::slice::from_ref(&table));
+        assert_eq!(types, vec![enum_type.clone()]);
+        assert_eq!(
+            types[0].render_create("postgresql").unwrap(),
+            "CREATE TYPE \"Role\" AS ENUM ('USER', 'ADMIN')"
+        );
+        assert!(types[0].render_create("sqlite").is_none());
     }
 }

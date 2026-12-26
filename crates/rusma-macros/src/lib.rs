@@ -647,6 +647,10 @@ fn projection_type(field: &Field, schema: &Schema) -> String {
         enum_def.name.clone()
     } else if (field.ty.base == "String" && is_uuid(field)) || field.ty.base == "Uuid" {
         "rusma::Uuid".to_string()
+    } else if field.ty.base == "DateTime" && native_type(field) == Some("Date") {
+        "rusma::Date".to_string()
+    } else if field.ty.base == "DateTime" && native_type(field) == Some("Time") {
+        "rusma::Time".to_string()
     } else {
         match field.ty.base.as_str() {
             "String" => "String".to_string(),
@@ -703,6 +707,22 @@ fn projection_getter(field: &Field, schema: &Schema, index: usize) -> TokenStrea
             quote!(row.get_string(#index)?.parse::<#enum_type>()?)
         };
     }
+    if field.ty.base == "DateTime" && native_type(field) == Some("Date") {
+        let method = if optional {
+            format_ident!("get_opt_date")
+        } else {
+            format_ident!("get_date")
+        };
+        return quote!(row.#method(#index)?);
+    }
+    if field.ty.base == "DateTime" && native_type(field) == Some("Time") {
+        let method = if optional {
+            format_ident!("get_opt_time")
+        } else {
+            format_ident!("get_time")
+        };
+        return quote!(row.#method(#index)?);
+    }
     let method = if (field.ty.base == "String" && is_uuid(field)) || field.ty.base == "Uuid" {
         "uuid"
     } else {
@@ -733,6 +753,13 @@ fn is_uuid(field: &Field) -> bool {
             .attributes
             .iter()
             .any(|attribute| attribute.name == "db.Uuid")
+}
+
+fn native_type(field: &Field) -> Option<&str> {
+    field
+        .attributes
+        .iter()
+        .find_map(|attribute| attribute.name.strip_prefix("db."))
 }
 
 fn where_input_expr(schema: &Schema, model: &Model, value: &Value) -> syn::Result<TokenStream2> {
@@ -998,14 +1025,17 @@ fn value_expr(schema: &Schema, field: &Field, value: &Value) -> syn::Result<Toke
             }
             Value::Str(value) => {
                 let raw = value.value();
-                let candidate = enum_def.values().find(|candidate| *candidate == raw);
+                let candidate = enum_def
+                    .variants
+                    .iter()
+                    .find(|variant| variant.name == raw || variant.db_name() == raw);
                 let Some(candidate) = candidate else {
                     return Err(syn::Error::new(
                         value.span(),
                         format!("`{raw}` is not a variant of enum `{}`", enum_def.name),
                     ));
                 };
-                let variant = format_ident!("{}", rust_ident(candidate));
+                let variant = format_ident!("{}", rust_ident(&candidate.name));
                 Ok(quote!(#enum_type::#variant))
             }
             _ => Err(syn::Error::new(
@@ -1029,6 +1059,32 @@ fn value_expr(schema: &Schema, field: &Field, value: &Value) -> syn::Result<Toke
                 );
             }
             Ok(match field.ty.base.as_str() {
+                "DateTime" if native_type(field) == Some("Date") => {
+                    let raw = value.value();
+                    if let Err(error) = chrono::NaiveDate::parse_from_str(&raw, "%Y-%m-%d") {
+                        return Err(syn::Error::new(
+                            value.span(),
+                            format!("invalid Date literal `{raw}`: {error}"),
+                        ));
+                    }
+                    quote!(
+                        rusma::Date::parse_from_str(#value, "%Y-%m-%d")
+                            .expect("Date literal is validated by rusma::query!")
+                    )
+                }
+                "DateTime" if native_type(field) == Some("Time") => {
+                    let raw = value.value();
+                    if let Err(error) = chrono::NaiveTime::parse_from_str(&raw, "%H:%M:%S%.f") {
+                        return Err(syn::Error::new(
+                            value.span(),
+                            format!("invalid Time literal `{raw}`: {error}"),
+                        ));
+                    }
+                    quote!(
+                        rusma::Time::parse_from_str(#value, "%H:%M:%S%.f")
+                            .expect("Time literal is validated by rusma::query!")
+                    )
+                }
                 "DateTime" => {
                     let raw = value.value();
                     if let Err(error) = chrono::DateTime::parse_from_rfc3339(&raw) {
@@ -1775,5 +1831,51 @@ mod tests {
         );
         let bad = Value::Str(syn::LitStr::new("NOPE", Span::call_site()));
         assert!(value_expr(&schema, field, &bad).is_err());
+    }
+
+    #[test]
+    fn accepts_the_mapped_enum_label_as_a_literal() {
+        let source = "datasource db {\n  provider = \"postgresql\"\n}\nenum Role {\n  USER\n  ADMIN @map(\"admin\")\n}\nmodel User {\n  id   Int  @id\n  role Role @default(USER)\n}\n";
+        let schema = Arc::new(rusma_schema::parse(source).expect("parse"));
+        let user = schema.model("User").unwrap();
+        let field = user.field("role").unwrap();
+        for label in ["ADMIN", "admin"] {
+            let value = Value::Str(syn::LitStr::new(label, Span::call_site()));
+            let rendered = value_expr(&schema, field, &value).unwrap().to_string();
+            assert!(
+                rendered.replace(' ', "").contains("Role::ADMIN"),
+                "{label}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_date_and_time_literals_at_expansion() {
+        let schema = schema_with("DateTime @db.Date");
+        let user = schema.model("User").unwrap();
+        let field = user.field("when").unwrap();
+        assert_eq!(projection_type(field, &schema), "rusma::Date");
+        let good = Value::Str(syn::LitStr::new("2026-01-02", Span::call_site()));
+        assert!(
+            value_expr(&schema, field, &good)
+                .unwrap()
+                .to_string()
+                .contains("parse_from_str")
+        );
+        for bad in ["2026-13-02", "2026-01-02T03:04:05Z", ""] {
+            let value = Value::Str(syn::LitStr::new(bad, Span::call_site()));
+            assert!(value_expr(&schema, field, &value).is_err(), "{bad}");
+        }
+
+        let schema = schema_with("DateTime @db.Time");
+        let user = schema.model("User").unwrap();
+        let field = user.field("when").unwrap();
+        assert_eq!(projection_type(field, &schema), "rusma::Time");
+        let good = Value::Str(syn::LitStr::new("09:30:15", Span::call_site()));
+        assert!(value_expr(&schema, field, &good).is_ok());
+        for bad in ["09:30", "25:00:00", "not a time"] {
+            let value = Value::Str(syn::LitStr::new(bad, Span::call_site()));
+            assert!(value_expr(&schema, field, &value).is_err(), "{bad}");
+        }
     }
 }

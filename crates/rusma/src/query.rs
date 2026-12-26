@@ -5,7 +5,7 @@
 
 use std::marker::PhantomData;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use uuid::Uuid;
@@ -130,6 +130,8 @@ pub type FloatColumn<M> = Column<M, f64>;
 pub type BoolColumn<M> = Column<M, bool>;
 pub type DecimalColumn<M> = Column<M, Decimal>;
 pub type DateTimeColumn<M> = Column<M, DateTime<Utc>>;
+pub type DateColumn<M> = Column<M, NaiveDate>;
+pub type TimeColumn<M> = Column<M, NaiveTime>;
 pub type JsonColumn<M> = Column<M, Value>;
 pub type BytesColumn<M> = Column<M, Vec<u8>>;
 pub type UuidColumn<M> = Column<M, Uuid>;

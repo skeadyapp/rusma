@@ -16,7 +16,7 @@ pub mod row;
 #[cfg(feature = "macros")]
 pub use rusma_macros::query;
 
-pub use chrono::{DateTime, Utc};
+pub use chrono::{DateTime, NaiveDate as Date, NaiveTime as Time, Utc};
 pub use client::{
     Client, ClientOptions, IntoParam, PgSslMode, RawQuery, SqliteSynchronous, Transaction,
 };
@@ -29,9 +29,9 @@ pub use model::{
     WhereUnique,
 };
 pub use query::{
-    BigIntColumn, BoolColumn, BytesColumn, Column, Condition, DateTimeColumn, DecimalColumn,
-    FloatColumn, IntColumn, JsonColumn, Order, Relation, RelationKind, StringColumn, UuidColumn,
-    and, not, or,
+    BigIntColumn, BoolColumn, BytesColumn, Column, Condition, DateColumn, DateTimeColumn,
+    DecimalColumn, FloatColumn, IntColumn, JsonColumn, Order, Relation, RelationKind, StringColumn,
+    TimeColumn, UuidColumn, and, not, or,
 };
 pub use row::{FromColumn, FromRusmaRow, Row};
 pub use rusma_sql::{Dialect, NullType, Param, SqlBuilder};
@@ -58,10 +58,10 @@ pub mod prelude {
         WhereInput, WhereUnique,
     };
     pub use crate::query::{
-        BigIntColumn, BoolColumn, BytesColumn, Column, Condition, DateTimeColumn, DecimalColumn,
-        FloatColumn, IntColumn, JsonColumn, Order, Relation, RelationKind, StringColumn,
-        UuidColumn, and, not, or,
+        BigIntColumn, BoolColumn, BytesColumn, Column, Condition, DateColumn, DateTimeColumn,
+        DecimalColumn, FloatColumn, IntColumn, JsonColumn, Order, Relation, RelationKind,
+        StringColumn, TimeColumn, UuidColumn, and, not, or,
     };
     pub use crate::row::{FromColumn, FromRusmaRow};
-    pub use crate::{DateTime, Decimal, Json, Result, Utc, Uuid};
+    pub use crate::{Date, DateTime, Decimal, Json, Result, Time, Utc, Uuid};
 }

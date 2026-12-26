@@ -95,7 +95,9 @@ Pre-release. The public API is being stabilized for 1.0.0.
 
 Supported:
 
-- Prisma 7 schema syntax for models, relations, indexes, native types, and defaults. Enums parse and format, but enum fields are rejected because PostgreSQL native enum columns are not supported yet.
+- Prisma 7 schema syntax for models, relations, indexes, native types, and defaults.
+- Enums. PostgreSQL creates a native enum type; SQLite stores the labels as `TEXT`. Generated code exposes a `Copy` enum with `as_str()` and `FromStr`, and filters, ordering, and `query!` literals work the same on both providers.
+- `DateTime @db.Date` and `DateTime @db.Time` on PostgreSQL, mapped to `rusma::Date` and `rusma::Time`.
 - Named relations, including multiple relations between the same two models and named self-relations; ambiguous unnamed relations are rejected.
 - Single-field and composite unique criteria (`@unique`, `@@unique`, `@@id`) in `WhereUniqueInput`.
 - `rusma::query!` with Prisma-shaped `where`, `orderBy`, `include`, `select`, `omit`, `create`, `update`, `upsert`, and `createMany`.
@@ -115,7 +117,7 @@ Supported:
 
 Not supported yet:
 
-- PostgreSQL native enum columns and `@db.Date`/`@db.Time`; validation and `db pull` reject them explicitly. Use `String` for enum-like values and `DateTime` for timestamps.
+- Enum lists (`Role[]`) and `@db.Timetz`; validation rejects them (`RUS0112`, `RUS0143`).
 - Implicit many-to-many relations (`Post[]` on both sides with no `@relation` fields). Validation rejects them as unsupported (`RUS0157`); add an explicit join model with `@relation(fields: ..., references: ...)`.
 - Emulated relations (`relationMode = "prisma"`; `RUS0155`) and datasource `extensions` declarations (`RUS0156`). `relationMode = "foreignKeys"` is accepted because it matches Rusma's default. Create PostgreSQL extensions outside Rusma migrations.
 - `aggregate`, `group_by`, `distinct`, and cursor pagination.
@@ -152,7 +154,9 @@ For SQLite, `migrate deploy`, `migrate reset`, and `db pull` exit 4 when the dat
 
 `db pull` and `import sql` validate and run code generation checks on the generated schema before touching files, copy an existing schema to a new backup (`schema.prisma.bak`, then `.bak.1`, and so on; existing backups are never overwritten), and replace the schema through a temporary file and rename. A failed validation, codegen check, or backup aborts with exit code 3 or 2 without touching the schema. `fmt` also writes through a temporary file and rename. `generate` removes staged `.rs.tmp` files and reports files already replaced when a rename fails.
 
-`import sql` accepts an optional `public.` qualifier on table, index, and `REFERENCES` names; other schemas are rejected. An unclosed `CREATE TABLE` is an error. The lexer and parser borrow tokens from the input where possible.
+`import sql` accepts an optional `public.` qualifier on table, index, and `REFERENCES` names; other schemas are rejected. An unclosed `CREATE TABLE` is an error. The lexer and parser borrow tokens from the input where possible. `CREATE TYPE ... AS ENUM`, `DATE`, and `TIME` columns are imported back as `enum` blocks and `@db.Date`/`@db.Time` fields.
+
+`migrate dev` writes `CREATE TYPE` before the tables that use the enum type, and `migrate reset --yes` drops the schema's enum types so the migrations can run again. A change to the labels of an existing enum only warns, because PostgreSQL cannot remove or reorder labels without rewriting the type.
 
 `check --prisma` exits 2 when `prisma` cannot be launched and 3 when `prisma validate` fails. On Windows, `prisma.cmd` and `prisma.bat` on `PATH` (respecting `PATHEXT`) are run through `cmd.exe`.
 

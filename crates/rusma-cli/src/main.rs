@@ -508,7 +508,7 @@ fn cmd_migrate(args: &[String]) -> i32 {
             "dev" => migrate_dev(&config, &schema_path, &url, rest).await,
             "deploy" => migrate_deploy(&config, &url).await,
             "status" => migrate_status(&config, &url).await,
-            "reset" => migrate_reset(&config, &url, rest).await,
+            "reset" => migrate_reset(&config, &schema_path, &url, rest).await,
             other => {
                 eprintln!("unknown migrate subcommand `{other}`");
                 2
@@ -728,7 +728,7 @@ async fn migrate_status(config: &Config, url: &str) -> i32 {
     0
 }
 
-async fn migrate_reset(config: &Config, url: &str, args: &[String]) -> i32 {
+async fn migrate_reset(config: &Config, schema_path: &Path, url: &str, args: &[String]) -> i32 {
     if !has_flag(args, "--yes") {
         eprintln!("refusing to drop tables without --yes");
         return 2;
@@ -748,7 +748,17 @@ async fn migrate_reset(config: &Config, url: &str, args: &[String]) -> i32 {
     let result = if dialect == rusma::Dialect::Sqlite {
         reset_sqlite(&client).await
     } else {
-        reset_postgres(&client).await
+        // Enum types outlive the tables that used them. Without this, the next
+        // `migrate dev` would try to `CREATE TYPE` a name that still exists.
+        let enums = load_schema(schema_path)
+            .map(|schema| {
+                schema
+                    .enums()
+                    .map(|en| en.db_name().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        reset_postgres(&client, &enums).await
     };
     match result {
         Ok(()) => {
@@ -802,7 +812,7 @@ async fn reset_sqlite(client: &rusma::Client) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-async fn reset_postgres(client: &rusma::Client) -> Result<(), String> {
+async fn reset_postgres(client: &rusma::Client, enums: &[String]) -> Result<(), String> {
     // Drop only base tables in `public` (including the migration history)
     // instead of recreating the schema, which would destroy views, functions,
     // extensions, ownership, and grants that are not Rusma's.
@@ -823,6 +833,15 @@ async fn reset_postgres(client: &rusma::Client) -> Result<(), String> {
             ))
             .await
             .map_err(|error| format!("cannot drop table {name}: {error}"))?;
+    }
+    for name in enums {
+        transaction
+            .execute(&format!(
+                "DROP TYPE IF EXISTS \"public\".\"{}\" CASCADE",
+                name.replace('"', "\"\"")
+            ))
+            .await
+            .map_err(|error| format!("cannot drop enum type {name}: {error}"))?;
     }
     transaction
         .commit()

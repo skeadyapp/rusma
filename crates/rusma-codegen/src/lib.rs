@@ -384,9 +384,30 @@ fn is_uuid(field: &Field) -> bool {
     field.ty.base == "Uuid" || field.attributes.iter().any(|attr| attr.name == "db.Uuid")
 }
 
+fn native_type(field: &Field) -> Option<&str> {
+    field
+        .attributes
+        .iter()
+        .find_map(|attribute| attribute.name.strip_prefix("db."))
+}
+
+fn is_date(field: &Field) -> bool {
+    field.ty.base == "DateTime" && native_type(field) == Some("Date")
+}
+
+fn is_time(field: &Field) -> bool {
+    field.ty.base == "DateTime" && native_type(field) == Some("Time")
+}
+
 fn scalar_type(field: &Field, schema: &Schema) -> String {
     if is_enum(field, schema) {
         return type_ident(&field.ty.base);
+    }
+    if is_date(field) {
+        return "rusma::Date".to_string();
+    }
+    if is_time(field) {
+        return "rusma::Time".to_string();
     }
     match field.ty.base.as_str() {
         "String" if is_uuid(field) => "rusma::Uuid".to_string(),
@@ -436,6 +457,12 @@ fn filter_type(field: &Field, schema: &Schema) -> String {
     if is_enum(field, schema) {
         return format!("rusma::ScalarFilter<{}>", type_ident(&field.ty.base));
     }
+    if is_date(field) {
+        return "rusma::ScalarFilter<rusma::Date>".to_string();
+    }
+    if is_time(field) {
+        return "rusma::ScalarFilter<rusma::Time>".to_string();
+    }
     if field.is_list() {
         return format!("rusma::ScalarFilter<{}>", value_type(field, schema));
     }
@@ -460,7 +487,19 @@ fn filter_type(field: &Field, schema: &Schema) -> String {
 
 fn param_expr(field: &Field, schema: &Schema, value: &str) -> String {
     if is_enum(field, schema) {
-        return format!("rusma::Param::Text(({value}).as_str().to_string())");
+        let type_name = schema
+            .enum_def(&field.ty.base)
+            .map(|en| en.db_name())
+            .unwrap_or(&field.ty.base);
+        return format!(
+            "rusma::Param::Enum {{ value: ({value}).as_str().to_string(), type_name: {type_name:?} }}"
+        );
+    }
+    if is_date(field) {
+        return format!("rusma::Param::Date(*{value})");
+    }
+    if is_time(field) {
+        return format!("rusma::Param::Time(*{value})");
     }
     if field.is_list() {
         let variant = if field.ty.base == "String" && is_uuid(field) {
@@ -503,7 +542,19 @@ fn param_expr(field: &Field, schema: &Schema, value: &str) -> String {
 /// so `String`, `Json`, and `Bytes` move into the parameter without a copy.
 fn param_expr_owned(field: &Field, schema: &Schema, value: &str) -> String {
     if is_enum(field, schema) {
-        return format!("rusma::Param::Text(({value}).as_str().to_string())");
+        let type_name = schema
+            .enum_def(&field.ty.base)
+            .map(|en| en.db_name())
+            .unwrap_or(&field.ty.base);
+        return format!(
+            "rusma::Param::Enum {{ value: ({value}).as_str().to_string(), type_name: {type_name:?} }}"
+        );
+    }
+    if is_date(field) {
+        return format!("rusma::Param::Date({value})");
+    }
+    if is_time(field) {
+        return format!("rusma::Param::Time({value})");
     }
     if field.is_list() {
         let variant = if field.ty.base == "String" && is_uuid(field) {
@@ -574,6 +625,18 @@ fn getter_expr(field: &Field, schema: &Schema, index: usize) -> String {
             );
         }
         return format!("{name}::from_str(&row.get_string({index})?)?");
+    }
+    if is_date(field) {
+        if optional {
+            return format!("row.get_opt_date({index})?");
+        }
+        return format!("row.get_date({index})?");
+    }
+    if is_time(field) {
+        if optional {
+            return format!("row.get_opt_time({index})?");
+        }
+        return format!("row.get_time({index})?");
     }
     let method = match field.ty.base.as_str() {
         "String" if is_uuid(field) => "uuid",
@@ -662,11 +725,20 @@ fn sql_quote(identifier: &str) -> String {
 }
 
 fn select_sql(model: &Model, schema: &Schema) -> String {
+    let postgres = schema.provider() == Some(Provider::Postgresql);
     let columns = model
         .fields
         .iter()
         .filter(|field| !is_relation(field, schema))
-        .map(|field| sql_quote(field.db_name()))
+        .map(|field| {
+            let column = sql_quote(field.db_name());
+            // Enum values travel as strings; PostgreSQL needs the read cast.
+            if postgres && is_enum(field, schema) {
+                format!("{column}::text AS {column}")
+            } else {
+                column
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     format!("SELECT {columns} FROM {}", sql_quote(model.db_name()))
@@ -787,6 +859,10 @@ fn gen_column_module(out: &mut String, model: &Model, schema: &Schema) -> Result
         let model_type = type_ident(&model.name);
         let return_type = if is_enum(field, schema) {
             format!("rusma::Column<{model_type}, {ty}>")
+        } else if is_date(field) {
+            format!("rusma::DateColumn<{model_type}>")
+        } else if is_time(field) {
+            format!("rusma::TimeColumn<{model_type}>")
         } else if field.ty.base == "String" && is_uuid(field) {
             format!("rusma::UuidColumn<{model_type}>")
         } else {
@@ -824,15 +900,15 @@ fn gen_enum(out: &mut String, en: &rusma_schema::EnumDef) -> Result<(), String> 
     let mut variants = Vec::new();
     for variant in &en.variants {
         let name = rust_ident(&variant.name);
-        variants.push((name.clone(), variant.name.clone()));
+        variants.push((name.clone(), variant.db_name().to_string()));
         doc_lines(out, &variant.leading);
         let _ = writeln!(out, "    {name},");
     }
     out.push_str("}\n\n");
     let _ = writeln!(out, "impl {} {{", type_ident(&en.name));
     out.push_str("    pub fn as_str(&self) -> &'static str {\n        match self {\n");
-    for (name, original) in &variants {
-        let _ = writeln!(out, "            Self::{name} => {original:?},");
+    for (name, database) in &variants {
+        let _ = writeln!(out, "            Self::{name} => {database:?},");
     }
     out.push_str("        }\n    }\n}\n\n");
     let _ = writeln!(
@@ -845,8 +921,8 @@ fn gen_enum(out: &mut String, en: &rusma_schema::EnumDef) -> Result<(), String> 
         "impl FromStr for {} {{\n    type Err = rusma::Error;\n    fn from_str(value: &str) -> Result<Self, Self::Err> {{\n        match value {{",
         type_ident(&en.name)
     );
-    for (name, original) in &variants {
-        let _ = writeln!(out, "            {original:?} => Ok(Self::{name}),");
+    for (name, database) in &variants {
+        let _ = writeln!(out, "            {database:?} => Ok(Self::{name}),");
     }
     let _ = writeln!(
         out,
@@ -859,10 +935,13 @@ fn gen_enum(out: &mut String, en: &rusma_schema::EnumDef) -> Result<(), String> 
         "impl Default for {} {{\n    fn default() -> Self {{\n        Self::{first}\n    }}\n}}\n",
         type_ident(&en.name)
     );
+    // The database type name drives the PostgreSQL `::type` cast, which works
+    // only for a literal, so it is embedded here instead of derived per value.
     let _ = writeln!(
         out,
-        "impl rusma::IntoParam for {} {{\n    fn into_param(self) -> rusma::Param {{\n        rusma::Param::Text(self.as_str().to_string())\n    }}\n}}\n",
-        type_ident(&en.name)
+        "impl rusma::IntoParam for {name} {{\n    fn into_param(self) -> rusma::Param {{\n        rusma::Param::Enum {{ value: self.as_str().to_string(), type_name: {database:?} }}\n    }}\n\n    fn null_param() -> rusma::Param {{\n        rusma::Param::NullEnum({database:?})\n    }}\n}}\n",
+        name = type_ident(&en.name),
+        database = en.db_name()
     );
     Ok(())
 }
@@ -897,6 +976,19 @@ fn gen_model_impl(out: &mut String, model: &Model, schema: &Schema) -> Result<()
         out,
         "    const COLUMNS: &'static [&'static str] = {table}_COLUMNS;"
     );
+    let enum_columns = model
+        .fields
+        .iter()
+        .filter(|field| !is_relation(field, schema) && is_enum(field, schema))
+        .map(|field| format!("{:?}", field.db_name()))
+        .collect::<Vec<_>>();
+    if !enum_columns.is_empty() {
+        let _ = writeln!(
+            out,
+            "    const TEXT_COLUMNS: &'static [&'static str] = &[{}];",
+            enum_columns.join(", ")
+        );
+    }
     let select = select_sql(model, schema);
     let _ = writeln!(out, "    const SELECT_ALL_SQL: &'static str = {select:?};");
     let _ = writeln!(
@@ -2007,6 +2099,12 @@ fn default_value(field: &Field, schema: &Schema) -> String {
     if is_enum(field, schema) {
         return format!("{}::default()", type_ident(&field.ty.base));
     }
+    if is_date(field) {
+        return "rusma::Date::default()".to_string();
+    }
+    if is_time(field) {
+        return "rusma::Time::default()".to_string();
+    }
     match field.ty.base.as_str() {
         "String" if is_uuid(field) => "rusma::Uuid::nil()".to_string(),
         "String" => "String::new()".to_string(),
@@ -2418,5 +2516,115 @@ model Dummy {
             .map(|(_, content)| content)
             .unwrap();
         assert!(models.contains("RUSMA_GENERATED_VERSION"), "{models}");
+    }
+
+    fn file<'a>(files: &'a [(String, String)], name: &str) -> &'a str {
+        files
+            .iter()
+            .find(|(file, _)| file == name)
+            .map(|(_, content)| content.as_str())
+            .unwrap_or_else(|| panic!("{name} missing from {files:?}"))
+    }
+
+    #[test]
+    fn postgres_enums_generate_casts_and_text_columns() {
+        let source = r#"
+datasource db { provider = "postgresql" }
+enum Level {
+  LOW
+  HIGH @map("high")
+  @@map("levels")
+}
+model Ticket {
+  id    Int    @id
+  level Level  @default(LOW)
+  prev  Level?
+}
+"#;
+        let files = generate(&schema(source), &Options::new()).unwrap();
+        let models = file(&files, "models.rs");
+        // `@@map` is the database type name that parameters cast to.
+        assert!(models.contains("type_name: \"levels\""), "{models}");
+        // `@map` is the label that travels to the database.
+        assert!(models.contains("Self::HIGH => \"high\""), "{models}");
+        assert!(
+            models.contains("rusma::Param::NullEnum(\"levels\")"),
+            "{models}"
+        );
+        assert!(
+            models
+                .contains("const TEXT_COLUMNS: &'static [&'static str] = &[\"level\", \"prev\"];"),
+            "{models}"
+        );
+        // Enum columns are read as text so sqlx never has to know the type.
+        assert!(
+            models.contains(r#"\"level\"::text AS \"level\""#),
+            "{models}"
+        );
+        assert!(models.contains(r#"\"prev\"::text AS \"prev\""#), "{models}");
+        assert!(
+            models.contains(r#"FROM \"Ticket\" WHERE \"id\" = $1 LIMIT 1"#),
+            "{models}"
+        );
+    }
+
+    #[test]
+    fn sqlite_enums_store_text_and_skip_casts() {
+        let source = r#"
+datasource db { provider = "sqlite" }
+enum Level {
+  LOW
+  HIGH
+}
+model Ticket {
+  id    Int   @id
+  level Level
+}
+"#;
+        let files = generate(&schema(source), &Options::new()).unwrap();
+        let models = file(&files, "models.rs");
+        // `TEXT_COLUMNS` is only written when the model has enum columns, and
+        // the runtime applies the cast only on PostgreSQL.
+        assert!(
+            models.contains("const TEXT_COLUMNS: &'static [&'static str] = &[\"level\"];"),
+            "{models}"
+        );
+        assert!(!models.contains("::text AS"), "{models}");
+        let schema_sql = file(&files, "sql.rs");
+        assert!(schema_sql.contains("\"level\""), "{schema_sql}");
+    }
+
+    #[test]
+    fn date_and_time_native_types_map_to_rusma_scalars() {
+        let source = r#"
+datasource db { provider = "postgresql" }
+model Entry {
+  id   Int       @id
+  day  DateTime  @db.Date
+  at   DateTime  @db.Time
+  seen DateTime? @db.Time
+}
+"#;
+        let files = generate(&schema(source), &Options::new()).unwrap();
+        let models = file(&files, "models.rs");
+        assert!(models.contains("pub day: rusma::Date,"), "{models}");
+        assert!(models.contains("pub at: rusma::Time,"), "{models}");
+        assert!(
+            models.contains("pub seen: Option<rusma::Time>,"),
+            "{models}"
+        );
+        assert!(models.contains("get_date("), "{models}");
+        assert!(models.contains("get_opt_time("), "{models}");
+        let inputs = file(&files, "inputs.rs");
+        assert!(
+            inputs.contains("rusma::ScalarFilter<rusma::Date>"),
+            "{inputs}"
+        );
+        assert!(
+            inputs.contains("rusma::ScalarFilter<rusma::Time>"),
+            "{inputs}"
+        );
+        assert!(inputs.contains("day: rusma::Date::default()"), "{inputs}");
+        assert!(inputs.contains("at: rusma::Time::default()"), "{inputs}");
     }
 }
