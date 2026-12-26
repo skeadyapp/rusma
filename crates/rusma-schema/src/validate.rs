@@ -176,7 +176,7 @@ fn check_model(
         check_field_type(field, model, schema, index, provider, diags);
         check_default(field, model, schema, index, diags);
         check_updated_at(field, diags);
-        check_field_key_targets(field, diags);
+        check_field_key_targets(field, index, diags);
         if field.has_attribute("relation") {
             check_relation(field, model, schema, index, diags);
         } else if let Some(target) = schema.model(&field.ty.base) {
@@ -185,7 +185,7 @@ fn check_model(
     }
 
     check_primary_keys(model, diags);
-    check_unique_criterion(model, diags);
+    check_unique_criterion(model, index, diags);
 }
 
 fn check_primary_keys(model: &Model, diags: &mut Vec<Diagnostic>) {
@@ -234,12 +234,20 @@ fn check_primary_keys(model: &Model, diags: &mut Vec<Diagnostic>) {
     }
 }
 
-fn check_field_key_targets(field: &Field, diags: &mut Vec<Diagnostic>) {
+/// Enum fields can carry a key: PostgreSQL stores a native enum type and
+/// SQLite stores the labels as TEXT, and both accept a UNIQUE, PRIMARY KEY,
+/// or plain index on that column. `is_scalar` stays Prisma-only so the
+/// scalar-list and enum-list checks keep their own paths.
+fn is_key_capable(field: &Field, index: &TypeIndex) -> bool {
+    is_scalar(&field.ty.base) || index.is_enum(&field.ty.base)
+}
+
+fn check_field_key_targets(field: &Field, index: &TypeIndex, diags: &mut Vec<Diagnostic>) {
     for attribute in &field.attributes {
         if attribute.name != "id" && attribute.name != "unique" {
             continue;
         }
-        if !is_scalar(&field.ty.base) {
+        if !is_key_capable(field, index) {
             push(
                 diags,
                 "RUS0145",
@@ -926,7 +934,7 @@ fn relation_field_names(attribute: &Attribute, name: &str) -> Option<Vec<String>
     }
 }
 
-fn check_unique_criterion(model: &Model, diags: &mut Vec<Diagnostic>) {
+fn check_unique_criterion(model: &Model, index: &TypeIndex, diags: &mut Vec<Diagnostic>) {
     if model.unique_criteria().is_empty() {
         push(
             diags,
@@ -994,7 +1002,7 @@ fn check_unique_criterion(model: &Model, diags: &mut Vec<Diagnostic>) {
                 }
             }
             "id" | "unique" | "index" => {
-                let fields = check_key_block(model, attribute, diags);
+                let fields = check_key_block(model, attribute, index, diags);
                 if matches!(attribute.name.as_str(), "id" | "unique") {
                     if let Some(fields) = fields {
                         record_criterion(&mut criteria, fields, attribute.span, model, diags);
@@ -1054,6 +1062,7 @@ fn record_criterion(
 fn check_key_block(
     model: &Model,
     attribute: &Attribute,
+    index: &TypeIndex,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<Vec<String>> {
     let kind = attribute.name.as_str();
@@ -1181,7 +1190,7 @@ fn check_key_block(
             );
             continue;
         };
-        if !is_scalar(&field.ty.base) {
+        if !is_key_capable(field, index) {
             push(
                 diags,
                 "RUS0145",
