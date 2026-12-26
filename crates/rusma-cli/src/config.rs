@@ -2,6 +2,11 @@
 
 use std::path::PathBuf;
 
+use rusma_schema::config::{
+    TomlItem, expand, expand_refs, parse_dotenv, parse_toml, resolve_path, resolve_project_path,
+    safe_relative,
+};
+
 pub const DEFAULT_SCHEMA: &str = "prisma/schema.prisma";
 pub const DEFAULT_OUT: &str = "src/rusma";
 
@@ -44,7 +49,7 @@ impl Config {
         if let Ok(value) = std::env::var("RUSMA_SCHEMA")
             && !value.is_empty()
         {
-            config.schema = schema_override(&root, &value);
+            config.schema = resolve_path(&root, &value);
         }
         if config.url.is_none() {
             config.url = std::env::var("DATABASE_URL").ok();
@@ -52,11 +57,23 @@ impl Config {
         Ok(config)
     }
 
-    pub fn schema_path(&self, override_path: Option<&str>) -> PathBuf {
+    pub fn schema_path(&self, override_path: Option<&str>) -> Result<PathBuf, String> {
         match override_path {
-            Some(value) => self.root.join(value),
-            None => self.schema.clone(),
+            Some(value) => resolve_project_path(&self.root, value, "--schema"),
+            None => Ok(self.schema.clone()),
         }
+    }
+
+    pub fn out_path(&self, override_path: Option<&str>) -> Result<PathBuf, String> {
+        let Some(value) = override_path else {
+            return Ok(self.out.clone());
+        };
+        let path = resolve_project_path(&self.root, value, "--out")?;
+        let normalized = rusma_schema::config::normalize_path(&path);
+        if normalized == rusma_schema::config::normalize_path(&self.root) {
+            return Err("`--out` must not point to the project root directory".to_string());
+        }
+        Ok(path)
     }
 
     pub fn client_options(&self) -> rusma::ClientOptions {
@@ -70,185 +87,89 @@ impl Config {
     }
 }
 
-fn schema_override(root: &std::path::Path, value: &str) -> PathBuf {
-    let path = PathBuf::from(value);
-    if path.is_absolute() {
-        path
-    } else {
-        root.join(path)
-    }
-}
-
 fn apply_toml(config: &mut Config, text: &str) -> Result<(), String> {
+    let items = parse_toml(text)?;
     let mut section = String::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let name = line[1..line.len() - 1].trim();
-            if !matches!(name, "generate" | "database") {
-                return Err(format!("unknown section `[{name}]` in rusma.toml"));
-            }
-            section = name.to_string();
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-            .unwrap_or(value)
-            .to_string();
-        match (section.as_str(), key) {
-            // Paths from rusma.toml stay inside the project. Explicit CLI
-            // flags (`--schema`, `--out`) are not constrained.
-            ("", "schema") => {
-                config.schema = config.root.join(safe_relative(&expand(&value)?, "schema")?);
-            }
-            ("generate", "out") => {
-                config.out = config
-                    .root
-                    .join(safe_relative(&expand(&value)?, "generate.out")?);
-            }
-            // Connection URLs are optional: `fmt`, `check`, and `generate` run
-            // without a database, so an unset variable leaves the URL unset
-            // instead of failing the whole command.
-            ("database", "url") => config.url = expand_refs(&value, false)?,
-            ("database", "max_connections") => {
-                let value = expand(&value)?;
-                config.max_connections = value
-                    .parse()
-                    .map_err(|_| format!("invalid max_connections `{value}`"))?;
-            }
-            ("database", "acquire_timeout_secs") => {
-                let value = expand(&value)?;
-                config.acquire_timeout_secs = value
-                    .parse()
-                    .map_err(|_| format!("invalid acquire_timeout_secs `{value}`"))?;
-            }
-            ("database", "test_before_acquire") => {
-                let value = expand(&value)?;
-                config.test_before_acquire = value
-                    .parse()
-                    .map_err(|_| format!("invalid test_before_acquire `{value}`"))?;
-            }
-            ("database", "sqlite_synchronous") => {
-                config.sqlite_synchronous = match value.as_str() {
-                    "full" => rusma::SqliteSynchronous::Full,
-                    "normal" => rusma::SqliteSynchronous::Normal,
-                    "off" => rusma::SqliteSynchronous::Off,
-                    other => {
-                        return Err(format!(
-                            "invalid sqlite_synchronous `{other}`; use full, normal or off"
-                        ));
-                    }
-                };
-            }
-            ("database", "sslmode") => {
-                config.pg_ssl_mode = Some(value.parse::<rusma::PgSslMode>()?);
-            }
-            ("database", "ssl_root_cert") => {
-                if let Some(path) = expand_refs(&value, false)? {
-                    let path = PathBuf::from(path);
-                    config.pg_ssl_root_cert = Some(if path.is_absolute() {
-                        path
-                    } else {
-                        config.root.join(path)
-                    });
+    for item in items {
+        match item {
+            TomlItem::Section { name, .. } => {
+                if !matches!(name.as_str(), "generate" | "database") {
+                    return Err(format!("unknown section `[{name}]` in rusma.toml"));
                 }
+                section = name;
             }
-            _ => {
-                let where_ = if section.is_empty() {
-                    "rusma.toml".to_string()
-                } else {
-                    format!("[{}] in rusma.toml", section)
-                };
-                return Err(format!("unknown key `{key}` in {where_}"));
-            }
+            TomlItem::Entry { key, value, .. } => match (section.as_str(), key.as_str()) {
+                // Paths from rusma.toml stay inside the project. Explicit CLI
+                // flags (`--schema`, `--out`) are not constrained.
+                ("", "schema") => {
+                    config.schema = config.root.join(safe_relative(&expand(&value)?, "schema")?);
+                }
+                ("generate", "out") => {
+                    config.out = config
+                        .root
+                        .join(safe_relative(&expand(&value)?, "generate.out")?);
+                }
+                // Connection URLs are optional: `fmt`, `check`, and `generate`
+                // run without a database, so an unset variable leaves the URL
+                // unset instead of failing the whole command.
+                ("database", "url") => config.url = expand_refs(&value, false)?,
+                ("database", "max_connections") => {
+                    let value = expand(&value)?;
+                    config.max_connections = value
+                        .parse()
+                        .map_err(|_| format!("invalid max_connections `{value}`"))?;
+                }
+                ("database", "acquire_timeout_secs") => {
+                    let value = expand(&value)?;
+                    config.acquire_timeout_secs = value
+                        .parse()
+                        .map_err(|_| format!("invalid acquire_timeout_secs `{value}`"))?;
+                }
+                ("database", "test_before_acquire") => {
+                    let value = expand(&value)?;
+                    config.test_before_acquire = value
+                        .parse()
+                        .map_err(|_| format!("invalid test_before_acquire `{value}`"))?;
+                }
+                ("database", "sqlite_synchronous") => {
+                    config.sqlite_synchronous = match value.as_str() {
+                        "full" => rusma::SqliteSynchronous::Full,
+                        "normal" => rusma::SqliteSynchronous::Normal,
+                        "off" => rusma::SqliteSynchronous::Off,
+                        other => {
+                            return Err(format!(
+                                "invalid sqlite_synchronous `{other}`; use full, normal or off"
+                            ));
+                        }
+                    };
+                }
+                ("database", "sslmode") => {
+                    config.pg_ssl_mode = Some(value.parse::<rusma::PgSslMode>()?);
+                }
+                ("database", "ssl_root_cert") => {
+                    if let Some(path) = expand_refs(&value, false)? {
+                        config.pg_ssl_root_cert = Some(resolve_path(&config.root, &path));
+                    }
+                }
+                _ => {
+                    let where_ = if section.is_empty() {
+                        "rusma.toml".to_string()
+                    } else {
+                        format!("[{}] in rusma.toml", section)
+                    };
+                    return Err(format!("unknown key `{key}` in {where_}"));
+                }
+            },
         }
     }
     Ok(())
 }
 
-/// Reject absolute paths and `..` segments so a checked-in `rusma.toml`
-/// cannot make the CLI write outside the project directory.
-fn safe_relative(value: &str, key: &str) -> Result<PathBuf, String> {
-    let path = PathBuf::from(value);
-    if path.is_absolute()
-        || has_drive_prefix(value)
-        || path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir
-                    | std::path::Component::RootDir
-                    | std::path::Component::Prefix(_)
-            )
-        })
-    {
-        return Err(format!(
-            "`{key}` in rusma.toml must be a relative path inside the project directory"
-        ));
-    }
-    Ok(path)
-}
-
-/// On Unix, `C:/path` looks like a relative path. Reject drive-letter prefixes
-/// on every platform so a shared `rusma.toml` stays inside the project.
-fn has_drive_prefix(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
-
-fn expand(value: &str) -> Result<String, String> {
-    expand_refs(value, true)?.ok_or_else(|| "environment variable is not set".to_string())
-}
-
-/// Expand `${VAR}` references. When `required` is false an unset variable
-/// yields `None` instead of an error.
-fn expand_refs(value: &str, required: bool) -> Result<Option<String>, String> {
-    let mut out = String::new();
-    let mut rest = value;
-    while let Some(index) = rest.find("${") {
-        out.push_str(&rest[..index]);
-        let Some(end) = rest[index..].find('}') else {
-            out.push_str(&rest[index..]);
-            return Ok(Some(out));
-        };
-        let name = &rest[index + 2..index + end];
-        match std::env::var(name) {
-            Ok(replacement) => out.push_str(&replacement),
-            Err(_) if required => {
-                return Err(format!(
-                    "environment variable `{name}` is referenced but is not set"
-                ));
-            }
-            Err(_) => return Ok(None),
-        }
-        rest = &rest[index + end + 1..];
-    }
-    out.push_str(rest);
-    Ok(Some(out))
-}
-
 fn load_env(text: &str) {
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+    for (key, value) in parse_dotenv(text) {
+        if std::env::var_os(&key).is_some() {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        if std::env::var_os(key).is_some() {
-            continue;
-        }
-        let value = value.trim().trim_matches('"').trim_matches('\'');
         // SAFETY: the CLI is single-threaded before any worker starts.
         unsafe { std::env::set_var(key, value) };
     }
@@ -347,7 +268,7 @@ mod tests {
     fn schema_override_keeps_absolute_paths_and_joins_relative_paths() {
         let root = PathBuf::from("/project");
         assert_eq!(
-            schema_override(&root, "schemas/main.prisma"),
+            resolve_path(&root, "schemas/main.prisma"),
             root.join("schemas/main.prisma")
         );
         let absolute = if cfg!(windows) {
@@ -355,7 +276,7 @@ mod tests {
         } else {
             PathBuf::from("/tmp/schema.prisma")
         };
-        assert_eq!(schema_override(&root, absolute.to_str().unwrap()), absolute);
+        assert_eq!(resolve_path(&root, absolute.to_str().unwrap()), absolute);
     }
 
     #[test]

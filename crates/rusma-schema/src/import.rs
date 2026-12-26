@@ -1,5 +1,6 @@
 //! SQL DDL importer and Prisma schema emitter.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -7,15 +8,15 @@ use crate::ddl::{Column, ColumnType, ForeignKey, Index, IndexColumn, Table};
 use crate::formatter::quote_string;
 
 #[derive(Debug, Clone, PartialEq)]
-enum Tok {
-    Word(String),
-    QuotedIdent(String),
-    Str(String),
-    Number(String),
+enum Tok<'a> {
+    Word(&'a str),
+    QuotedIdent(Cow<'a, str>),
+    Str(Cow<'a, str>),
+    Number(&'a str),
     Sym(char),
 }
 
-impl Tok {
+impl Tok<'_> {
     fn word(&self) -> Option<&str> {
         match self {
             Tok::Word(value) => Some(value),
@@ -25,7 +26,8 @@ impl Tok {
 
     fn ident(&self) -> Option<&str> {
         match self {
-            Tok::Word(value) | Tok::QuotedIdent(value) => Some(value),
+            Tok::Word(value) => Some(value),
+            Tok::QuotedIdent(value) => Some(value),
             _ => None,
         }
     }
@@ -72,7 +74,38 @@ pub fn parse_sql(input: &str) -> Result<Vec<Table>, String> {
     Ok(tables)
 }
 
-fn parse_create_table(tokens: &[Tok], mut position: usize) -> Result<(Table, usize), String> {
+/// Read an identifier, optionally prefixed by the `public.` schema that
+/// `pg_dump` emits for every object. Other schemas have no representation in
+/// the generated schema and are rejected instead of silently merged.
+fn parse_qualified_name(
+    tokens: &[Tok<'_>],
+    position: &mut usize,
+    context: &str,
+) -> Result<String, String> {
+    let first = tokens
+        .get(*position)
+        .and_then(Tok::ident)
+        .ok_or_else(|| format!("{context} needs a name"))?;
+    *position += 1;
+    if matches!(tokens.get(*position), Some(Tok::Sym('.'))) {
+        if !first.eq_ignore_ascii_case("public") {
+            return Err(format!(
+                "{context} uses schema `{first}`; only the `public` schema can be imported"
+            ));
+        }
+        *position += 1;
+        let name = tokens
+            .get(*position)
+            .and_then(Tok::ident)
+            .ok_or_else(|| format!("{context} is missing a name after `public.`"))?;
+        *position += 1;
+        Ok(name.to_string())
+    } else {
+        Ok(first.to_string())
+    }
+}
+
+fn parse_create_table(tokens: &[Tok<'_>], mut position: usize) -> Result<(Table, usize), String> {
     if matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("IF")) {
         position += 1;
         if matches!(tokens.get(position), Some(Tok::Word(value)) if value.eq_ignore_ascii_case("NOT"))
@@ -84,12 +117,7 @@ fn parse_create_table(tokens: &[Tok], mut position: usize) -> Result<(Table, usi
             position += 1;
         }
     }
-    let name = tokens
-        .get(position)
-        .and_then(Tok::ident)
-        .ok_or_else(|| "CREATE TABLE needs a name".to_string())?
-        .to_string();
-    position += 1;
+    let name = parse_qualified_name(tokens, &mut position, "CREATE TABLE")?;
     if !matches!(tokens.get(position), Some(Tok::Sym('('))) {
         return Err(format!("CREATE TABLE {name} is missing `(`"));
     }
@@ -103,31 +131,33 @@ fn parse_create_table(tokens: &[Tok], mut position: usize) -> Result<(Table, usi
         indexes: Vec::new(),
     };
     let mut depth = 0usize;
-    let mut definition = Vec::new();
+    let mut start = position;
+    let mut closed = false;
     while let Some(token) = tokens.get(position) {
         match token {
-            Tok::Sym('(') => {
-                depth += 1;
-                definition.push(token.clone());
-            }
+            Tok::Sym('(') => depth += 1,
             Tok::Sym(')') if depth == 0 => {
-                if !definition.is_empty() {
-                    parse_definition(&definition, &mut table)?;
+                if start < position {
+                    parse_definition(&tokens[start..position], &mut table)?;
                 }
                 position += 1;
+                closed = true;
                 break;
             }
-            Tok::Sym(')') => {
-                depth -= 1;
-                definition.push(token.clone());
-            }
+            Tok::Sym(')') => depth = depth.saturating_sub(1),
             Tok::Sym(',') if depth == 0 => {
-                parse_definition(&definition, &mut table)?;
-                definition.clear();
+                parse_definition(&tokens[start..position], &mut table)?;
+                start = position + 1;
             }
-            other => definition.push(other.clone()),
+            _ => {}
         }
         position += 1;
+    }
+    if !closed {
+        return Err(format!(
+            "CREATE TABLE {} is missing closing `)`",
+            table.name
+        ));
     }
     while matches!(tokens.get(position), Some(Tok::Sym(';'))) {
         position += 1;
@@ -136,7 +166,7 @@ fn parse_create_table(tokens: &[Tok], mut position: usize) -> Result<(Table, usi
 }
 
 fn parse_create_index(
-    tokens: &[Tok],
+    tokens: &[Tok<'_>],
     mut position: usize,
     unique: bool,
 ) -> Result<(Option<String>, Index, usize), String> {
@@ -157,12 +187,7 @@ fn parse_create_index(
         return Err(format!("CREATE INDEX {name} is missing ON"));
     }
     position += 1;
-    let table = tokens
-        .get(position)
-        .and_then(Tok::ident)
-        .ok_or_else(|| "CREATE INDEX needs a table".to_string())?
-        .to_string();
-    position += 1;
+    let table = parse_qualified_name(tokens, &mut position, "CREATE INDEX")?;
     if !matches!(tokens.get(position), Some(Tok::Sym('('))) {
         return Err(format!("CREATE INDEX {name} is missing a column list"));
     }
@@ -259,7 +284,7 @@ fn is_index_modifier(value: &str) -> bool {
         || value.ends_with("_ops")
 }
 
-fn skip_statement(tokens: &[Tok], start: usize) -> usize {
+fn skip_statement(tokens: &[Tok<'_>], start: usize) -> usize {
     // A trigger body contains semicolons; only `END;` closes the statement.
     let trigger = tokens
         .get(start)
@@ -288,7 +313,7 @@ fn skip_statement(tokens: &[Tok], start: usize) -> usize {
     position
 }
 
-fn parse_definition(tokens: &[Tok], table: &mut Table) -> Result<(), String> {
+fn parse_definition(tokens: &[Tok<'_>], table: &mut Table) -> Result<(), String> {
     if tokens.is_empty() {
         return Ok(());
     }
@@ -320,7 +345,7 @@ fn parse_definition(tokens: &[Tok], table: &mut Table) -> Result<(), String> {
     parse_column(tokens, table)
 }
 
-fn parse_foreign_key(tokens: &[Tok], position: usize, table: &mut Table) -> Result<(), String> {
+fn parse_foreign_key(tokens: &[Tok<'_>], position: usize, table: &mut Table) -> Result<(), String> {
     let columns = parenthesized_idents(tokens, position + 2)
         .ok_or_else(|| format!("FOREIGN KEY on {} is missing columns", table.name))?;
     let mut cursor = position + 3;
@@ -332,12 +357,8 @@ fn parse_foreign_key(tokens: &[Tok], position: usize, table: &mut Table) -> Resu
         }
         cursor += 1;
     }
-    let ref_table = tokens
-        .get(cursor)
-        .and_then(Tok::ident)
-        .ok_or_else(|| format!("FOREIGN KEY on {} is missing a target", table.name))?
-        .to_string();
-    cursor += 1;
+    let ref_table = parse_qualified_name(tokens, &mut cursor, "FOREIGN KEY")
+        .map_err(|error| format!("FOREIGN KEY on {}: {error}", table.name))?;
     let ref_columns = parenthesized_idents(tokens, cursor).unwrap_or_default();
     let on_delete = find_action(tokens, cursor, "DELETE");
     let on_update = find_action(tokens, cursor, "UPDATE");
@@ -362,7 +383,7 @@ fn prisma_action(action: &str) -> Option<&'static str> {
     }
 }
 
-fn find_action(tokens: &[Tok], start: usize, action: &str) -> Option<String> {
+fn find_action(tokens: &[Tok<'_>], start: usize, action: &str) -> Option<String> {
     let mut position = start;
     while position + 2 < tokens.len() {
         if matches!(tokens.get(position).and_then(Tok::word), Some(value) if value.eq_ignore_ascii_case("ON"))
@@ -392,7 +413,7 @@ fn find_action(tokens: &[Tok], start: usize, action: &str) -> Option<String> {
     None
 }
 
-fn parse_column(tokens: &[Tok], table: &mut Table) -> Result<(), String> {
+fn parse_column(tokens: &[Tok<'_>], table: &mut Table) -> Result<(), String> {
     let name = tokens
         .first()
         .and_then(Tok::ident)
@@ -403,7 +424,7 @@ fn parse_column(tokens: &[Tok], table: &mut Table) -> Result<(), String> {
     while let Some(token) = tokens.get(position) {
         match token {
             Tok::Word(value) if is_constraint_word(value) => break,
-            Tok::Word(value) => type_words.push(value.clone()),
+            Tok::Word(value) => type_words.push((*value).to_string()),
             Tok::Sym('(') => {
                 let mut inner = String::from("(");
                 position += 1;
@@ -422,7 +443,7 @@ fn parse_column(tokens: &[Tok], table: &mut Table) -> Result<(), String> {
                 }
                 type_words.push(inner);
             }
-            Tok::QuotedIdent(value) => type_words.push(value.clone()),
+            Tok::QuotedIdent(value) => type_words.push(value.to_string()),
             _ => break,
         }
         position += 1;
@@ -482,12 +503,7 @@ fn parse_column(tokens: &[Tok], table: &mut Table) -> Result<(), String> {
             }
             Some(Tok::Word(value)) if value.eq_ignore_ascii_case("REFERENCES") => {
                 position += 1;
-                let ref_table = tokens
-                    .get(position)
-                    .and_then(Tok::ident)
-                    .unwrap_or_default()
-                    .to_string();
-                position += 1;
+                let ref_table = parse_qualified_name(tokens, &mut position, "REFERENCES")?;
                 let ref_columns = parenthesized_idents(tokens, position).unwrap_or_default();
                 table.foreign_keys.push(ForeignKey {
                     columns: vec![column.name.clone()],
@@ -509,7 +525,7 @@ fn parse_column(tokens: &[Tok], table: &mut Table) -> Result<(), String> {
     Ok(())
 }
 
-fn parenthesized_idents(tokens: &[Tok], start: usize) -> Option<Vec<String>> {
+fn parenthesized_idents(tokens: &[Tok<'_>], start: usize) -> Option<Vec<String>> {
     let mut position = start;
     while position < tokens.len() && !matches!(tokens.get(position), Some(Tok::Sym('('))) {
         position += 1;
@@ -595,7 +611,7 @@ pub fn map_sql_type(value: &str) -> ColumnType {
     ColumnType::Unsupported(value.to_string())
 }
 
-fn format_default(tokens: &[Tok]) -> String {
+fn format_default(tokens: &[Tok<'_>]) -> String {
     let mut out = String::new();
     for token in tokens {
         match token {
@@ -625,58 +641,63 @@ fn push_char_utf8(value: &mut Vec<u8>, ch: char) {
     value.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
 }
 
-fn read_hex_escape(chars: &[char], start: usize, digits: usize) -> Result<u32, String> {
+fn read_hex_escape(input: &str, position: &mut usize, digits: usize) -> Result<u32, String> {
     let mut value = 0u32;
-    for offset in 0..digits {
-        let ch = chars
-            .get(start + offset)
-            .copied()
+    for _ in 0..digits {
+        let ch = input[*position..]
+            .chars()
+            .next()
             .ok_or_else(|| "incomplete Unicode escape in string literal".to_string())?;
         let digit = ch
             .to_digit(16)
             .ok_or_else(|| "invalid Unicode escape in string literal".to_string())?;
+        *position += ch.len_utf8();
         value = (value << 4) | digit;
     }
     Ok(value)
 }
 
-fn lex(input: &str) -> Result<Vec<Tok>, String> {
-    let chars: Vec<char> = input.chars().collect();
+fn lex(input: &str) -> Result<Vec<Tok<'_>>, String> {
+    let bytes = input.as_bytes();
     let mut tokens = Vec::new();
     let mut position = 0;
-    while position < chars.len() {
-        let ch = chars[position];
+    while position < bytes.len() {
+        let ch = input[position..].chars().next().expect("char boundary");
         if ch.is_whitespace() {
-            position += 1;
+            position += ch.len_utf8();
             continue;
         }
-        if ch == '-' && chars.get(position + 1) == Some(&'-') {
-            while position < chars.len() && chars[position] != '\n' {
+        if ch == '-' && bytes.get(position + 1) == Some(&b'-') {
+            while position < bytes.len() && bytes[position] != b'\n' {
                 position += 1;
             }
             continue;
         }
-        if ch == '/' && chars.get(position + 1) == Some(&'*') {
+        if ch == '/' && bytes.get(position + 1) == Some(&b'*') {
             position += 2;
-            while position + 1 < chars.len()
-                && !(chars[position] == '*' && chars[position + 1] == '/')
+            while position + 1 < bytes.len()
+                && !(bytes[position] == b'*' && bytes[position + 1] == b'/')
             {
                 position += 1;
             }
-            position = (position + 2).min(chars.len());
+            position = (position + 2).min(bytes.len());
             continue;
         }
         match ch {
-            'e' | 'E' if chars.get(position + 1) == Some(&'\'') => {
+            'e' | 'E' if bytes.get(position + 1) == Some(&b'\'') => {
                 // PostgreSQL escape string literal: E'it\'s'.
                 position += 2;
                 let mut value: Vec<u8> = Vec::new();
                 let mut closed = false;
-                while position < chars.len() {
-                    let current = chars[position];
-                    if current == '\\' && position + 1 < chars.len() {
-                        let next = chars[position + 1];
-                        position += 2;
+                while position < bytes.len() {
+                    let current = input[position..].chars().next().expect("char boundary");
+                    if current == '\\' && position + 1 < bytes.len() {
+                        let next_position = position + 1;
+                        let next = input[next_position..]
+                            .chars()
+                            .next()
+                            .expect("char boundary");
+                        position = next_position + next.len_utf8();
                         match next {
                             'b' => value.push(0x08),
                             'f' => value.push(0x0c),
@@ -684,16 +705,18 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                             'r' => value.push(b'\r'),
                             't' => value.push(b'\t'),
                             'x' => {
-                                let first = chars
-                                    .get(position)
-                                    .copied()
+                                let first = input[position..]
+                                    .chars()
+                                    .next()
                                     .and_then(|ch| ch.to_digit(16))
                                     .ok_or_else(|| {
                                         "invalid hexadecimal escape in string literal".to_string()
                                     })?;
                                 position += 1;
-                                let code = if let Some(second) =
-                                    chars.get(position).and_then(|ch| ch.to_digit(16))
+                                let code = if let Some(second) = input[position..]
+                                    .chars()
+                                    .next()
+                                    .and_then(|ch| ch.to_digit(16))
                                 {
                                     position += 1;
                                     first * 16 + second
@@ -706,8 +729,10 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                                 let mut code = next as u32 - '0' as u32;
                                 let mut digits = 1;
                                 while digits < 3 {
-                                    let Some(digit) =
-                                        chars.get(position).and_then(|ch| ch.to_digit(8))
+                                    let Some(digit) = input[position..]
+                                        .chars()
+                                        .next()
+                                        .and_then(|ch| ch.to_digit(8))
                                     else {
                                         break;
                                     };
@@ -724,8 +749,7 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                             }
                             'u' | 'U' => {
                                 let digits = if next == 'u' { 4 } else { 8 };
-                                let code = read_hex_escape(&chars, position, digits)?;
-                                position += digits;
+                                let code = read_hex_escape(input, &mut position, digits)?;
                                 let ch = char::from_u32(code).ok_or_else(|| {
                                     "invalid Unicode code point in string literal".to_string()
                                 })?;
@@ -738,7 +762,7 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                         continue;
                     }
                     if current == '\'' {
-                        if chars.get(position + 1) == Some(&'\'') {
+                        if bytes.get(position + 1) == Some(&b'\'') {
                             value.push(b'\'');
                             position += 2;
                             continue;
@@ -748,80 +772,110 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                         break;
                     }
                     push_char_utf8(&mut value, current);
-                    position += 1;
+                    position += current.len_utf8();
                 }
                 if !closed {
                     return Err("unterminated string literal".into());
                 }
                 let value = String::from_utf8(value)
                     .map_err(|_| "invalid UTF-8 in escape string literal".to_string())?;
-                tokens.push(Tok::Str(value));
+                tokens.push(Tok::Str(Cow::Owned(value)));
             }
             '"' | '`' => {
                 let quote = ch;
-                position += 1;
-                let mut value = String::new();
-                while position < chars.len() {
-                    if chars[position] == quote {
-                        if chars.get(position + 1) == Some(&quote) {
+                let quote_byte = quote as u8;
+                let start = position + 1;
+                let mut cursor = start;
+                let mut segment = start;
+                let mut owned: Option<String> = None;
+                let mut end = bytes.len();
+                while cursor < bytes.len() {
+                    let current = input[cursor..].chars().next().expect("char boundary");
+                    if current == quote {
+                        if bytes.get(cursor + 1) == Some(&quote_byte) {
+                            let value = owned.get_or_insert_with(String::new);
+                            value.push_str(&input[segment..cursor]);
                             value.push(quote);
-                            position += 2;
+                            cursor += 2;
+                            segment = cursor;
                             continue;
                         }
-                        position += 1;
+                        end = cursor;
+                        cursor += 1;
                         break;
                     }
-                    value.push(chars[position]);
-                    position += 1;
+                    cursor += current.len_utf8();
                 }
-                tokens.push(Tok::QuotedIdent(value));
+                position = cursor;
+                let ident = match owned {
+                    Some(mut value) => {
+                        value.push_str(&input[segment..end]);
+                        Cow::Owned(value)
+                    }
+                    None => Cow::Borrowed(&input[start..end]),
+                };
+                tokens.push(Tok::QuotedIdent(ident));
             }
             '[' => {
-                position += 1;
-                let mut value = String::new();
-                while position < chars.len() && chars[position] != ']' {
-                    value.push(chars[position]);
-                    position += 1;
-                }
-                position += 1;
-                tokens.push(Tok::QuotedIdent(value));
+                let start = position + 1;
+                let ident = match input[start..].find(']') {
+                    Some(offset) => {
+                        let end = start + offset;
+                        position = end + 1;
+                        Cow::Borrowed(&input[start..end])
+                    }
+                    None => {
+                        position = bytes.len();
+                        Cow::Borrowed(&input[start..])
+                    }
+                };
+                tokens.push(Tok::QuotedIdent(ident));
             }
             '\'' => {
-                position += 1;
-                let mut value = String::new();
+                let start = position + 1;
+                let mut cursor = start;
+                let mut segment = start;
+                let mut owned: Option<String> = None;
                 let mut closed = false;
-                while position < chars.len() {
-                    if chars[position] == '\'' {
-                        if chars.get(position + 1) == Some(&'\'') {
+                while cursor < bytes.len() {
+                    let current = input[cursor..].chars().next().expect("char boundary");
+                    if current == '\'' {
+                        if bytes.get(cursor + 1) == Some(&b'\'') {
+                            let value = owned.get_or_insert_with(String::new);
+                            value.push_str(&input[segment..cursor]);
                             value.push('\'');
-                            position += 2;
+                            cursor += 2;
+                            segment = cursor;
                             continue;
                         }
-                        position += 1;
                         closed = true;
                         break;
                     }
-                    value.push(chars[position]);
-                    position += 1;
+                    cursor += current.len_utf8();
                 }
                 if !closed {
                     return Err("unterminated string literal".into());
                 }
+                let value = match owned {
+                    Some(mut value) => {
+                        value.push_str(&input[segment..cursor]);
+                        Cow::Owned(value)
+                    }
+                    None => Cow::Borrowed(&input[start..cursor]),
+                };
+                position = cursor + 1;
                 tokens.push(Tok::Str(value));
             }
-            '$' if dollar_quote_tag(&chars, position).is_some() => {
-                let tag = dollar_quote_tag(&chars, position).unwrap_or_default();
-                position += tag.len();
-                let mut value = String::new();
-                while position < chars.len() {
-                    if chars[position] == '$' && chars[position..].starts_with(&tag) {
-                        position += tag.len();
-                        break;
-                    }
-                    value.push(chars[position]);
-                    position += 1;
+            '$' if dollar_quote_tag(input, position).is_some() => {
+                let tag = dollar_quote_tag(input, position).unwrap_or_default();
+                let start = position + tag.len();
+                if let Some(offset) = input[start..].find(tag) {
+                    tokens.push(Tok::Str(Cow::Borrowed(&input[start..start + offset])));
+                    position = start + offset + tag.len();
+                } else {
+                    tokens.push(Tok::Str(Cow::Borrowed(&input[start..])));
+                    position = bytes.len();
                 }
-                tokens.push(Tok::Str(value));
             }
             '(' | ')' | ',' | ';' | '.' | '=' | ':' => {
                 tokens.push(Tok::Sym(ch));
@@ -831,7 +885,7 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
                 && ch != '_'
                 && ch != '$'
                 && !(ch == '-'
-                    && chars
+                    && bytes
                         .get(position + 1)
                         .is_some_and(|next| next.is_ascii_digit())) =>
             {
@@ -842,54 +896,56 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
             }
             _ if ch.is_ascii_digit()
                 || (ch == '-'
-                    && chars
+                    && bytes
                         .get(position + 1)
                         .is_some_and(|next| next.is_ascii_digit())) =>
             {
-                let mut value = String::new();
+                let start = position;
                 if ch == '-' {
-                    value.push('-');
                     position += 1;
                 }
-                while position < chars.len()
-                    && (chars[position].is_ascii_digit() || chars[position] == '.')
+                while position < bytes.len()
+                    && (bytes[position].is_ascii_digit() || bytes[position] == b'.')
                 {
-                    value.push(chars[position]);
                     position += 1;
                 }
-                tokens.push(Tok::Number(value));
+                tokens.push(Tok::Number(&input[start..position]));
             }
             _ if ch.is_alphabetic() || ch == '_' || ch == '$' => {
-                let mut value = String::new();
-                while position < chars.len()
-                    && (chars[position].is_alphanumeric()
-                        || chars[position] == '_'
-                        || chars[position] == '$')
-                {
-                    value.push(chars[position]);
-                    position += 1;
+                let start = position;
+                while position < bytes.len() {
+                    let current = input[position..].chars().next().expect("char boundary");
+                    if current.is_alphanumeric() || current == '_' || current == '$' {
+                        position += current.len_utf8();
+                    } else {
+                        break;
+                    }
                 }
-                tokens.push(Tok::Word(value));
+                tokens.push(Tok::Word(&input[start..position]));
             }
             _ => {
                 // Non-table statements may contain symbols outside the
                 // table/index subset. Keep them as tokens so parse_sql can
                 // skip the statement instead of rejecting the whole file.
                 tokens.push(Tok::Sym(ch));
-                position += 1;
+                position += ch.len_utf8();
             }
         }
     }
     Ok(tokens)
 }
 
-fn dollar_quote_tag(chars: &[char], start: usize) -> Option<Vec<char>> {
+fn dollar_quote_tag(input: &str, start: usize) -> Option<&str> {
     let mut end = start + 1;
-    while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
-        end += 1;
+    for (offset, ch) in input[start + 1..].char_indices() {
+        if ch.is_alphanumeric() || ch == '_' {
+            end = start + 1 + offset + ch.len_utf8();
+        } else {
+            break;
+        }
     }
-    if chars.get(end) == Some(&'$') {
-        Some(chars[start..=end].to_vec())
+    if input[end..].starts_with('$') {
+        Some(&input[start..=end])
     } else {
         None
     }
@@ -1435,9 +1491,9 @@ mod tests {
     #[test]
     fn decodes_postgres_escape_string_literals() {
         let tokens = lex(r#"E'\b\f\n\r\t\x41\101\u00e9\U0001F600\\\''"#).unwrap();
-        assert_eq!(
-            tokens,
-            vec![Tok::Str("\u{8}\u{c}\n\r\tAA\u{e9}\u{1f600}\\'".to_string())],
+        assert_eq!(tokens.len(), 1, "{tokens:?}");
+        assert!(
+            matches!(&tokens[0], Tok::Str(value) if value == "\u{8}\u{c}\n\r\tAA\u{e9}\u{1f600}\\'"),
             "{tokens:?}"
         );
         assert!(lex(r#"E'\xZZ'"#).is_err());
@@ -1558,6 +1614,46 @@ mod tests {
         let tables = parse_sql(sql).unwrap();
         assert_eq!(tables.len(), 2);
         assert_eq!(tables[1].name, "U");
+    }
+
+    #[test]
+    fn rejects_unclosed_create_table() {
+        let error = parse_sql("CREATE TABLE \"T\" (\"id\" INTEGER PRIMARY KEY").unwrap_err();
+        assert!(error.contains("closing"), "{error}");
+        assert!(parse_sql("CREATE TABLE \"T\" (\"id\" INTEGER PRIMARY KEY,").is_err());
+    }
+
+    #[test]
+    fn imports_public_schema_qualified_names() {
+        let sql = r#"
+            CREATE TABLE public."User" ("id" INTEGER PRIMARY KEY, "email" TEXT NOT NULL UNIQUE);
+            CREATE TABLE public."Post" (
+                "id" INTEGER PRIMARY KEY,
+                "authorId" INTEGER NOT NULL REFERENCES public."User"("id")
+            );
+            CREATE INDEX "Post_authorId_idx" ON public."Post" ("authorId");
+        "#;
+        let tables = parse_sql(sql).unwrap();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].name, "User");
+        assert_eq!(tables[1].foreign_keys[0].ref_table, "User");
+        assert_eq!(tables[1].indexes.len(), 1);
+        let schema = to_prisma_schema(&tables, "postgresql");
+        assert!(schema.contains("@@index([authorId]"), "{schema}");
+        assert!(crate::parse_and_validate(&schema).is_ok(), "{schema}");
+    }
+
+    #[test]
+    fn rejects_non_public_schema_qualifiers() {
+        let error =
+            parse_sql("CREATE TABLE other.\"T\" (\"id\" INTEGER PRIMARY KEY);").unwrap_err();
+        assert!(error.contains("public"), "{error}");
+        let sql = r#"
+            CREATE TABLE public."T" ("id" INTEGER PRIMARY KEY);
+            CREATE INDEX "T_id_idx" ON other."T" ("id");
+        "#;
+        let error = parse_sql(sql).unwrap_err();
+        assert!(error.contains("public"), "{error}");
     }
 
     #[test]

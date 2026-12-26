@@ -85,9 +85,18 @@ fn check_datasource(schema: &Schema, diags: &mut Vec<Diagnostic>) {
         ),
     }
     for entry in &datasource.entries {
-        if entry.key == "url" || entry.key == "directUrl" || entry.key == "shadowDatabaseUrl" {
-            // Prisma 7 deprecates these. Accept them for now, but do not use them.
-            continue;
+        match entry.key.as_str() {
+            // Prisma 7 deprecates url/directUrl/shadowDatabaseUrl. Accept them
+            // for compatibility, but do not use them.
+            "provider" | "url" | "directUrl" | "shadowDatabaseUrl" => {}
+            other => push(
+                diags,
+                "RUS0152",
+                format!(
+                    "unknown datasource key `{other}`; allowed keys are provider, url, directUrl, and shadowDatabaseUrl"
+                ),
+                entry.span,
+            ),
         }
     }
 }
@@ -140,6 +149,7 @@ fn check_model(
         check_field_type(field, model, schema, index, provider, diags);
         check_default(field, model, schema, index, diags);
         check_updated_at(field, diags);
+        check_field_key_targets(field, diags);
         if field.has_attribute("relation") {
             check_relation(field, model, schema, index, diags);
         } else if let Some(target) = schema.model(&field.ty.base) {
@@ -147,7 +157,80 @@ fn check_model(
         }
     }
 
+    check_primary_keys(model, diags);
     check_unique_criterion(model, diags);
+}
+
+fn check_primary_keys(model: &Model, diags: &mut Vec<Diagnostic>) {
+    let field_ids: Vec<_> = model
+        .fields
+        .iter()
+        .flat_map(|field| {
+            field
+                .attributes
+                .iter()
+                .filter(|attribute| attribute.name == "id")
+                .map(move |attribute| (field, attribute))
+        })
+        .collect();
+    let block_ids: Vec<_> = model
+        .attributes
+        .iter()
+        .filter(|attribute| attribute.name == "id")
+        .collect();
+    let total = field_ids.len() + block_ids.len();
+    if total <= 1 {
+        return;
+    }
+    for (_, attribute) in field_ids.iter().skip(1) {
+        push(
+            diags,
+            "RUS0144",
+            format!(
+                "model `{}` declares more than one primary key; use `@id` on one field or a single `@@id`",
+                model.name
+            ),
+            attribute.span,
+        );
+    }
+    let skip_blocks = if field_ids.is_empty() { 1 } else { 0 };
+    for attribute in block_ids.iter().skip(skip_blocks) {
+        push(
+            diags,
+            "RUS0144",
+            format!(
+                "model `{}` declares more than one primary key; use `@id` on one field or a single `@@id`",
+                model.name
+            ),
+            attribute.span,
+        );
+    }
+}
+
+fn check_field_key_targets(field: &Field, diags: &mut Vec<Diagnostic>) {
+    for attribute in &field.attributes {
+        if attribute.name != "id" && attribute.name != "unique" {
+            continue;
+        }
+        if !is_scalar(&field.ty.base) {
+            push(
+                diags,
+                "RUS0145",
+                format!(
+                    "`@{}` is only valid on scalar fields, not `{}`",
+                    attribute.name, field.ty.base
+                ),
+                attribute.span,
+            );
+        } else if field.is_list() {
+            push(
+                diags,
+                "RUS0146",
+                format!("`@{}` is not allowed on list fields", attribute.name),
+                attribute.span,
+            );
+        }
+    }
 }
 
 fn check_attributes(field: &Field, provider: Option<Provider>, diags: &mut Vec<Diagnostic>) {
@@ -203,6 +286,54 @@ fn check_attributes(field: &Field, provider: Option<Provider>, diags: &mut Vec<D
                 "`@ignore` is not supported; remove the field or model it explicitly",
                 attribute.span,
             );
+        }
+        match attribute.name.as_str() {
+            "id" | "unique" => {
+                if !attribute.args.is_empty() {
+                    push(
+                        diags,
+                        "RUS0154",
+                        format!("arguments on `@{}` are not supported yet", attribute.name),
+                        attribute.span,
+                    );
+                }
+            }
+            "map" => {
+                if attribute.first_string().is_none() {
+                    push(
+                        diags,
+                        "RUS0108",
+                        "`@map` needs a string argument",
+                        attribute.span,
+                    );
+                } else if attribute.args.len() != 1 || attribute.args[0].name.is_some() {
+                    push(
+                        diags,
+                        "RUS0154",
+                        "`@map` takes exactly one positional string argument",
+                        attribute.span,
+                    );
+                }
+            }
+            "default" => {
+                if attribute.args.len() != 1 || attribute.args[0].name.is_some() {
+                    push(
+                        diags,
+                        "RUS0154",
+                        "`@default` takes exactly one positional value",
+                        attribute.span,
+                    );
+                }
+            }
+            "updatedAt" if !attribute.args.is_empty() => {
+                push(
+                    diags,
+                    "RUS0154",
+                    "`@updatedAt` does not take arguments",
+                    attribute.span,
+                );
+            }
+            _ => {}
         }
     }
     for attribute in &field.attributes {
@@ -498,6 +629,8 @@ fn check_relation(
     index: &TypeIndex,
     diags: &mut Vec<Diagnostic>,
 ) {
+    let attribute = field.attribute("relation").unwrap();
+    check_relation_arguments(attribute, diags);
     let Some(target) = schema.model(&field.ty.base) else {
         push(
             diags,
@@ -510,7 +643,6 @@ fn check_relation(
         );
         return;
     };
-    let attribute = field.attribute("relation").unwrap();
     let fields = relation_field_names(attribute, "fields");
     let references = relation_field_names(attribute, "references");
     let has_fields = fields.is_some();
@@ -641,6 +773,81 @@ fn check_relation(
     }
 }
 
+fn check_relation_arguments(attribute: &Attribute, diags: &mut Vec<Diagnostic>) {
+    let mut positional = 0;
+    let mut name_args = 0;
+    for arg in &attribute.args {
+        match &arg.name {
+            None => {
+                positional += 1;
+                if positional > 1 || !matches!(arg.value, Expr::String(_)) {
+                    push(
+                        diags,
+                        "RUS0154",
+                        "`@relation` accepts at most one positional string name",
+                        attribute.span,
+                    );
+                } else {
+                    name_args += 1;
+                }
+            }
+            Some(key) => match key.as_str() {
+                "name" => {
+                    name_args += 1;
+                    if !matches!(arg.value, Expr::String(_)) {
+                        push(
+                            diags,
+                            "RUS0154",
+                            "`@relation(name: ...)` expects a string",
+                            attribute.span,
+                        );
+                    }
+                }
+                "fields" | "references" => {
+                    let valid = matches!(
+                        &arg.value,
+                        Expr::Array(items)
+                            if !items.is_empty()
+                                && items.iter().all(|item| matches!(item, Expr::Ident(_)))
+                    );
+                    if !valid {
+                        push(
+                            diags,
+                            "RUS0154",
+                            format!("`{key}` must be a non-empty array of field names"),
+                            attribute.span,
+                        );
+                    }
+                }
+                "onDelete" | "onUpdate" => {
+                    if !matches!(arg.value, Expr::Ident(_)) {
+                        push(
+                            diags,
+                            "RUS0154",
+                            format!("`{key}` expects a referential action"),
+                            attribute.span,
+                        );
+                    }
+                }
+                other => push(
+                    diags,
+                    "RUS0154",
+                    format!("unknown `@relation` argument `{other}`"),
+                    attribute.span,
+                ),
+            },
+        }
+    }
+    if name_args > 1 {
+        push(
+            diags,
+            "RUS0154",
+            "`@relation` can declare its name only once",
+            attribute.span,
+        );
+    }
+}
+
 fn check_unannotated_relation(
     field: &Field,
     model: &Model,
@@ -693,6 +900,19 @@ fn check_unique_criterion(model: &Model, diags: &mut Vec<Diagnostic>) {
             model.span,
         );
     }
+    let mut criteria: Vec<(Vec<String>, Span)> = Vec::new();
+    for field in &model.fields {
+        if field.has_attribute("id") || field.has_attribute("unique") {
+            record_criterion(
+                &mut criteria,
+                vec![field.name.clone()],
+                field.span,
+                model,
+                diags,
+            );
+        }
+    }
+    let mut explicit_names: HashMap<String, Span> = HashMap::new();
     for attribute in &model.attributes {
         if attribute.level != AttrLevel::Block {
             push(
@@ -703,60 +923,284 @@ fn check_unique_criterion(model: &Model, diags: &mut Vec<Diagnostic>) {
             );
             continue;
         }
-        if !matches!(
-            attribute.name.as_str(),
-            "id" | "unique" | "index" | "map" | "ignore" | "schema" | "fulltext"
-        ) {
-            push(
-                diags,
-                "RUS0131",
-                format!("unknown model attribute `@@{}`", attribute.name),
-                attribute.span,
-            );
-        }
-        if attribute.name == "ignore" {
-            push(
+        match attribute.name.as_str() {
+            "schema" | "fulltext" => {
+                push(
+                    diags,
+                    "RUS0153",
+                    format!("`@@{}` is not supported by Rusma", attribute.name),
+                    attribute.span,
+                );
+            }
+            "ignore" => push(
                 diags,
                 "RUS0141",
                 "`@@ignore` is not supported; remove the model or model it explicitly",
                 attribute.span,
-            );
-        }
-        if matches!(
-            attribute.name.as_str(),
-            "id" | "unique" | "index" | "fulltext"
-        ) {
-            let Some(Expr::Array(items)) = attribute.fields_arg() else {
-                push(
-                    diags,
-                    "RUS0132",
-                    format!("`@@{}` needs a `fields` array", attribute.name),
-                    attribute.span,
-                );
-                continue;
-            };
-            for item in items {
-                let name = match item {
-                    Expr::Ident(name) | Expr::Func(name, _) => name,
-                    _ => {
-                        push(
-                            diags,
-                            "RUS0132",
-                            "`fields` must contain field names",
-                            attribute.span,
-                        );
-                        continue;
-                    }
-                };
-                if model.field(name).is_none() {
+            ),
+            "map" => {
+                if attribute.first_string().is_none() {
                     push(
                         diags,
-                        "RUS0133",
-                        format!("field `{name}` does not exist on `{}`", model.name),
+                        "RUS0108",
+                        "`@@map` needs a string argument",
+                        attribute.span,
+                    );
+                } else if attribute.args.len() != 1 || attribute.args[0].name.is_some() {
+                    push(
+                        diags,
+                        "RUS0154",
+                        "`@@map` takes exactly one positional string argument",
                         attribute.span,
                     );
                 }
             }
+            "id" | "unique" | "index" => {
+                let fields = check_key_block(model, attribute, diags);
+                if matches!(attribute.name.as_str(), "id" | "unique") {
+                    if let Some(fields) = fields {
+                        record_criterion(&mut criteria, fields, attribute.span, model, diags);
+                    }
+                    if let Some(Expr::String(name)) = attribute.arg_value("name")
+                        && explicit_names
+                            .insert(name.clone(), attribute.span)
+                            .is_some()
+                    {
+                        push(
+                            diags,
+                            "RUS0151",
+                            format!(
+                                "constraint name `{name}` is used more than once on `{}`",
+                                model.name
+                            ),
+                            attribute.span,
+                        );
+                    }
+                }
+            }
+            _ => push(
+                diags,
+                "RUS0131",
+                format!("unknown model attribute `@@{}`", attribute.name),
+                attribute.span,
+            ),
+        }
+    }
+}
+
+fn record_criterion(
+    seen: &mut Vec<(Vec<String>, Span)>,
+    fields: Vec<String>,
+    span: Span,
+    model: &Model,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if let Some((_, first)) = seen.iter().find(|(existing, _)| *existing == fields) {
+        push(
+            diags,
+            "RUS0150",
+            format!(
+                "unique criterion on `{}` ({}) is declared more than once (first at {}:{})",
+                model.name,
+                fields.join(", "),
+                first.line,
+                first.col
+            ),
+            span,
+        );
+    } else {
+        seen.push((fields, span));
+    }
+}
+
+fn check_key_block(
+    model: &Model,
+    attribute: &Attribute,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<Vec<String>> {
+    let kind = attribute.name.as_str();
+    let mut field_args = 0;
+    for arg in &attribute.args {
+        match &arg.name {
+            None => {
+                field_args += 1;
+                if field_args > 1 {
+                    push(
+                        diags,
+                        "RUS0154",
+                        format!("`@@{kind}` accepts only one `fields` array"),
+                        attribute.span,
+                    );
+                }
+            }
+            Some(key) => match key.as_str() {
+                "fields" => {
+                    field_args += 1;
+                    if field_args > 1 {
+                        push(
+                            diags,
+                            "RUS0154",
+                            format!("`@@{kind}` accepts only one `fields` array"),
+                            attribute.span,
+                        );
+                    }
+                }
+                "name" if kind != "index" => {
+                    if !matches!(arg.value, Expr::String(_)) {
+                        push(
+                            diags,
+                            "RUS0154",
+                            format!("`name` on `@@{kind}` must be a string"),
+                            attribute.span,
+                        );
+                    }
+                }
+                "map" => {
+                    if !matches!(arg.value, Expr::String(_)) {
+                        push(
+                            diags,
+                            "RUS0154",
+                            format!("`map` on `@@{kind}` must be a string"),
+                            attribute.span,
+                        );
+                    }
+                }
+                "type" | "ops" if kind == "index" => push(
+                    diags,
+                    "RUS0154",
+                    format!("`{key}` on `@@index` is not supported yet"),
+                    attribute.span,
+                ),
+                other => push(
+                    diags,
+                    "RUS0154",
+                    format!("unknown argument `{other}` on `@@{kind}`"),
+                    attribute.span,
+                ),
+            },
+        }
+    }
+    let Some(Expr::Array(items)) = attribute.fields_arg() else {
+        push(
+            diags,
+            "RUS0132",
+            format!("`@@{kind}` needs a `fields` array"),
+            attribute.span,
+        );
+        return None;
+    };
+    if items.is_empty() {
+        push(
+            diags,
+            "RUS0148",
+            format!("`@@{kind}` needs at least one field"),
+            attribute.span,
+        );
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut seen_fields: HashSet<String> = HashSet::new();
+    for item in items {
+        let field_name = match item {
+            Expr::Ident(name) => name.as_str(),
+            Expr::Func(name, args) if kind == "index" => {
+                check_index_field_modifiers(args, attribute, diags);
+                name.as_str()
+            }
+            Expr::Func(_, _) => {
+                push(
+                    diags,
+                    "RUS0154",
+                    format!("field modifiers on `@@{kind}` are not supported yet"),
+                    attribute.span,
+                );
+                continue;
+            }
+            _ => {
+                push(
+                    diags,
+                    "RUS0132",
+                    "`fields` must contain field names",
+                    attribute.span,
+                );
+                continue;
+            }
+        };
+        if !seen_fields.insert(field_name.to_string()) {
+            push(
+                diags,
+                "RUS0149",
+                format!("field `{field_name}` is listed more than once in `@@{kind}`"),
+                attribute.span,
+            );
+        }
+        let Some(field) = model.field(field_name) else {
+            push(
+                diags,
+                "RUS0133",
+                format!("field `{field_name}` does not exist on `{}`", model.name),
+                attribute.span,
+            );
+            continue;
+        };
+        if !is_scalar(&field.ty.base) {
+            push(
+                diags,
+                "RUS0145",
+                format!("`@@{kind}` field `{field_name}` must be a scalar field"),
+                attribute.span,
+            );
+        } else if field.is_list() {
+            push(
+                diags,
+                "RUS0146",
+                format!("`@@{kind}` field `{field_name}` cannot be a list"),
+                attribute.span,
+            );
+        } else if kind == "id" && field.is_optional() {
+            push(
+                diags,
+                "RUS0147",
+                format!("`@@id` field `{field_name}` must be required"),
+                attribute.span,
+            );
+        }
+        names.push(field_name.to_string());
+    }
+    if names.is_empty() { None } else { Some(names) }
+}
+
+fn check_index_field_modifiers(args: &[Expr], attribute: &Attribute, diags: &mut Vec<Diagnostic>) {
+    for arg in args {
+        match arg {
+            Expr::Named(key, value) if key == "sort" => {
+                let valid = matches!(
+                    &**value,
+                    Expr::Ident(direction)
+                        if direction.eq_ignore_ascii_case("asc")
+                            || direction.eq_ignore_ascii_case("desc")
+                );
+                if !valid {
+                    push(
+                        diags,
+                        "RUS0154",
+                        "`sort` on an `@@index` field expects Asc or Desc",
+                        attribute.span,
+                    );
+                }
+            }
+            Expr::Named(key, _) => push(
+                diags,
+                "RUS0154",
+                format!("`{key}` on an `@@index` field is not supported yet"),
+                attribute.span,
+            ),
+            _ => push(
+                diags,
+                "RUS0154",
+                "`@@index` field modifiers only support `sort`",
+                attribute.span,
+            ),
         }
     }
 }
@@ -788,17 +1232,54 @@ fn check_enum(en: &crate::ast::EnumDef, diags: &mut Vec<Diagnostic>) {
                     format!("unknown enum value attribute `@{}`", attribute.name),
                     attribute.span,
                 );
+            } else if attribute.first_string().is_none() {
+                push(
+                    diags,
+                    "RUS0108",
+                    "`@map` needs a string argument",
+                    attribute.span,
+                );
+            } else if attribute.args.len() != 1 || attribute.args[0].name.is_some() {
+                push(
+                    diags,
+                    "RUS0154",
+                    "`@map` takes exactly one positional string argument",
+                    attribute.span,
+                );
             }
         }
     }
     for attribute in &en.attributes {
-        if !matches!(attribute.name.as_str(), "map" | "schema") {
-            push(
+        match attribute.name.as_str() {
+            "map" => {
+                if attribute.first_string().is_none() {
+                    push(
+                        diags,
+                        "RUS0108",
+                        "`@@map` needs a string argument",
+                        attribute.span,
+                    );
+                } else if attribute.args.len() != 1 || attribute.args[0].name.is_some() {
+                    push(
+                        diags,
+                        "RUS0154",
+                        "`@@map` takes exactly one positional string argument",
+                        attribute.span,
+                    );
+                }
+            }
+            "schema" => push(
+                diags,
+                "RUS0153",
+                "`@@schema` is not supported by Rusma",
+                attribute.span,
+            ),
+            _ => push(
                 diags,
                 "RUS0137",
                 format!("unknown enum attribute `@@{}`", attribute.name),
                 attribute.span,
-            );
+            ),
         }
     }
 }
@@ -807,6 +1288,7 @@ fn check_named_relations(schema: &Schema, diags: &mut Vec<Diagnostic>) {
     struct Side {
         model: String,
         field: String,
+        target: String,
         name: Option<String>,
         owning: bool,
         span: Span,
@@ -836,6 +1318,7 @@ fn check_named_relations(schema: &Schema, diags: &mut Vec<Diagnostic>) {
                 .push(Side {
                     model: model.name.clone(),
                     field: field.name.clone(),
+                    target: field.ty.base.clone(),
                     name,
                     owning,
                     span: field.span,
@@ -869,24 +1352,40 @@ fn check_named_relations(schema: &Schema, diags: &mut Vec<Diagnostic>) {
             }
         }
         let owning_count = sides.iter().filter(|side| side.owning).count();
-        if owning_count <= 1 {
-            continue;
-        }
-        let mut owning_names: HashSet<&str> = HashSet::new();
-        for side in &sides {
-            let Some(name) = side.name.as_deref() else {
+        if owning_count == 0 {
+            for side in &sides {
                 push(
                     diags,
                     "RUS0142",
                     format!(
-                        "relation `{}.{}` is ambiguous: name every @relation between `{left}` and `{right}`",
+                        "relation `{}.{}` has no owning `@relation(fields: ..., references: ...)` between `{left}` and `{right}`",
                         side.model, side.field
                     ),
                     side.span,
                 );
-                continue;
-            };
-            if side.owning && !owning_names.insert(name) {
+            }
+            continue;
+        }
+        if owning_count > 1 {
+            for side in &sides {
+                if side.name.is_none() {
+                    push(
+                        diags,
+                        "RUS0142",
+                        format!(
+                            "relation `{}.{}` is ambiguous: name every @relation between `{left}` and `{right}`",
+                            side.model, side.field
+                        ),
+                        side.span,
+                    );
+                }
+            }
+        }
+        let mut owning_names: HashSet<&str> = HashSet::new();
+        for side in sides.iter().filter(|side| side.owning) {
+            if let Some(name) = side.name.as_deref()
+                && !owning_names.insert(name)
+            {
                 push(
                     diags,
                     "RUS0142",
@@ -897,27 +1396,47 @@ fn check_named_relations(schema: &Schema, diags: &mut Vec<Diagnostic>) {
                 );
             }
         }
-        let names: HashSet<&str> = sides
-            .iter()
-            .filter(|side| side.owning)
-            .filter_map(|side| side.name.as_deref())
-            .collect();
-        for side in &sides {
-            if side.owning {
-                continue;
-            }
-            if let Some(name) = side.name.as_deref()
-                && !names.contains(name)
-            {
+        // Every owning side needs at least one matching inverse field, and
+        // every inverse field needs a matching owning side. This catches both
+        // one-sided relations and mismatched `@relation("Name")` spellings.
+        for side in sides.iter().filter(|side| side.owning) {
+            let matched = sides.iter().any(|other| {
+                !other.owning
+                    && other.name == side.name
+                    && other.model == side.target
+                    && other.target == side.model
+            });
+            if !matched {
                 push(
                     diags,
                     "RUS0142",
                     format!(
-                        "relation `{}.{}` names `{name}` but no owning @relation between `{left}` and `{right}` uses that name",
-                        side.model, side.field
+                        "relation `{}.{}` has no matching opposite field on `{}` between `{left}` and `{right}`",
+                        side.model, side.field, side.target
                     ),
                     side.span,
                 );
+            }
+        }
+        for side in sides.iter().filter(|side| !side.owning) {
+            let matched = sides.iter().any(|other| {
+                other.owning
+                    && other.name == side.name
+                    && side.model == other.target
+                    && side.target == other.model
+            });
+            if !matched {
+                let message = match side.name.as_deref() {
+                    Some(name) => format!(
+                        "relation `{}.{}` names `{name}` but no owning @relation between `{left}` and `{right}` uses that name",
+                        side.model, side.field
+                    ),
+                    None => format!(
+                        "relation `{}.{}` has no matching owning `@relation` between `{left}` and `{right}`",
+                        side.model, side.field
+                    ),
+                };
+                push(diags, "RUS0142", message, side.span);
             }
         }
     }

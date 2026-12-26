@@ -825,104 +825,102 @@ fn render_index(table: &Table, index: &Index) -> String {
 }
 
 pub fn split_sql(sql: &str) -> Vec<String> {
-    let chars: Vec<char> = sql.chars().collect();
+    let bytes = sql.as_bytes();
     let mut statements = Vec::new();
-    let mut current = String::new();
+    let mut current = String::with_capacity(sql.len().min(64 * 1024));
     let mut is_trigger: Option<bool> = None;
-    let mut i = 0;
+    let mut scan_offset = 0usize;
+    let mut trigger_depth = 0usize;
+    let mut i = 0usize;
 
-    while i < chars.len() {
-        let ch = chars[i];
+    while i < bytes.len() {
+        let byte = bytes[i];
 
         // Line comment: a semicolon inside it does not end a statement.
-        if ch == '-' && chars.get(i + 1) == Some(&'-') {
-            while i < chars.len() && chars[i] != '\n' {
-                current.push(chars[i]);
+        if byte == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
+            current.push_str(&sql[start..i]);
             continue;
         }
 
         // Block comment, including PostgreSQL's nested form.
-        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+        if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
             let mut depth = 0usize;
-            while i < chars.len() {
-                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+            while i < bytes.len() {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
                     depth += 1;
-                    current.push('/');
-                    current.push('*');
                     i += 2;
-                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
                     depth = depth.saturating_sub(1);
-                    current.push('*');
-                    current.push('/');
                     i += 2;
                     if depth == 0 {
                         break;
                     }
                 } else {
-                    current.push(chars[i]);
                     i += 1;
                 }
             }
+            current.push_str(&sql[start..i]);
             continue;
         }
 
-        if ch == '\'' || ch == '"' {
-            let single = ch == '\'';
-            let escape_backslash = single
+        if byte == b'\'' || byte == b'"' {
+            let start = i;
+            let escape_backslash = byte == b'\''
                 && i > 0
-                && matches!(chars[i - 1], 'E' | 'e')
-                && (i < 2 || (!chars[i - 2].is_alphanumeric() && chars[i - 2] != '_'));
-            current.push(ch);
+                && matches!(bytes[i - 1], b'E' | b'e')
+                && (i < 2
+                    || !sql[..i - 1]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_'));
             i += 1;
-            while i < chars.len() {
-                let c = chars[i];
-                current.push(c);
+            while i < bytes.len() {
+                let c = bytes[i];
                 i += 1;
-                if escape_backslash && c == '\\' && i < chars.len() {
-                    current.push(chars[i]);
-                    i += 1;
+                if escape_backslash && c == b'\\' && i < bytes.len() {
+                    i += sql[i..].chars().next().map_or(1, char::len_utf8);
                     continue;
                 }
-                if c == ch {
-                    if chars.get(i) == Some(&ch) {
-                        current.push(ch);
+                if c == byte {
+                    if bytes.get(i) == Some(&byte) {
                         i += 1;
                     } else {
                         break;
                     }
                 }
             }
+            current.push_str(&sql[start..i]);
             continue;
         }
 
         // Dollar-quoted string, e.g. $$body$$ or $fn$body$fn$.
-        if ch == '$'
-            && let Some(tag) = dollar_tag(&chars, i)
+        if byte == b'$'
+            && let Some(tag) = dollar_tag(sql, i)
         {
-            for c in &chars[i..i + tag.len()] {
-                current.push(*c);
-            }
+            let start = i;
             i += tag.len();
-            while i < chars.len() {
-                if chars[i] == '$' && chars[i..].starts_with(&tag) {
-                    for c in &chars[i..i + tag.len()] {
-                        current.push(*c);
-                    }
-                    i += tag.len();
-                    break;
-                }
-                current.push(chars[i]);
-                i += 1;
+            if let Some(offset) = sql[i..].find(tag) {
+                i += offset + tag.len();
+            } else {
+                i = sql.len();
             }
+            current.push_str(&sql[start..i]);
             continue;
         }
 
-        if ch == ';' {
+        if byte == b';' {
             let trigger = *is_trigger.get_or_insert_with(|| looks_like_trigger(&current));
-            if trigger && open_trigger_blocks(&current) {
+            if trigger {
+                scan_trigger_depth(&current, scan_offset, &mut trigger_depth);
+            }
+            if trigger && trigger_depth > 0 {
                 current.push(';');
+                scan_offset = current.len();
                 i += 1;
                 continue;
             }
@@ -931,12 +929,18 @@ pub fn split_sql(sql: &str) -> Vec<String> {
             }
             current.clear();
             is_trigger = None;
+            scan_offset = 0;
+            trigger_depth = 0;
             i += 1;
             continue;
         }
 
-        current.push(ch);
+        let start = i;
         i += 1;
+        while i < bytes.len() && !matches!(bytes[i], b'-' | b'/' | b'\'' | b'"' | b'$' | b';') {
+            i += 1;
+        }
+        current.push_str(&sql[start..i]);
     }
 
     if !current.trim().is_empty() {
@@ -945,13 +949,17 @@ pub fn split_sql(sql: &str) -> Vec<String> {
     statements
 }
 
-fn dollar_tag(chars: &[char], start: usize) -> Option<Vec<char>> {
+fn dollar_tag(sql: &str, start: usize) -> Option<&str> {
     let mut end = start + 1;
-    while end < chars.len() && (chars[end].is_alphanumeric() || chars[end] == '_') {
-        end += 1;
+    for (offset, ch) in sql[start + 1..].char_indices() {
+        if ch.is_alphanumeric() || ch == '_' {
+            end = start + 1 + offset + ch.len_utf8();
+        } else {
+            break;
+        }
     }
-    if chars.get(end) == Some(&'$') {
-        Some(chars[start..=end].to_vec())
+    if sql[end..].starts_with('$') {
+        Some(&sql[start..=end])
     } else {
         None
     }
@@ -998,33 +1006,32 @@ fn strip_leading_comments(sql: &str) -> &str {
     }
 }
 
-/// Count `BEGIN`/`CASE` blocks closed by `END`, ignoring strings and comments.
-fn open_trigger_blocks(sql: &str) -> bool {
-    let chars: Vec<char> = sql.chars().collect();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '-' && chars.get(i + 1) == Some(&'-') {
-            while i < chars.len() && chars[i] != '\n' {
+/// Update the `BEGIN`/`CASE` block depth for the trigger text appended since
+/// `start`, ignoring strings and comments.
+fn scan_trigger_depth(sql: &str, mut i: usize, depth: &mut usize) {
+    let bytes = sql.as_bytes();
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
-        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+        if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
             }
-            i = (i + 2).min(chars.len());
+            i = (i + 2).min(bytes.len());
             continue;
         }
-        if ch == '\'' || ch == '"' {
-            let quote = ch;
+        if byte == b'\'' || byte == b'"' {
+            let quote = byte;
             i += 1;
-            while i < chars.len() {
-                if chars[i] == quote {
-                    if chars.get(i + 1) == Some(&quote) {
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
                         i += 2;
                         continue;
                     }
@@ -1035,35 +1042,36 @@ fn open_trigger_blocks(sql: &str) -> bool {
             }
             continue;
         }
-        if ch == '$'
-            && let Some(tag) = dollar_tag(&chars, i)
+        if byte == b'$'
+            && let Some(tag) = dollar_tag(sql, i)
         {
             i += tag.len();
-            while i < chars.len() {
-                if chars[i] == '$' && chars[i..].starts_with(&tag) {
-                    i += tag.len();
-                    break;
-                }
-                i += 1;
+            if let Some(offset) = sql[i..].find(tag) {
+                i += offset + tag.len();
+            } else {
+                i = sql.len();
             }
             continue;
         }
-        if ch.is_alphabetic() || ch == '_' {
+        if byte.is_ascii_alphabetic() || byte == b'_' {
             let start = i;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            let word: String = chars[start..i].iter().collect();
+            let word = &sql[start..i];
             if word.eq_ignore_ascii_case("BEGIN") || word.eq_ignore_ascii_case("CASE") {
-                depth += 1;
+                *depth += 1;
             } else if word.eq_ignore_ascii_case("END") {
-                depth = depth.saturating_sub(1);
+                *depth = depth.saturating_sub(1);
             }
             continue;
         }
-        i += 1;
+        if byte >= 0x80 {
+            i += sql[i..].chars().next().map_or(1, char::len_utf8);
+        } else {
+            i += 1;
+        }
     }
-    depth > 0
 }
 
 pub async fn ensure_history(client: &Client) -> Result<(), String> {
@@ -1333,6 +1341,25 @@ mod tests {
         assert_eq!(parts.len(), 2, "{parts:?}");
         assert!(parts[0].ends_with("END"), "{parts:?}");
         assert_eq!(parts[1], "SELECT 1");
+    }
+
+    #[test]
+    fn split_sql_scans_large_trigger_bodies_in_linear_time() {
+        let mut sql = String::from("CREATE TRIGGER t AFTER INSERT ON x BEGIN ");
+        for _ in 0..20_000 {
+            sql.push_str("UPDATE x SET a = 1; ");
+        }
+        sql.push_str("END; SELECT 1;");
+        let started = std::time::Instant::now();
+        let parts = split_sql(&sql);
+        let elapsed = started.elapsed();
+        assert_eq!(parts.len(), 2, "{}", parts.len());
+        assert!(parts[0].ends_with("END"));
+        assert_eq!(parts[1], "SELECT 1");
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "split_sql took {elapsed:?}"
+        );
     }
 
     #[test]

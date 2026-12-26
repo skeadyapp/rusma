@@ -342,6 +342,9 @@ async fn migrate_reset_drops_tables_with_foreign_keys() {
     )
     .await
     .unwrap();
+    db.execute("CREATE VIEW \"UserView\" AS SELECT \"id\", \"email\" FROM \"User\"")
+        .await
+        .unwrap();
     drop(db);
 
     let output = run(&dir, &["migrate", "reset", "--yes"]);
@@ -350,13 +353,14 @@ async fn migrate_reset_drops_tables_with_foreign_keys() {
     let db = rusma::Client::connect(&db_url).await.expect("reconnect");
     let remaining: (i64,) = db
         .query_raw(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
         )
         .fetch_one()
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(remaining.0, 0);
+    assert_eq!(remaining.0, 0, "reset must drop views as well as tables");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -372,12 +376,23 @@ async fn migrate_reset_recreates_the_public_schema_on_postgres() {
     )
     .unwrap();
     let client = rusma::Client::connect(&url).await.expect("connect");
+    for statement in [
+        "DROP VIEW IF EXISTS \"reset_probe_view\"",
+        "DROP FUNCTION IF EXISTS \"reset_probe_fn\"()",
+        "DROP TABLE IF EXISTS \"reset_probe\"",
+    ] {
+        client.execute(statement).await.unwrap();
+    }
     client
-        .execute("DROP TABLE IF EXISTS \"reset_probe\"")
+        .execute("CREATE TABLE \"reset_probe\" (\"id\" INTEGER PRIMARY KEY)")
         .await
         .unwrap();
     client
-        .execute("CREATE TABLE \"reset_probe\" (\"id\" INTEGER PRIMARY KEY)")
+        .execute("CREATE VIEW \"reset_probe_view\" AS SELECT 1 AS \"value\"")
+        .await
+        .unwrap();
+    client
+        .execute("CREATE FUNCTION \"reset_probe_fn\"() RETURNS integer LANGUAGE sql AS 'SELECT 1'")
         .await
         .unwrap();
 
@@ -386,13 +401,43 @@ async fn migrate_reset_recreates_the_public_schema_on_postgres() {
     let remaining: (i64,) = client
         .query_raw(
             "SELECT COUNT(*) FROM information_schema.tables \
-             WHERE table_schema = 'public'",
+             WHERE table_schema = 'public' AND table_type = 'BASE TABLE'",
         )
         .fetch_one()
         .await
         .unwrap()
         .unwrap();
     assert_eq!(remaining.0, 0);
+    let survived_view: (i64,) = client
+        .query_raw(
+            "SELECT COUNT(*) FROM information_schema.views \
+             WHERE table_schema = 'public' AND table_name = 'reset_probe_view'",
+        )
+        .fetch_one()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(survived_view.0, 1, "reset must not drop unrelated views");
+    let survived_function: (i64,) = client
+        .query_raw(
+            "SELECT COUNT(*) FROM pg_proc p \
+             JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = 'public' AND p.proname = 'reset_probe_fn'",
+        )
+        .fetch_one()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        survived_function.0, 1,
+        "reset must not drop unrelated functions"
+    );
+    for statement in [
+        "DROP VIEW IF EXISTS \"reset_probe_view\"",
+        "DROP FUNCTION IF EXISTS \"reset_probe_fn\"()",
+    ] {
+        client.execute(statement).await.unwrap();
+    }
 
     for statement in [
         "CREATE TABLE \"_rusma_migrations\" (\"id\" TEXT PRIMARY KEY, \"checksum\" TEXT NOT NULL, \"applied_at\" TEXT NOT NULL)",
@@ -660,7 +705,47 @@ fn check_prisma_fails_when_prisma_is_missing() {
         .env("PATH", "")
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("prisma was not found"),
+        "{}",
+        stderr(&output)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn check_prisma_runs_a_cmd_shim_on_path() {
+    let dir = temp_dir("prisma-cmd");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("prisma/schema.prisma"),
+        "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id Int @id\n}\n",
+    )
+    .unwrap();
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let marker = dir.join("prisma-args.txt");
+    fs::write(
+        bin.join("prisma.cmd"),
+        format!(
+            "@echo off\r\necho %* > \"{}\"\r\nexit /b 0\r\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rusma"))
+        .args(["check", "--prisma"])
+        .current_dir(&dir)
+        .env("PATH", &bin)
+        .env("PATHEXT", ".CMD")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let args = fs::read_to_string(&marker).expect("prisma.cmd should run");
+    assert!(args.contains("validate"), "{args}");
+    assert!(args.contains("schema.prisma"), "{args}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -676,5 +761,418 @@ fn invalid_schema_exits_with_schema_code() {
     let output = run(&dir, &["check"]);
     assert_eq!(output.status.code(), Some(3));
     assert!(stderr(&output).contains("unique criterion"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multiple_primary_keys_fail_check_generate_migrate_and_push() {
+    let dir = temp_dir("multiple-pk");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"sqlite:dev.db\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("prisma/schema.prisma"),
+        "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id  Int @id\n  id2 Int @id\n}\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["check"][..],
+        &["generate"][..],
+        &["migrate", "dev", "--name", "bad"][..],
+        &["db", "push"][..],
+    ] {
+        let output = run(&dir, args);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("RUS0144"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    assert!(!dir.join("src/rusma").exists());
+    assert!(!dir.join("prisma/migrations").exists());
+    assert!(!dir.join("dev.db").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_rejects_schemas_generate_rejects() {
+    let dir = temp_dir("check-parity");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    let cases = [
+        (
+            "name collision",
+            "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id        Int @id\n  createdAt String\n  created_at String\n}\n",
+        ),
+        (
+            "view",
+            "datasource db {\n  provider = \"sqlite\"\n}\n\nview ActiveUser {\n  id Int @unique\n}\n",
+        ),
+    ];
+    for (label, schema) in cases {
+        fs::write(dir.join("prisma/schema.prisma"), schema).unwrap();
+        let check = run(&dir, &["check"]);
+        assert_eq!(
+            check.status.code(),
+            Some(3),
+            "{label} check: {}",
+            stderr(&check)
+        );
+        let generate = run(&dir, &["generate"]);
+        assert_eq!(
+            generate.status.code(),
+            Some(3),
+            "{label} generate: {}",
+            stderr(&generate)
+        );
+        assert!(!dir.join("src/rusma").exists(), "{label}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn value_flags_reject_missing_values() {
+    let dir = temp_dir("flags");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"sqlite:dev.db\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("prisma/schema.prisma"),
+        "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id Int @id\n}\n",
+    )
+    .unwrap();
+    let cases: &[&[&str]] = &[
+        &["generate", "--out"],
+        &["generate", "--out", ""],
+        &["generate", "--out", "--schema", "prisma/schema.prisma"],
+        &["generate", "--out="],
+        &["check", "--schema"],
+        &["fmt", "--schema"],
+        &["migrate", "dev", "--name"],
+        &[
+            "migrate",
+            "dev",
+            "--name",
+            "--schema",
+            "prisma/schema.prisma",
+        ],
+        &["db", "push", "--database-url"],
+        &["import", "sql", "input.sql", "--provider"],
+        &["import", "sql", "input.sql", "--provider="],
+    ];
+    for args in cases {
+        let output = run(&dir, args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("requires a value"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_paths_reject_project_root_and_outside_toml_paths() {
+    let dir = temp_dir("root-path");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("rusma.toml"),
+        "[generate]\nout = \"src/rusma\"\n\n[database]\nurl = \"sqlite:dev.db\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("prisma/schema.prisma"),
+        "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id Int @id\n}\n",
+    )
+    .unwrap();
+    for args in [
+        &["generate", "--out", "."][..],
+        &["generate", "--out", "./"][..],
+        &["generate", "--out", "src/.."][..],
+        &["generate", "--out=."][..],
+        &["import", "sql", "input.sql", "--out", "."][..],
+        &["check", "--schema", "."][..],
+        &["fmt", "--schema", "."][..],
+    ] {
+        let output = run(&dir, args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("project root"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    assert!(!dir.join("sql.rs").exists());
+    assert!(!dir.join("mod.rs").exists());
+
+    for toml in [
+        "[generate]\nout = \"\"\n",
+        "[generate]\nout = \".\"\n",
+        "schema = \"src/..\"\n",
+    ] {
+        fs::write(dir.join("rusma.toml"), toml).unwrap();
+        let output = run(&dir, &["generate"]);
+        assert_eq!(output.status.code(), Some(2), "{toml}: {}", stderr(&output));
+        assert!(!dir.join("sql.rs").exists(), "{toml}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn db_pull_missing_sqlite_file_does_not_create_database_or_touch_schema() {
+    let dir = temp_dir("pull-missing");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"sqlite:missing.db\"\n",
+    )
+    .unwrap();
+    let original = "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel Keep {\n  id Int @id\n}\n";
+    fs::write(dir.join("prisma/schema.prisma"), original).unwrap();
+    let output = run(&dir, &["db", "pull"]);
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    assert!(!dir.join("missing.db").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("prisma/schema.prisma")).unwrap(),
+        original
+    );
+    assert!(!dir.join("prisma/schema.prisma.bak").exists());
+
+    let output = run(&dir, &["migrate", "deploy"]);
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    assert!(!dir.join("missing.db").exists());
+    let output = run(&dir, &["migrate", "reset", "--yes"]);
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    assert!(!dir.join("missing.db").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+async fn sqlite_with_table(dir: &Path) {
+    let db_url = format!(
+        "sqlite:{}",
+        dir.join("dev.db").to_string_lossy().replace('\\', "/")
+    );
+    let db = rusma::Client::connect(&db_url).await.expect("connect");
+    db.execute("CREATE TABLE \"Keep\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL)")
+        .await
+        .unwrap();
+    drop(db);
+}
+
+#[tokio::test]
+async fn db_pull_never_overwrites_existing_backups() {
+    let dir = temp_dir("pull-backup");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"sqlite:dev.db\"\n",
+    )
+    .unwrap();
+    sqlite_with_table(&dir).await;
+    let original = "original schema\n";
+    fs::write(dir.join("prisma/schema.prisma"), original).unwrap();
+
+    let output = run(&dir, &["db", "pull"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let backup = dir.join("prisma/schema.prisma.bak");
+    assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+    let first = fs::read_to_string(dir.join("prisma/schema.prisma")).unwrap();
+    assert!(first.contains("model Keep"), "{first}");
+
+    let output = run(&dir, &["db", "pull"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(dir.join("prisma/schema.prisma.bak.1")).unwrap(),
+        first
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn db_pull_aborts_when_the_backup_cannot_be_written() {
+    let dir = temp_dir("pull-backup-fail");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"sqlite:dev.db\"\n",
+    )
+    .unwrap();
+    sqlite_with_table(&dir).await;
+    let original = "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel Keep {\n  id Int @id\n}\n";
+    fs::write(dir.join("prisma/schema.prisma"), original).unwrap();
+    fs::create_dir_all(dir.join("prisma/schema.prisma.bak")).unwrap();
+
+    let output = run(&dir, &["db", "pull"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("cannot back up"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("prisma/schema.prisma")).unwrap(),
+        original
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_sql_rejects_unclosed_tables_and_non_public_schemas() {
+    let dir = temp_dir("import-errors");
+    fs::write(
+        dir.join("input.sql"),
+        "CREATE TABLE \"Broken\" (\"id\" INTEGER PRIMARY KEY",
+    )
+    .unwrap();
+    let output = run(
+        &dir,
+        &[
+            "import",
+            "sql",
+            "input.sql",
+            "--provider",
+            "sqlite",
+            "--out",
+            "out.prisma",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(stderr(&output).contains("closing"), "{}", stderr(&output));
+    assert!(!dir.join("out.prisma").exists());
+
+    fs::write(
+        dir.join("input.sql"),
+        "CREATE TABLE other.\"Tag\" (\"id\" INTEGER PRIMARY KEY);",
+    )
+    .unwrap();
+    let output = run(
+        &dir,
+        &[
+            "import",
+            "sql",
+            "input.sql",
+            "--provider",
+            "postgresql",
+            "--out",
+            "out.prisma",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(stderr(&output).contains("public"), "{}", stderr(&output));
+    assert!(!dir.join("out.prisma").exists());
+
+    // The generated schema is validated before the file is written.
+    fs::write(
+        dir.join("input.sql"),
+        "CREATE TABLE \"Parent\" (\"id\" INTEGER PRIMARY KEY);\n\
+         CREATE TABLE \"Child\" (\"id\" INTEGER PRIMARY KEY, \"parentId\" INTEGER NOT NULL REFERENCES \"Parent\"(\"missing\"));",
+    )
+    .unwrap();
+    let output = run(
+        &dir,
+        &[
+            "import",
+            "sql",
+            "input.sql",
+            "--provider",
+            "sqlite",
+            "--out",
+            "out.prisma",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(!dir.join("out.prisma").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_sql_accepts_public_qualified_postgres_names() {
+    let dir = temp_dir("import-public");
+    fs::write(
+        dir.join("input.sql"),
+        r#"
+        CREATE TABLE public."User" ("id" INTEGER PRIMARY KEY, "email" TEXT NOT NULL UNIQUE);
+        CREATE TABLE public."Post" (
+            "id" INTEGER PRIMARY KEY,
+            "authorId" INTEGER NOT NULL REFERENCES public."User"("id")
+        );
+        CREATE INDEX "Post_authorId_idx" ON public."Post" ("authorId");
+        "#,
+    )
+    .unwrap();
+    let output = run(
+        &dir,
+        &[
+            "import",
+            "sql",
+            "input.sql",
+            "--provider",
+            "postgresql",
+            "--out",
+            "out.prisma",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let schema = fs::read_to_string(dir.join("out.prisma")).unwrap();
+    assert!(schema.contains("model User"), "{schema}");
+    assert!(schema.contains("model Post"), "{schema}");
+    assert!(schema.contains("@@index([authorId]"), "{schema}");
+    let output = run(&dir, &["check", "--schema", "out.prisma"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn generate_cleans_temp_files_and_reports_partially_replaced_files() {
+    let dir = temp_dir("generate-partial");
+    fs::create_dir_all(dir.join("prisma")).unwrap();
+    fs::write(
+        dir.join("prisma/schema.prisma"),
+        "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id Int @id\n}\n",
+    )
+    .unwrap();
+    // A directory where a generated file should go makes the rename fail after
+    // earlier files have already been replaced.
+    fs::create_dir_all(dir.join("src/rusma/inputs.rs")).unwrap();
+
+    let output = run(&dir, &["generate"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let error = stderr(&output);
+    assert!(error.contains("already replaced"), "{error}");
+    assert!(error.contains("sql.rs"), "{error}");
+
+    let leftovers: Vec<String> = fs::read_dir(dir.join("src/rusma"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(dir.join("src/rusma/sql.rs").is_file());
+    assert!(dir.join("src/rusma/models.rs").is_file());
     let _ = fs::remove_dir_all(&dir);
 }

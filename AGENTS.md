@@ -125,6 +125,8 @@ Prisma 7 deprecates `url`, `directUrl`, and `shadowDatabaseUrl` in `datasource`.
 
 - Syntax errors and semantic errors report `file:line:col` and a `RUSxxxx` code.
 - Checks include unknown attributes, undefined types, missing unique criteria, relation column mismatches, duplicate model and field names, duplicate mapped names, ambiguous unnamed relations, SQLite scalar lists, invalid defaults, and unsupported native types. Enum fields are rejected for both providers (`RUS0112`): SQLite has no enums, and PostgreSQL native enum columns are not supported yet. `@db.Date` and `@db.Time` are rejected for PostgreSQL (`RUS0143`).
+- Key and attribute validation adds `RUS0144`-`RUS0154`: multiple primary-key declarations, keys on non-scalar or list fields, optional fields in `@@id`, empty or duplicate key blocks, duplicate unique criteria or constraint names, unknown datasource keys, `@@schema`/`@@fulltext`, and unsupported attribute arguments.
+- `rusma_codegen::check(schema)` runs every codegen check without writing files; `rusma check` calls it so validation, codegen, and formatting stay in parity.
 - Unsupported features fail loudly. Nothing is silently dropped.
 
 ### Formatter
@@ -279,9 +281,11 @@ rusma db pull
 rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 ```
 
-- `generate` validates first and writes all files only after code generation succeeds. Files are staged as `.tmp` and renamed into place.
-- `check` runs syntax, semantics, and formatting. Exit code 3 for schema errors, 1 for formatting.
-- Database commands take `--database-url` or use `DATABASE_URL`.
+- `generate` validates first and writes all files only after code generation succeeds. Files are staged as `.rs.tmp` and renamed into place; on a rename failure, remaining temp files are removed and already-replaced files are reported.
+- `check` runs syntax, semantics, codegen checks, and formatting. Exit code 3 for schema/codegen errors, 1 for formatting. `check --prisma` exits 2 when prisma cannot launch and 3 when `prisma validate` fails.
+- `rusma.toml` paths must stay inside the project; `--schema`/`--out` reject empty values and paths resolving to the project root. Value flags reject a missing value or a following flag with exit 2.
+- `db pull` and `import sql` validate and atomically replace the schema, backing up an existing file to the first free `.bak`, `.bak.1`, ... name; backup failure aborts.
+- Database commands take `--database-url` or use `DATABASE_URL`. SQLite `migrate deploy`, `migrate reset`, and `db pull` require an existing file (exit 4); `migrate status` is read-only.
 - Pool settings come from `[database]` in `rusma.toml`: `max_connections`, `acquire_timeout_secs`, `test_before_acquire`, and for SQLite `sqlite_synchronous` (`full`, `normal`, `off`; `off` can corrupt the database on power loss).
 - PostgreSQL connections use TLS when the server asks for it (default `tls` feature, rustls with bundled roots). `[database] sslmode` and `ssl_root_cert` override the URL; use `verify-full` for remote servers because `require` does not verify the certificate or host name.
 - Destructive commands require `--yes`.
@@ -298,12 +302,14 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - Relation sides are paired by `@relation("Name")`; multiple relations between the same two models must be named, and unnamed ambiguous relations are rejected during validation.
 - PostgreSQL native enum columns and `DATE`/`TIME` columns are rejected by validation (`RUS0112`/`RUS0143`) and `db pull`.
 - PostgreSQL and SQLite both apply migrations transactionally.
+- `migrate reset --yes` on PostgreSQL drops only base tables in `public` (excluding `spatial_ref_sys`) inside a transaction, not the schema; unrelated views and functions survive. On SQLite it drops user views first and then tables with deferred foreign keys.
+- `split_sql` scans bytes and tracks trigger block depth incrementally, keeping large `CREATE TRIGGER` bodies linear.
 - There is no shadow database in v0.1.
 
 ## Import and introspection
 
-- `rusma import sql` parses `CREATE TABLE` and `CREATE INDEX` statements for the PostgreSQL and SQLite subsets, including `::` casts, single-quoted defaults, and index `DESC`/operator-class clauses.
-- `rusma db pull` introspects `sqlite_master` or `information_schema` and writes `schema.prisma`.
+- `rusma import sql` parses `CREATE TABLE` and `CREATE INDEX` statements for the PostgreSQL and SQLite subsets, including `::` casts, single-quoted defaults, and index `DESC`/operator-class clauses. Tokens borrow slices from the SQL where possible. An optional `public.` qualifier is accepted on tables, index targets, and `REFERENCES`; other schemas are rejected. Unclosed `CREATE TABLE` statements are errors.
+- `rusma db pull` introspects `sqlite_master` or `information_schema` read-only and writes `schema.prisma`; a missing SQLite file is an error, not an empty database.
 - Foreign keys become relation fields, including back-relations; nullable foreign keys produce optional relation fields.
 - Tables without a primary or unique key get `@@unique` over all columns so the schema validates.
 - PostgreSQL native enum columns and `DATE`/`TIME` columns are rejected by introspection with an explicit error instead of being silently mapped to text/timestamps.
@@ -339,7 +345,9 @@ rusma import sql PATH [--provider postgresql|sqlite] [--out PATH]
 - Formatter: golden fixture produced by `prisma format` 7.10.1.
 - SQL injection: classic payloads, LIKE wildcards, update/delete scoping, unique inputs, raw query binding.
 - PostgreSQL: the same flows plus scalar arrays and UUID columns, named multi-relations, and large `IN`/`NOT IN` lists, gated by `RUSMA_TEST_PG_URL`.
-- CLI: init, check, generate, migrate, status, db pull, fmt, import, invalid schema exit codes.
+- CLI: init, check, generate, migrate, status, db pull, fmt, import, invalid schema exit codes, missing flag values, root path rejection, non-overwriting backups, atomic writes, partial generate cleanup, SQLite view reset, `public.` import qualifiers, and a Windows `prisma.cmd` shim test.
+- Config: shared `rusma-schema::config` parsing for CLI and macro, including `.env`, `${VAR}`, and safe relative paths.
+- Performance: `split_sql` large-trigger linear scan regression.
 - Schema: parser, formatter idempotence, validation, DDL parsing, DDL rendering and quoting.
 
 Benchmarks live outside the workspace so the core dependency graph stays small:

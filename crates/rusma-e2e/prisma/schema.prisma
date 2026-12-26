@@ -1,0 +1,149 @@
+datasource db {
+  provider = "sqlite"
+}
+
+model User {
+  id        Int      @id @default(autoincrement())
+  email     String   @unique
+  name      String?
+  createdAt DateTime @default(now())
+  posts     Post[]
+}
+
+model Post {
+  id        Int     @id @default(autoincrement())
+  title     String
+  body      String?
+  published Boolean @default(false)
+  author    User    @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  authorId  Int
+
+  @@index([authorId])
+}
+
+model Membership {
+  id      Int    @id @default(autoincrement())
+  userId  Int    @map("user_id")
+  groupId Int    @map("group_id")
+  role    String
+
+  @@unique([userId, groupId])
+  @@map("memberships")
+}
+
+model Weird {
+  id    Int    @id @default(autoincrement()) @map("id\"; DROP TABLE \"User\"; --")
+  value String @map("val\"ue")
+
+  @@map("weird\"table")
+}
+
+model UniqueThing {
+  id    Int     @id @default(autoincrement())
+  code  String  @unique
+  email String? @unique
+  a     Int
+  b     Int
+  c     String
+
+  @@unique([a, b])
+  @@unique([a, b, c])
+}
+
+model Node {
+  id       Int    @id @default(autoincrement())
+  name     String
+  parentId Int?
+  parent   Node?  @relation("Tree", fields: [parentId], references: [id])
+  children Node[] @relation("Tree")
+}
+
+model TenantUser {
+  tenantId String
+  id       Int
+  name     String
+  roles    Role[]
+
+  @@id([tenantId, id])
+}
+
+model Role {
+  id       Int        @id @default(autoincrement())
+  tenantId String
+  userId   Int
+  name     String
+  user     TenantUser @relation(fields: [tenantId, userId], references: [tenantId, id])
+}
+
+model CompositeParent {
+  id       Int              @id @default(autoincrement())
+  a        Int?
+  b        String?
+  children CompositeChild[]
+
+  @@unique([a, b])
+}
+
+model CompositeChild {
+  id     Int              @id @default(autoincrement())
+  pa     Int?
+  pb     String?
+  parent CompositeParent? @relation(fields: [pa, pb], references: [a, b])
+}
+
+model Author {
+  id       Int    @id @default(autoincrement())
+  name     String
+  authored Book[] @relation("Authored")
+  edited   Book[] @relation("Edited")
+}
+
+model Book {
+  id       Int    @id @default(autoincrement())
+  title    String
+  authorId Int
+  editorId Int
+  author   Author @relation("Authored", fields: [authorId], references: [id], onDelete: Cascade)
+  editor   Author @relation("Edited", fields: [editorId], references: [id], onDelete: Cascade)
+}
+
+model Employee {
+  id        Int        @id @default(autoincrement())
+  name      String
+  managerId Int?
+  mentorId  Int?
+  manager   Employee?  @relation("Manages", fields: [managerId], references: [id])
+  reports   Employee[] @relation("Manages")
+  mentor    Employee?  @relation("Mentors", fields: [mentorId], references: [id])
+  mentees   Employee[] @relation("Mentors")
+}
+
+model MacroDoc {
+  id        String   @id @default(uuid()) @db.Uuid
+  title     String
+  name      String
+  createdAt DateTime @default(now())
+
+  @@unique([createdAt, name])
+  @@unique([name, title])
+}
+
+model SingleUnique {
+  id   Int    @id @default(autoincrement())
+  code String
+
+  @@unique([code])
+}
+
+model NamedUnique {
+  id   Int    @id @default(autoincrement())
+  code String
+
+  @@unique(name: "by_code", [code])
+}
+
+model SingleBlockId {
+  id Int
+
+  @@id([id])
+}

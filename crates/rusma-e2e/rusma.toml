@@ -1,1 +1,1 @@
-schema = "../../tests/fixtures/e2e/schema.prisma"
+schema = "prisma/schema.prisma"

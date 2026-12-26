@@ -10,6 +10,10 @@
 - Generated `RUSMA_GENERATED_VERSION` and runtime `RUSMA_VERSION` constants.
 - `RUSMA_SCHEMA` support in the CLI, matching `query!`.
 - PostgreSQL and SQLite regressions for named relations, UUID macro literals, composite unique macro lookups, and oversized `IN`/`NOT IN` lists.
+- Validation diagnostics `RUS0144`-`RUS0154`: multiple primary keys, non-scalar/list key targets, optional `@@id` fields, empty or duplicate key blocks, duplicate unique criteria or constraint names, unknown datasource keys, `@@schema`/`@@fulltext`, and unsupported attribute arguments.
+- `rusma_codegen::check` and `rusma check` now run every codegen check without writing files; shared `rusma-schema::config` parsing aligns the CLI and `query!` macro on `rusma.toml`, `.env`, and path rules.
+- CLI regression tests for missing flag values, project-root path rejection, non-overwriting `.bak`/`.bak.N` backups, atomic writes, partial `generate` cleanup, SQLite view reset, `import sql` schema qualifiers and unclosed tables, and a Windows `prisma.cmd` shim.
+- Large-trigger `split_sql` linear-time regression test.
 
 ### API contract notes
 
@@ -28,8 +32,17 @@
 - Trigger splitting tracks nested `CASE ... END` blocks.
 - `migrate dev` refuses to reuse an existing timestamped migration directory; FNV-1a 16-character migration checksums are upgraded to SHA-256 on deploy.
 - `check --prisma` fails when `prisma` is unavailable; `import sql` rejects unknown providers; `init` reports `.env` write errors.
+- `check --prisma` exits 2 when `prisma` cannot be launched (exit 3 stays for validation failures) and invokes `prisma.cmd`/`prisma.bat` through `cmd.exe` on Windows.
+- `db pull` introspects SQLite read-only and fails when the database file is missing; `migrate deploy` and `migrate reset` also require an existing SQLite file instead of creating an empty database.
+- `db pull`, `import sql`, and `fmt` replace files atomically; schema backups use the first free `.bak`, `.bak.1`, ... name and abort the write when the backup fails.
+- `generate` removes staged `.rs.tmp` files after a rename failure and reports files that were already replaced.
+- `migrate reset --yes` on PostgreSQL drops only base tables in `public` instead of recreating the schema; SQLite reset drops views as well as tables.
+- `import sql` accepts an optional `public.` qualifier on tables, indexes, and foreign-key targets, rejects other schemas explicitly, rejects unclosed `CREATE TABLE` statements, and validates the generated schema before writing.
+- `split_sql` scans bytes and tracks trigger depth incrementally, avoiding quadratic rescanning on large trigger bodies.
+- `query!` rejects invalid `mode` values at expansion time with a `syn::Error` and shares the CLI's config/schema path resolution.
 
 ### Removed / Rejected
 
 - PostgreSQL native enum columns and `@db.Date` / `@db.Time` are rejected explicitly by validation and introspection (`RUS0112`, `RUS0143`). Use `String` and `DateTime`.
 - Enum fields are no longer accepted for PostgreSQL; enum blocks still parse and format.
+- Multiple primary-key declarations, keys on relation/list fields, optional `@@id` fields, duplicate unique criteria/names, unknown datasource keys, `@@schema`/`@@fulltext`, and unsupported attribute arguments are rejected instead of silently generating or migrating them.

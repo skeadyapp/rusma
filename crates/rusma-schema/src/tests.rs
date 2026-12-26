@@ -270,15 +270,25 @@ datasource db {
 model A {
   id Int @id
   createdAt DateTime
-  @@index([createdAt(sort: Desc)], ops: raw("gin_trgm_ops"))
+  @@index([createdAt(sort: Desc)])
 }
 "#;
     let output = crate::format_str(input).unwrap();
     assert!(
-        output.contains("@@index([createdAt(sort: Desc)], ops: raw(\"gin_trgm_ops\"))"),
+        output.contains("@@index([createdAt(sort: Desc)])"),
         "{output}"
     );
     assert_eq!(crate::format_str(&output).unwrap(), output);
+
+    let unsupported = input.replace(
+        "@@index([createdAt(sort: Desc)])",
+        "@@index([createdAt], ops: raw(\"gin_trgm_ops\"))",
+    );
+    let diagnostics = parse_and_validate(&unsupported).unwrap_err();
+    assert!(
+        diagnostics.iter().any(|d| d.code == "RUS0154"),
+        "{diagnostics:?}"
+    );
 }
 
 #[test]

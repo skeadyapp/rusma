@@ -388,6 +388,273 @@ model A {
 "#,
             "RUS0141",
         ),
+        (
+            "two field primary keys",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id  Int @id
+  id2 Int @id
+}
+"#,
+            "RUS0144",
+        ),
+        (
+            "field and block primary key",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id  Int @id
+  id2 Int
+
+  @@id([id2])
+}
+"#,
+            "RUS0144",
+        ),
+        (
+            "two block primary keys",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id  Int
+  id2 Int
+
+  @@id([id])
+  @@id([id2])
+}
+"#,
+            "RUS0144",
+        ),
+        (
+            "unique on relation field",
+            r#"
+datasource db { provider = "postgresql" }
+model User {
+  id    Int    @id
+  post  Post   @unique
+  postId Int
+}
+model Post {
+  id       Int  @id
+  user     User @relation(fields: [postId], references: [id])
+  userId   Int
+}
+"#,
+            "RUS0145",
+        ),
+        (
+            "unique on scalar list",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id   Int      @id
+  tags String[] @unique
+}
+"#,
+            "RUS0146",
+        ),
+        (
+            "block unique on list",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id   Int      @id
+  tags String[]
+
+  @@unique([tags])
+}
+"#,
+            "RUS0146",
+        ),
+        (
+            "block id includes optional field",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id   Int @id
+  code Int?
+
+  @@id([id, code])
+}
+"#,
+            "RUS0147",
+        ),
+        (
+            "empty unique block",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id Int @id
+
+  @@unique([])
+}
+"#,
+            "RUS0148",
+        ),
+        (
+            "duplicate field in unique block",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id   Int    @id
+  code String
+
+  @@unique([code, code])
+}
+"#,
+            "RUS0149",
+        ),
+        (
+            "field and block unique overlap",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id    Int    @id
+  email String @unique
+
+  @@unique([email])
+}
+"#,
+            "RUS0150",
+        ),
+        (
+            "duplicate unique constraint name",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id  Int    @id
+  a   String
+  b   String
+
+  @@unique([a], name: "same")
+  @@unique([b], name: "same")
+}
+"#,
+            "RUS0151",
+        ),
+        (
+            "unknown datasource key",
+            r#"
+datasource db {
+  provider = "postgresql"
+  schema   = "public"
+}
+model A {
+  id Int @id
+}
+"#,
+            "RUS0152",
+        ),
+        (
+            "model schema attribute",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id Int @id
+
+  @@schema("public")
+}
+"#,
+            "RUS0153",
+        ),
+        (
+            "fulltext attribute",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id   Int    @id
+  body String
+
+  @@fulltext([body])
+}
+"#,
+            "RUS0153",
+        ),
+        (
+            "hash index type",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id   Int    @id
+  name String
+
+  @@index([name], type: Hash)
+}
+"#,
+            "RUS0154",
+        ),
+        (
+            "raw index operator class",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id   Int    @id
+  name String
+
+  @@index([name(ops: raw("text_ops"))])
+}
+"#,
+            "RUS0154",
+        ),
+        (
+            "numeric map name",
+            r#"
+datasource db { provider = "postgresql" }
+model A {
+  id Int @id
+
+  @@map(123)
+}
+"#,
+            "RUS0108",
+        ),
+        (
+            "unknown relation argument",
+            r#"
+datasource db { provider = "postgresql" }
+model User {
+  id   Int    @id
+  post Post[]
+}
+model Post {
+  id       Int  @id
+  authorId Int
+  author   User @relation(fields: [authorId], references: [id], bogus: 1)
+}
+"#,
+            "RUS0154",
+        ),
+        (
+            "one-sided list relation",
+            r#"
+datasource db { provider = "postgresql" }
+model User {
+  id    Int    @id
+  posts Post[]
+}
+model Post {
+  id Int @id
+}
+"#,
+            "RUS0142",
+        ),
+        (
+            "mismatched relation names",
+            r#"
+datasource db { provider = "postgresql" }
+model User {
+  id   Int    @id
+  post Post[] @relation("Left")
+}
+model Post {
+  id       Int  @id
+  authorId Int
+  author   User @relation("Right", fields: [authorId], references: [id])
+}
+"#,
+            "RUS0142",
+        ),
     ];
 
     for (label, input, expected) in cases {

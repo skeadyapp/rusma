@@ -18,6 +18,15 @@ use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::{Expr, Lit, Token};
 
+/// Expand a Prisma-shaped query against the project schema.
+///
+/// Unknown `mode` values are rejected at expansion time:
+///
+/// ```compile_fail
+/// let _ = rusma_macros::query!(db.user.find_many {
+///     where: { email: { contains: "a", mode: bogus } },
+/// });
+/// ```
 #[proc_macro]
 pub fn query(input: TokenStream) -> TokenStream {
     match expand(input.into()) {
@@ -27,9 +36,17 @@ pub fn query(input: TokenStream) -> TokenStream {
 }
 
 fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
+    let (schema, schema_path) = load_schema()?;
+    expand_with_schema(input, &schema, &schema_path)
+}
+
+fn expand_with_schema(
+    input: TokenStream2,
+    schema: &Schema,
+    schema_path: &std::path::Path,
+) -> syn::Result<TokenStream2> {
     let (prefix, body) = split_body(input)?;
     let (client, model_ident, op_ident) = split_prefix(prefix)?;
-    let (schema, schema_path) = load_schema()?;
     let type_name = pascal_case(&model_ident.to_string());
     let model = schema.model(&type_name).ok_or_else(|| {
         syn::Error::new(
@@ -38,7 +55,7 @@ fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
         )
     })?;
     let body: Body = syn::parse2(body)?;
-    let expanded = expand_operation(&schema, model, &client, &model_ident, &op_ident, &body)?;
+    let expanded = expand_operation(schema, model, &client, &model_ident, &op_ident, &body)?;
     // Make Cargo re-run this macro when the schema file changes.
     let schema_path = syn::LitStr::new(&schema_path.to_string_lossy(), Span::call_site());
     Ok(quote!({
@@ -107,15 +124,26 @@ fn load_schema() -> syn::Result<(Arc<Schema>, PathBuf)> {
     let manifest = std::env::var("CARGO_MANIFEST_DIR")
         .map_err(|_| syn::Error::new(Span::call_site(), "CARGO_MANIFEST_DIR is not set"))?;
     let root = PathBuf::from(manifest);
-    let mut path = root.join("prisma/schema.prisma");
-    if let Ok(text) = fs::read_to_string(root.join("rusma.toml"))
-        && let Some(configured) = toml_schema_path(&root, &text)
-    {
-        path = configured;
-    }
-    if let Ok(value) = std::env::var("RUSMA_SCHEMA") {
-        path = root.join(value);
-    }
+    let toml_text = fs::read_to_string(root.join("rusma.toml")).ok();
+    let env_schema = std::env::var("RUSMA_SCHEMA").ok();
+    let dotenv = fs::read_to_string(root.join(".env"))
+        .map(|text| rusma_schema::config::parse_dotenv(&text))
+        .unwrap_or_default();
+    let lookup = |name: &str| {
+        std::env::var(name).ok().or_else(|| {
+            dotenv
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        })
+    };
+    let path = rusma_schema::config::resolve_schema_path(
+        &root,
+        toml_text.as_deref(),
+        env_schema.as_deref(),
+        &lookup,
+    )
+    .map_err(|error| syn::Error::new(Span::call_site(), error))?;
     // Nanoseconds plus size catches edits within the same second.
     let (stamp, size) = fs::metadata(&path)
         .ok()
@@ -148,29 +176,6 @@ fn load_schema() -> syn::Result<(Arc<Schema>, PathBuf)> {
         cache.insert(key, schema.clone());
     }
     Ok((schema, path))
-}
-
-fn toml_schema_path(root: &std::path::Path, text: &str) -> Option<PathBuf> {
-    let mut section = String::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_string();
-            continue;
-        }
-        if !section.is_empty() {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=')
-            && key.trim() == "schema"
-        {
-            return Some(root.join(value.trim().trim_matches('"')));
-        }
-    }
-    None
 }
 
 #[derive(Clone)]
@@ -892,7 +897,15 @@ fn filter_expr(
                             {
                                 quote!(rusma::QueryMode::Insensitive)
                             }
-                            _ => quote!(rusma::QueryMode::Default),
+                            Value::Ident(ident) if normalize(&ident.to_string()) == "default" => {
+                                quote!(rusma::QueryMode::Default)
+                            }
+                            _ => {
+                                return Err(syn::Error::new(
+                                    Span::call_site(),
+                                    "`mode` expects `default` or `insensitive`",
+                                ));
+                            }
                         };
                         fields.push(quote!(mode: Some(#ident)));
                     }
@@ -1655,19 +1668,87 @@ mod tests {
     }
 
     #[test]
-    fn schema_path_ignores_section_keys() {
+    fn schema_path_resolves_like_the_cli() {
         let root = std::path::Path::new("/project");
+        let lookup = |name: &str| (name == "DIR").then(|| "prisma".to_string());
         assert_eq!(
-            toml_schema_path(
+            rusma_schema::config::resolve_schema_path(
                 root,
-                "schema = \"prisma/a.prisma\"\n[generate]\nschema = \"b.prisma\"\n"
-            ),
-            Some(root.join("prisma/a.prisma"))
+                Some("schema = \"prisma/a.prisma\" # note\n[generate]\nschema = \"b.prisma\"\n"),
+                None,
+                &lookup,
+            )
+            .unwrap(),
+            root.join("prisma/a.prisma")
         );
         assert_eq!(
-            toml_schema_path(root, "[generate]\nschema = \"b.prisma\"\n"),
-            None
+            rusma_schema::config::resolve_schema_path(
+                root,
+                Some("schema = \"${DIR}/a.prisma\"\n"),
+                None,
+                &lookup,
+            )
+            .unwrap(),
+            root.join("prisma/a.prisma")
         );
+        assert_eq!(
+            rusma_schema::config::resolve_schema_path(
+                root,
+                Some("[generate]\nschema = \"b.prisma\"\n"),
+                None,
+                &lookup,
+            )
+            .unwrap(),
+            root.join("prisma/schema.prisma")
+        );
+        assert!(
+            rusma_schema::config::resolve_schema_path(
+                root,
+                Some("schema = \"../escape.prisma\"\n"),
+                None,
+                &lookup,
+            )
+            .is_err()
+        );
+        assert!(
+            rusma_schema::config::resolve_schema_path(root, Some("schema\n"), None, &lookup,)
+                .is_err()
+        );
+        assert_eq!(
+            rusma_schema::config::resolve_schema_path(root, None, Some(""), &lookup,).unwrap(),
+            root.join("prisma/schema.prisma")
+        );
+        assert_eq!(
+            rusma_schema::config::resolve_schema_path(root, None, Some("other.prisma"), &lookup,)
+                .unwrap(),
+            root.join("other.prisma")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_query_mode_at_expansion() {
+        let schema = Arc::new(
+            rusma_schema::parse(
+                "datasource db { provider = \"sqlite\" }\nmodel User {\n  id Int @id\n  email String\n}\n",
+            )
+            .expect("parse"),
+        );
+        let path = std::path::Path::new("schema.prisma");
+        for bad in [
+            "db.user.find_many { where: { email: { contains: \"a\", mode: bogus } } }",
+            "db.user.find_many { where: { email: { contains: \"a\", mode: \"insensitive\" } } }",
+        ] {
+            let input: TokenStream2 = bad.parse().unwrap();
+            let error = expand_with_schema(input, &schema, path).unwrap_err();
+            assert!(error.to_string().contains("mode"), "{bad}: {error}");
+        }
+        for good in [
+            "db.user.find_many { where: { email: { contains: \"a\", mode: insensitive } } }",
+            "db.user.find_many { where: { email: { contains: \"a\", mode: default } } }",
+        ] {
+            let input: TokenStream2 = good.parse().unwrap();
+            assert!(expand_with_schema(input, &schema, path).is_ok(), "{good}");
+        }
     }
 
     #[test]

@@ -3,11 +3,52 @@ mod migrate;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use config::Config;
-use rusma_schema::{Provider, Schema};
+use rusma_schema::Provider;
+use rusma_schema::Schema;
+
+/// Read a value flag, returning `Err` (handled as exit code 2) when the flag
+/// is missing its value or the next argument is another flag.
+fn value_arg(args: &[String], name: &str) -> Result<Option<String>, String> {
+    let prefix = format!("{name}=");
+    let mut position = 0;
+    while position < args.len() {
+        let arg = &args[position];
+        if arg == name {
+            let Some(value) = args.get(position + 1) else {
+                return Err(format!("`{name}` requires a value"));
+            };
+            if value.is_empty() || value.starts_with('-') {
+                return Err(format!("`{name}` requires a value"));
+            }
+            return Ok(Some(value.clone()));
+        }
+        if let Some(value) = arg.strip_prefix(&prefix) {
+            if value.is_empty() || value.starts_with('-') {
+                return Err(format!("`{name}` requires a value"));
+            }
+            return Ok(Some(value.to_string()));
+        }
+        position += 1;
+    }
+    Ok(None)
+}
+
+macro_rules! arg_value {
+    ($args:expr, $name:expr) => {
+        match value_arg($args, $name) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("{error}");
+                return 2;
+            }
+        }
+    };
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -73,7 +114,7 @@ fn print_help() {
 }
 
 fn cmd_init(args: &[String]) -> i32 {
-    let provider = value_arg(args, "--provider").unwrap_or_else(|| "sqlite".to_string());
+    let provider = arg_value!(args, "--provider").unwrap_or_else(|| "sqlite".to_string());
     let provider = match provider.as_str() {
         "postgresql" | "postgres" => "postgresql",
         "sqlite" => "sqlite",
@@ -140,14 +181,26 @@ fn cmd_generate(args: &[String]) -> i32 {
         Ok(config) => config,
         Err(code) => return code,
     };
-    let schema_path = config.schema_path(value_arg(args, "--schema").as_deref());
+    let schema_override = arg_value!(args, "--schema");
+    let schema_path = match config.schema_path(schema_override.as_deref()) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
     let schema = match load_schema(&schema_path) {
         Ok(schema) => schema,
         Err(code) => return code,
     };
-    let out = value_arg(args, "--out")
-        .map(|value| config.root.join(value))
-        .unwrap_or_else(|| config.out.clone());
+    let out_override = arg_value!(args, "--out");
+    let out = match config.out_path(out_override.as_deref()) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
     let options = rusma_codegen::Options::new();
     let files = match rusma_codegen::generate(&schema, &options) {
         Ok(files) => files,
@@ -168,14 +221,30 @@ fn cmd_generate(args: &[String]) -> i32 {
             for (temp, _) in &staged {
                 let _ = fs::remove_file(temp);
             }
+            let _ = fs::remove_file(&temp);
             eprintln!("cannot write {}: {error}", temp.display());
             return 2;
         }
         staged.push((temp, path));
     }
-    for (temp, path) in staged {
-        if let Err(error) = fs::rename(&temp, &path) {
-            eprintln!("cannot replace {}: {error}", path.display());
+    for (index, (temp, path)) in staged.iter().enumerate() {
+        if let Err(error) = fs::rename(temp, path) {
+            let replaced: Vec<String> = staged[..index]
+                .iter()
+                .map(|(_, replaced)| replaced.display().to_string())
+                .collect();
+            for (remaining, _) in &staged[index..] {
+                let _ = fs::remove_file(remaining);
+            }
+            if replaced.is_empty() {
+                eprintln!("cannot replace {}: {error}", path.display());
+            } else {
+                eprintln!(
+                    "cannot replace {}: {error}; already replaced: {}",
+                    path.display(),
+                    replaced.join(", ")
+                );
+            }
             return 2;
         }
         println!("wrote {}", path.display());
@@ -188,7 +257,14 @@ fn cmd_fmt(args: &[String]) -> i32 {
         Ok(config) => config,
         Err(code) => return code,
     };
-    let path = config.schema_path(value_arg(args, "--schema").as_deref());
+    let schema_override = arg_value!(args, "--schema");
+    let path = match config.schema_path(schema_override.as_deref()) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
     let check = has_flag(args, "--check");
     let files = if path.is_dir() {
         let mut files = Vec::new();
@@ -232,7 +308,7 @@ fn cmd_fmt(args: &[String]) -> i32 {
         } else if check {
             eprintln!("{} needs formatting", file.display());
             needs_formatting = true;
-        } else if let Err(error) = fs::write(&file, formatted) {
+        } else if let Err(error) = write_file_atomic(&file, formatted.as_bytes()) {
             eprintln!("cannot write {}: {error}", file.display());
             return 2;
         } else {
@@ -247,7 +323,14 @@ fn cmd_check(args: &[String]) -> i32 {
         Ok(config) => config,
         Err(code) => return code,
     };
-    let path = config.schema_path(value_arg(args, "--schema").as_deref());
+    let schema_override = arg_value!(args, "--schema");
+    let path = match config.schema_path(schema_override.as_deref()) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
     let source = match fs::read_to_string(&path) {
         Ok(source) => source,
         Err(error) => {
@@ -271,31 +354,88 @@ fn cmd_check(args: &[String]) -> i32 {
             return 3;
         }
     };
+    if let Err(error) = rusma_codegen::check(&schema) {
+        eprintln!("{}: {error}", path.display());
+        return 3;
+    }
     let formatted = rusma_schema::format(&schema);
     if formatted != source {
         eprintln!("{} is not formatted; run `rusma fmt`", path.display());
         return 1;
     }
     if has_flag(args, "--prisma") {
-        match Command::new("prisma")
-            .arg("validate")
-            .arg("--schema")
-            .arg(&path)
-            .status()
-        {
-            Ok(status) if status.success() => {}
-            Ok(status) => {
+        match run_prisma_validate(&path) {
+            Ok(()) => {}
+            Err(PrismaError::Failed(status)) => {
                 eprintln!("prisma validate failed with {status}");
                 return 3;
             }
-            Err(error) => {
+            Err(PrismaError::Unavailable(error)) => {
                 eprintln!("could not run prisma: {error}");
-                return 3;
+                return 2;
             }
         }
     }
     println!("{} is valid and formatted", path.display());
     0
+}
+
+enum PrismaError {
+    Unavailable(String),
+    Failed(std::process::ExitStatus),
+}
+
+fn run_prisma_validate(path: &Path) -> Result<(), PrismaError> {
+    let mut command = match prisma_command() {
+        Ok(command) => command,
+        Err(error) => return Err(PrismaError::Unavailable(error)),
+    };
+    let status = command
+        .arg("validate")
+        .arg("--schema")
+        .arg(path)
+        .status()
+        .map_err(|error| PrismaError::Unavailable(error.to_string()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(PrismaError::Failed(status))
+    }
+}
+
+#[cfg(windows)]
+fn prisma_command() -> Result<Command, String> {
+    // npm installs `prisma.cmd` on Windows, which CreateProcess cannot run
+    // directly. Find it on PATH and let cmd.exe execute the batch shim.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let extensions = std::env::var("PATHEXT")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+    for directory in std::env::split_paths(&path) {
+        for extension in extensions.split(';').filter(|ext| !ext.is_empty()) {
+            let candidate = directory.join(format!("prisma{extension}"));
+            if candidate.is_file() {
+                let is_batch = extension.eq_ignore_ascii_case(".cmd")
+                    || extension.eq_ignore_ascii_case(".bat")
+                    || candidate.extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+                    });
+                if is_batch {
+                    let mut command = Command::new("cmd");
+                    command.arg("/C").arg(&candidate);
+                    return Ok(command);
+                }
+                return Ok(Command::new(candidate));
+            }
+        }
+    }
+    Err("prisma was not found on PATH".to_string())
+}
+
+#[cfg(not(windows))]
+fn prisma_command() -> Result<Command, String> {
+    Ok(Command::new("prisma"))
 }
 
 fn cmd_migrate(args: &[String]) -> i32 {
@@ -308,8 +448,16 @@ fn cmd_migrate(args: &[String]) -> i32 {
         Ok(config) => config,
         Err(code) => return code,
     };
-    let schema_path = config.schema_path(value_arg(rest, "--schema").as_deref());
-    let url = value_arg(rest, "--database-url").or_else(|| config.url.clone());
+    let schema_override = arg_value!(rest, "--schema");
+    let schema_path = match config.schema_path(schema_override.as_deref()) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
+    let url_override = arg_value!(rest, "--database-url");
+    let url = url_override.or_else(|| config.url.clone());
     let Some(url) = url else {
         eprintln!("DATABASE_URL is not set");
         return 2;
@@ -336,6 +484,7 @@ fn cmd_migrate(args: &[String]) -> i32 {
 }
 
 async fn migrate_dev(config: &Config, schema_path: &Path, url: &str, args: &[String]) -> i32 {
+    let name = arg_value!(args, "--name").unwrap_or_else(|| "migration".to_string());
     let schema = match load_schema(schema_path) {
         Ok(schema) => schema,
         Err(code) => return code,
@@ -372,7 +521,6 @@ async fn migrate_dev(config: &Config, schema_path: &Path, url: &str, args: &[Str
         return 0;
     }
     let statements = diff.statements;
-    let name = value_arg(args, "--name").unwrap_or_else(|| "migration".to_string());
     let (id, sql) = match migrate::write_migration(&config.root, &name, &statements) {
         Ok(migration) => migration,
         Err(error) => {
@@ -394,6 +542,10 @@ async fn migrate_dev(config: &Config, schema_path: &Path, url: &str, args: &[Str
 }
 
 async fn migrate_deploy(config: &Config, url: &str) -> i32 {
+    if let Err(error) = require_sqlite_file(url) {
+        eprintln!("cannot connect: {error}");
+        return 4;
+    }
     let client = match rusma::Client::connect_with(url, config.client_options()).await {
         Ok(client) => client,
         Err(error) => {
@@ -462,6 +614,18 @@ fn looks_like_sqlite_url(url: &str) -> bool {
         return false;
     }
     url.ends_with(".db") || url.ends_with(".sqlite") || url.ends_with(".sqlite3")
+}
+
+fn require_sqlite_file(url: &str) -> Result<(), String> {
+    if let Some(path) = sqlite_file_path(url)
+        && !path.exists()
+    {
+        return Err(format!(
+            "SQLite database file {} does not exist",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn sqlite_file_path(url: &str) -> Option<PathBuf> {
@@ -535,6 +699,10 @@ async fn migrate_reset(config: &Config, url: &str, args: &[String]) -> i32 {
         eprintln!("refusing to drop tables without --yes");
         return 2;
     }
+    if let Err(error) = require_sqlite_file(url) {
+        eprintln!("cannot connect: {error}");
+        return 4;
+    }
     let client = match rusma::Client::connect_with(url, config.client_options()).await {
         Ok(client) => client,
         Err(error) => {
@@ -568,19 +736,31 @@ async fn reset_sqlite(client: &rusma::Client) -> Result<(), String> {
         .execute("PRAGMA defer_foreign_keys = ON")
         .await
         .map_err(|error| error.to_string())?;
-    let tables: Vec<(String,)> = transaction
-        .query_raw("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+    let objects: Vec<(String, String)> = transaction
+        .query_raw(
+            "SELECT type, name FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+        )
         .fetch_all()
         .await
         .map_err(|error| error.to_string())?;
-    for (name,) in tables {
+    for (_, name) in objects.iter().filter(|(kind, _)| kind == "view") {
+        transaction
+            .execute(&format!(
+                "DROP VIEW IF EXISTS \"{}\"",
+                name.replace('"', "\"\"")
+            ))
+            .await
+            .map_err(|error| format!("cannot drop view {name}: {error}"))?;
+    }
+    for (_, name) in objects.iter().filter(|(kind, _)| kind == "table") {
         transaction
             .execute(&format!(
                 "DROP TABLE IF EXISTS \"{}\"",
                 name.replace('"', "\"\"")
             ))
             .await
-            .map_err(|error| format!("cannot drop {name}: {error}"))?;
+            .map_err(|error| format!("cannot drop table {name}: {error}"))?;
     }
     transaction
         .commit()
@@ -589,16 +769,27 @@ async fn reset_sqlite(client: &rusma::Client) -> Result<(), String> {
 }
 
 async fn reset_postgres(client: &rusma::Client) -> Result<(), String> {
-    // sqlx prepares statements, so the two commands must be sent separately.
+    // Drop only base tables in `public` (including the migration history)
+    // instead of recreating the schema, which would destroy views, functions,
+    // extensions, ownership, and grants that are not Rusma's.
     let transaction = client.begin().await.map_err(|error| error.to_string())?;
-    transaction
-        .execute("DROP SCHEMA public CASCADE")
+    let tables: Vec<(String,)> = transaction
+        .query_raw(
+            "SELECT tablename FROM pg_tables \
+             WHERE schemaname = 'public' AND tablename <> 'spatial_ref_sys'",
+        )
+        .fetch_all()
         .await
         .map_err(|error| error.to_string())?;
-    transaction
-        .execute("CREATE SCHEMA public")
-        .await
-        .map_err(|error| error.to_string())?;
+    for (name,) in tables {
+        transaction
+            .execute(&format!(
+                "DROP TABLE IF EXISTS \"public\".\"{}\" CASCADE",
+                name.replace('"', "\"\"")
+            ))
+            .await
+            .map_err(|error| format!("cannot drop table {name}: {error}"))?;
+    }
     transaction
         .commit()
         .await
@@ -615,8 +806,16 @@ fn cmd_db(args: &[String]) -> i32 {
         Ok(config) => config,
         Err(code) => return code,
     };
-    let schema_path = config.schema_path(value_arg(rest, "--schema").as_deref());
-    let url = value_arg(rest, "--database-url").or_else(|| config.url.clone());
+    let schema_override = arg_value!(rest, "--schema");
+    let schema_path = match config.schema_path(schema_override.as_deref()) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
+    let url_override = arg_value!(rest, "--database-url");
+    let url = url_override.or_else(|| config.url.clone());
     let Some(url) = url else {
         eprintln!("DATABASE_URL is not set");
         return 2;
@@ -692,7 +891,12 @@ async fn db_push(config: &Config, schema_path: &Path, url: &str) -> i32 {
 }
 
 async fn db_pull(config: &Config, schema_path: &Path, url: &str) -> i32 {
-    let client = match rusma::Client::connect_with(url, config.client_options()).await {
+    if let Err(error) = require_sqlite_file(url) {
+        eprintln!("cannot connect: {error}");
+        return 4;
+    }
+    let options = config.client_options().with_sqlite_read_only(true);
+    let client = match rusma::Client::connect_with(url, options).await {
         Ok(client) => client,
         Err(error) => {
             eprintln!("cannot connect: {error}");
@@ -728,6 +932,28 @@ fn cmd_import(args: &[String]) -> i32 {
         eprintln!("usage: rusma import sql <file>");
         return 2;
     };
+    let provider = arg_value!(args, "--provider").unwrap_or_else(|| "sqlite".to_string());
+    let provider = match provider.as_str() {
+        "postgresql" | "postgres" => "postgresql",
+        "sqlite" => "sqlite",
+        other => {
+            eprintln!("unsupported provider `{other}`");
+            return 2;
+        }
+    };
+    let out_override = arg_value!(args, "--out");
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
+    let out = match config.out_path(out_override.as_deref()) {
+        Ok(path) if out_override.is_some() => path,
+        Ok(_) => config.schema.clone(),
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
     let source = match fs::read_to_string(file) {
         Ok(source) => source,
         Err(error) => {
@@ -742,47 +968,118 @@ fn cmd_import(args: &[String]) -> i32 {
             return 3;
         }
     };
-    let provider = value_arg(args, "--provider").unwrap_or_else(|| "sqlite".to_string());
-    let provider = match provider.as_str() {
-        "postgresql" | "postgres" => "postgresql",
-        "sqlite" => "sqlite",
-        other => {
-            eprintln!("unsupported provider `{other}`");
-            return 2;
-        }
-    };
     let generated = rusma_schema::import::to_prisma_schema(&tables, provider);
-    let config = match load_config() {
-        Ok(config) => config,
-        Err(code) => return code,
-    };
-    let out = value_arg(args, "--out")
-        .map(|value| config.root.join(value))
-        .unwrap_or_else(|| config.schema.clone());
     write_schema(&out, &generated)
 }
 
 fn write_schema(path: &Path, generated: &str) -> i32 {
-    let formatted = rusma_schema::parse(generated)
-        .map(|schema| rusma_schema::format(&schema))
-        .unwrap_or_else(|_| generated.to_string());
+    let schema = match rusma_schema::parse_and_validate(generated) {
+        Ok(schema) => schema,
+        Err(errors) => {
+            for error in errors {
+                eprintln!(
+                    "{}:{}:{}: {} [{}]",
+                    path.display(),
+                    error.line,
+                    error.col,
+                    error.message,
+                    error.code
+                );
+            }
+            return 3;
+        }
+    };
+    let formatted = rusma_schema::format(&schema);
     if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
         && let Err(error) = fs::create_dir_all(parent)
     {
         eprintln!("cannot create {}: {error}", parent.display());
         return 2;
     }
     if path.exists() {
-        let backup = path.with_extension("prisma.bak");
-        let _ = fs::copy(path, &backup);
-        println!("backup written to {}", backup.display());
+        match write_backup(path) {
+            Ok(backup) => println!("backup written to {}", backup.display()),
+            Err(error) => {
+                eprintln!("cannot back up {}: {error}", path.display());
+                return 2;
+            }
+        }
     }
-    if let Err(error) = fs::write(path, formatted) {
+    if let Err(error) = write_file_atomic(path, formatted.as_bytes()) {
         eprintln!("cannot write {}: {error}", path.display());
         return 2;
     }
     println!("wrote {}", path.display());
     0
+}
+
+fn write_backup(path: &Path) -> Result<PathBuf, String> {
+    let data = fs::read(path).map_err(|error| error.to_string())?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "schema path has no file name".to_string())?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for index in 0..1000 {
+        let name = if index == 0 {
+            format!("{file_name}.bak")
+        } else {
+            format!("{file_name}.bak.{index}")
+        };
+        let candidate = parent.join(name);
+        if candidate.exists() {
+            if candidate.is_dir() {
+                return Err(format!("{} is a directory", candidate.display()));
+            }
+            continue;
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(&data) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(error.to_string());
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if candidate.is_dir() {
+                    return Err(format!("{} is a directory", candidate.display()));
+                }
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("too many backup files already exist".to_string())
+}
+
+fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "path has no file name".to_string())?;
+    let temp = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    if let Err(error) = fs::write(&temp, content) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.to_string());
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 fn load_schema(path: &Path) -> Result<Schema, i32> {
@@ -832,20 +1129,37 @@ fn collect_prisma(directory: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn value_arg(args: &[String], name: &str) -> Option<String> {
-    let mut position = 0;
-    while position < args.len() {
-        if args[position] == name && position + 1 < args.len() {
-            return Some(args[position + 1].clone());
-        }
-        if let Some(value) = args[position].strip_prefix(&format!("{name}=")) {
-            return Some(value.to_string());
-        }
-        position += 1;
-    }
-    None
-}
-
 fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|arg| arg == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_file_atomic_removes_the_temp_file_when_rename_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusma-atomic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        // Renaming a file over a directory fails on every supported platform.
+        let target = dir.join("target");
+        fs::create_dir_all(&target).unwrap();
+
+        assert!(write_file_atomic(&target, b"content").is_err());
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

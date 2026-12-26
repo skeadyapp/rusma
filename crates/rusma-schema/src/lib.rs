@@ -6,6 +6,7 @@
 //! application code depends only on the `rusma` runtime crate.
 
 pub mod ast;
+pub mod config;
 pub mod ddl;
 pub mod diagnostic;
 mod formatter;
