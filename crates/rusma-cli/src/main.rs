@@ -395,9 +395,13 @@ fn run_prisma_validate(path: &Path) -> Result<(), PrismaError> {
         Ok(command) => command,
         Err(error) => return Err(PrismaError::Unavailable(error)),
     };
-    let status = command
-        .status()
-        .map_err(|error| PrismaError::Unavailable(error.to_string()))?;
+    let status = command.status().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            PrismaError::Unavailable("prisma was not found on PATH".to_string())
+        } else {
+            PrismaError::Unavailable(error.to_string())
+        }
+    })?;
     if status.success() {
         Ok(())
     } else {

@@ -53,6 +53,25 @@ jobs:
       - run: cargo check -p rusma --no-default-features --features tls
       - run: cargo check -p rusma --no-default-features --features macros
 
+  macos:
+    name: Test (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+
+  docs:
+    name: Docs and packaging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+      - run: cargo package --locked --no-verify -p rusma-sql -p rusma-schema -p rusma-macros -p rusma-codegen -p rusma -p rusma-cli
+
   windows:
     name: Test (Windows)
     runs-on: windows-latest

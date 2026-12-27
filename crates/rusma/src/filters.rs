@@ -7,21 +7,34 @@ use crate::error::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+/// Case sensitivity for string filters.
 pub enum QueryMode {
+    /// Use the database default comparison.
     Default,
+    /// Compare strings case-insensitively.
     Insensitive,
 }
 
 #[derive(Debug, Clone)]
+/// Typed filter fields for non-string scalar columns.
 pub struct ScalarFilter<T> {
+    /// Match values equal to this value.
     pub equals: Option<T>,
+    /// Match values different from this value.
     pub not: Option<T>,
+    /// Match values in this list.
     pub in_: Option<Vec<T>>,
+    /// Exclude values in this list.
     pub not_in: Option<Vec<T>>,
+    /// Match values less than this value.
     pub lt: Option<T>,
+    /// Match values less than or equal to this value.
     pub lte: Option<T>,
+    /// Match values greater than this value.
     pub gt: Option<T>,
+    /// Match values greater than or equal to this value.
     pub gte: Option<T>,
+    /// Match NULL when `true`, non-NULL when `false`.
     pub is_null: Option<bool>,
 }
 
@@ -51,6 +64,7 @@ impl<T> From<T> for ScalarFilter<T> {
 }
 
 impl<T: IntoParam + Clone> ScalarFilter<T> {
+    /// Create a filter that matches this value.
     pub fn equals(value: T) -> Self {
         Self {
             equals: Some(value),
@@ -58,6 +72,7 @@ impl<T: IntoParam + Clone> ScalarFilter<T> {
         }
     }
 
+    /// Create a filter that excludes this value.
     pub fn not(value: T) -> Self {
         Self {
             not: Some(value),
@@ -65,6 +80,7 @@ impl<T: IntoParam + Clone> ScalarFilter<T> {
         }
     }
 
+    /// Create a filter on NULL-ness.
     pub fn is_null(value: bool) -> Self {
         Self {
             is_null: Some(value),
@@ -72,6 +88,7 @@ impl<T: IntoParam + Clone> ScalarFilter<T> {
         }
     }
 
+    /// Append the SQL for this filter. Returns `false` when no field is set.
     pub fn push(&self, builder: &mut SqlBuilder, column: &str) -> Result<bool, Error> {
         let mut any = false;
         if let Some(value) = &self.equals {
@@ -193,19 +210,33 @@ fn push_in<T: IntoParam + Clone>(
 }
 
 #[derive(Debug, Clone, Default)]
+/// Filter fields for string columns.
 pub struct StringFilter {
+    /// Match strings equal to this value.
     pub equals: Option<String>,
+    /// Match strings different from this value.
     pub not: Option<String>,
+    /// Match strings in this list.
     pub in_: Option<Vec<String>>,
+    /// Exclude strings in this list.
     pub not_in: Option<Vec<String>>,
+    /// Match strings less than this value.
     pub lt: Option<String>,
+    /// Match strings less than or equal to this value.
     pub lte: Option<String>,
+    /// Match strings greater than this value.
     pub gt: Option<String>,
+    /// Match strings greater than or equal to this value.
     pub gte: Option<String>,
+    /// Match strings containing this value literally.
     pub contains: Option<String>,
+    /// Match strings starting with this value literally.
     pub starts_with: Option<String>,
+    /// Match strings ending with this value literally.
     pub ends_with: Option<String>,
+    /// Case sensitivity applied to string comparisons.
     pub mode: Option<QueryMode>,
+    /// Match NULL when `true`, non-NULL when `false`.
     pub is_null: Option<bool>,
 }
 
@@ -222,6 +253,7 @@ impl From<&str> for StringFilter {
 }
 
 impl StringFilter {
+    /// Create a filter that matches this value exactly.
     pub fn equals(value: impl Into<String>) -> Self {
         Self {
             equals: Some(value.into()),
@@ -229,6 +261,7 @@ impl StringFilter {
         }
     }
 
+    /// Create a filter that contains this value literally.
     pub fn contains(value: impl Into<String>) -> Self {
         Self {
             contains: Some(value.into()),
@@ -236,6 +269,7 @@ impl StringFilter {
         }
     }
 
+    /// Create a filter that starts with this value literally.
     pub fn starts_with(value: impl Into<String>) -> Self {
         Self {
             starts_with: Some(value.into()),
@@ -243,6 +277,7 @@ impl StringFilter {
         }
     }
 
+    /// Create a filter that ends with this value literally.
     pub fn ends_with(value: impl Into<String>) -> Self {
         Self {
             ends_with: Some(value.into()),
@@ -250,11 +285,13 @@ impl StringFilter {
         }
     }
 
+    /// Compare strings case-insensitively.
     pub fn insensitive(mut self) -> Self {
         self.mode = Some(QueryMode::Insensitive);
         self
     }
 
+    /// Create a filter on NULL-ness.
     pub fn is_null(value: bool) -> Self {
         Self {
             is_null: Some(value),
@@ -262,6 +299,7 @@ impl StringFilter {
         }
     }
 
+    /// Append the SQL for this filter. Returns `false` when no field is set.
     pub fn push(&self, builder: &mut SqlBuilder, column: &str) -> Result<bool, Error> {
         let insensitive = self.mode == Some(QueryMode::Insensitive);
         let mut any = false;
@@ -382,9 +420,13 @@ fn like_pattern(value: &str, kind: LikeKind) -> String {
 }
 
 #[derive(Debug, Clone)]
+/// Filter over a list relation.
 pub struct ListRelationFilter<W> {
+    /// At least one related row matches.
     pub some: Option<Box<W>>,
+    /// Every related row matches.
     pub every: Option<Box<W>>,
+    /// No related row matches.
     pub none: Option<Box<W>>,
 }
 

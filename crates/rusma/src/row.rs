@@ -15,13 +15,17 @@ use crate::error::Error;
 
 #[derive(Debug)]
 #[non_exhaustive]
+/// A database row.
 pub enum Row {
+    /// A row returned by PostgreSQL.
     Postgres(PgRow),
+    /// A row returned by SQLite.
     Sqlite(SqliteRow),
 }
 
 macro_rules! simple_getters {
     ($get:ident, $get_opt:ident, $ty:ty) => {
+        /// Read a non-null scalar column.
         pub fn $get(&self, index: usize) -> Result<$ty, Error> {
             match self {
                 Row::Postgres(row) => row.try_get::<$ty, _>(index),
@@ -30,6 +34,7 @@ macro_rules! simple_getters {
             .map_err(Error::from_sqlx)
         }
 
+        /// Read an optional scalar column.
         pub fn $get_opt(&self, index: usize) -> Result<Option<$ty>, Error> {
             match self {
                 Row::Postgres(row) => row.try_get::<Option<$ty>, _>(index),
@@ -42,6 +47,7 @@ macro_rules! simple_getters {
 
 macro_rules! array_getters {
     ($get:ident, $get_opt:ident, $ty:ty) => {
+        /// Read a non-null PostgreSQL array column.
         pub fn $get(&self, index: usize) -> Result<Vec<$ty>, Error> {
             match self {
                 Row::Postgres(row) => row.try_get::<Vec<$ty>, _>(index).map_err(Error::from_sqlx),
@@ -51,6 +57,7 @@ macro_rules! array_getters {
             }
         }
 
+        /// Read an optional PostgreSQL array column.
         pub fn $get_opt(&self, index: usize) -> Result<Option<Vec<$ty>>, Error> {
             match self {
                 Row::Postgres(row) => row
@@ -83,6 +90,7 @@ impl Row {
     simple_getters!(get_date, get_opt_date, NaiveDate);
     simple_getters!(get_time, get_opt_time, NaiveTime);
 
+    /// Read a `DateTime<Utc>` column.
     pub fn get_datetime(&self, index: usize) -> Result<DateTime<Utc>, Error> {
         match self {
             Row::Postgres(row) => row.try_get::<DateTime<Utc>, _>(index),
@@ -91,6 +99,7 @@ impl Row {
         .map_err(Error::from_sqlx)
     }
 
+    /// Read an optional `DateTime<Utc>` column.
     pub fn get_opt_datetime(&self, index: usize) -> Result<Option<DateTime<Utc>>, Error> {
         match self {
             Row::Postgres(row) => row.try_get::<Option<DateTime<Utc>>, _>(index),
@@ -99,6 +108,7 @@ impl Row {
         .map_err(Error::from_sqlx)
     }
 
+    /// Read a `Uuid` column, accepting SQLite TEXT storage.
     pub fn get_uuid(&self, index: usize) -> Result<Uuid, Error> {
         match self {
             Row::Postgres(row) => row.try_get::<Uuid, _>(index).map_err(Error::from_sqlx),
@@ -114,6 +124,7 @@ impl Row {
         }
     }
 
+    /// Read an optional `Uuid` column, accepting SQLite TEXT storage.
     pub fn get_opt_uuid(&self, index: usize) -> Result<Option<Uuid>, Error> {
         match self {
             Row::Postgres(row) => row
@@ -135,6 +146,7 @@ impl Row {
         }
     }
 
+    /// Read a JSON column.
     pub fn get_json(&self, index: usize) -> Result<Value, Error> {
         match self {
             Row::Postgres(row) => row.try_get::<Value, _>(index).map_err(Error::from_sqlx),
@@ -149,6 +161,7 @@ impl Row {
         }
     }
 
+    /// Read an optional JSON column.
     pub fn get_opt_json(&self, index: usize) -> Result<Option<Value>, Error> {
         match self {
             Row::Postgres(row) => row
@@ -168,6 +181,7 @@ impl Row {
         }
     }
 
+    /// Read a `Decimal` column.
     pub fn get_decimal(&self, index: usize) -> Result<Decimal, Error> {
         match self {
             Row::Postgres(row) => row.try_get::<Decimal, _>(index).map_err(Error::from_sqlx),
@@ -184,6 +198,7 @@ impl Row {
         }
     }
 
+    /// Read an optional `Decimal` column.
     pub fn get_opt_decimal(&self, index: usize) -> Result<Option<Decimal>, Error> {
         match self {
             Row::Postgres(row) => row
@@ -214,6 +229,7 @@ impl Row {
 
 /// Decode one column at a specific index.
 pub trait FromColumn: Sized {
+    /// Decode this type from one column.
     fn from_column(row: &Row, index: usize) -> Result<Self, Error>;
 }
 
@@ -261,6 +277,7 @@ impl_from_column!(Vec<Value>, get_array_json, get_opt_array_json);
 
 /// Convert a row into a value. Used by raw queries.
 pub trait FromRusmaRow: Sized {
+    /// Decode this type from a row.
     fn from_rusma_row(row: &Row) -> Result<Self, Error>;
 }
 

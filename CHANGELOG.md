@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (pre-1.0)
+## 0.1.0-rc.1 - 2026-12-27
 
 ### Added
 
@@ -19,9 +19,10 @@
 - CLI regression tests for missing flag values, project-root path rejection, non-overwriting `.bak`/`.bak.N` backups, atomic writes, partial `generate` cleanup, SQLite view reset, `import sql` schema qualifiers and unclosed tables, and a Windows `prisma.cmd` shim.
 - Large-trigger `split_sql` linear-time regression test.
 
-### API contract notes
+### Compatibility notes
 
-- Generated `*CreateInput` structs keep `Default` for 1.x struct-update syntax. Required fields without defaults receive documented placeholder values (`String::new()`, `0`, `false`, `Utc::now()`, `Json::Null`, `Uuid::nil()`, `Vec::new()`). `query!` rejects omitted required fields at compile time; direct callers must provide required fields explicitly.
+- Generated `*CreateInput` structs implement `Default` for struct-update syntax. Required fields without defaults receive placeholder values (`String::new()`, `0`, `false`, `Utc::now()`, `Json::Null`, `Uuid::nil()`, `Vec::new()`). `query!` rejects omitted required fields at compile time; direct callers must provide required fields explicitly.
+- The generated root module re-exports the runtime API and `query!`, so the default `src/rusma` module works with `use rusma::*;` without colliding with the `rusma` crate name.
 
 ### Changed
 

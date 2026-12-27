@@ -17,6 +17,7 @@ use crate::error::Error;
 use crate::model::SortOrder;
 
 #[derive(Debug, Clone, Copy)]
+/// A typed column handle carrying its table and column names.
 pub struct Column<M, T> {
     table: &'static str,
     column: &'static str,
@@ -24,6 +25,7 @@ pub struct Column<M, T> {
 }
 
 impl<M, T> Column<M, T> {
+    /// Create a column handle for a table column.
     pub fn new(table: &'static str, column: &'static str) -> Self {
         Self {
             table,
@@ -32,14 +34,17 @@ impl<M, T> Column<M, T> {
         }
     }
 
+    /// Order by this column ascending.
     pub fn asc(&self) -> Order<M> {
         Order::new(self.table, self.column, SortOrder::Asc)
     }
 
+    /// Order by this column descending.
     pub fn desc(&self) -> Order<M> {
         Order::new(self.table, self.column, SortOrder::Desc)
     }
 
+    /// Match NULL values.
     pub fn is_null(&self) -> Condition<M> {
         Condition::wrap(ConditionKind::Null {
             table: self.table,
@@ -48,6 +53,7 @@ impl<M, T> Column<M, T> {
         })
     }
 
+    /// Match non-NULL values.
     pub fn is_not_null(&self) -> Condition<M> {
         Condition::wrap(ConditionKind::Null {
             table: self.table,
@@ -58,26 +64,32 @@ impl<M, T> Column<M, T> {
 }
 
 impl<M, T: IntoParam + Clone> Column<M, T> {
+    /// Match values equal to this value.
     pub fn eq(&self, value: impl Into<T>) -> Condition<M> {
         self.compare(" = ", value.into().into_param())
     }
 
+    /// Match values different from this value.
     pub fn ne(&self, value: impl Into<T>) -> Condition<M> {
         self.compare(" <> ", value.into().into_param())
     }
 
+    /// Match values greater than this value.
     pub fn gt(&self, value: impl Into<T>) -> Condition<M> {
         self.compare(" > ", value.into().into_param())
     }
 
+    /// Match values greater than or equal to this value.
     pub fn gte(&self, value: impl Into<T>) -> Condition<M> {
         self.compare(" >= ", value.into().into_param())
     }
 
+    /// Match values less than this value.
     pub fn lt(&self, value: impl Into<T>) -> Condition<M> {
         self.compare(" < ", value.into().into_param())
     }
 
+    /// Match values less than or equal to this value.
     pub fn lte(&self, value: impl Into<T>) -> Condition<M> {
         self.compare(" <= ", value.into().into_param())
     }
@@ -91,6 +103,7 @@ impl<M, T: IntoParam + Clone> Column<M, T> {
         })
     }
 
+    /// Match values in this list.
     pub fn in_<I, V>(&self, values: I) -> Condition<M>
     where
         I: IntoIterator<Item = V>,
@@ -107,6 +120,7 @@ impl<M, T: IntoParam + Clone> Column<M, T> {
         })
     }
 
+    /// Exclude values in this list.
     pub fn not_in<I, V>(&self, values: I) -> Condition<M>
     where
         I: IntoIterator<Item = V>,
@@ -124,19 +138,31 @@ impl<M, T: IntoParam + Clone> Column<M, T> {
     }
 }
 
+/// Column handle for `Int` fields.
 pub type IntColumn<M> = Column<M, i32>;
+/// Column handle for `BigInt` fields.
 pub type BigIntColumn<M> = Column<M, i64>;
+/// Column handle for `Float` fields.
 pub type FloatColumn<M> = Column<M, f64>;
+/// Column handle for `Boolean` fields.
 pub type BoolColumn<M> = Column<M, bool>;
+/// Column handle for `Decimal` fields.
 pub type DecimalColumn<M> = Column<M, Decimal>;
+/// Column handle for `DateTime` fields.
 pub type DateTimeColumn<M> = Column<M, DateTime<Utc>>;
+/// Column handle for PostgreSQL `Date` fields.
 pub type DateColumn<M> = Column<M, NaiveDate>;
+/// Column handle for PostgreSQL `Time` fields.
 pub type TimeColumn<M> = Column<M, NaiveTime>;
+/// Column handle for `Json` fields.
 pub type JsonColumn<M> = Column<M, Value>;
+/// Column handle for `Bytes` fields.
 pub type BytesColumn<M> = Column<M, Vec<u8>>;
+/// Column handle for `Uuid` fields.
 pub type UuidColumn<M> = Column<M, Uuid>;
 
 #[derive(Debug, Clone, Copy)]
+/// A typed string column handle.
 pub struct StringColumn<M> {
     table: &'static str,
     column: &'static str,
@@ -144,6 +170,7 @@ pub struct StringColumn<M> {
 }
 
 impl<M> StringColumn<M> {
+    /// Create a string column handle for a table column.
     pub fn new(table: &'static str, column: &'static str) -> Self {
         Self {
             table,
@@ -152,14 +179,17 @@ impl<M> StringColumn<M> {
         }
     }
 
+    /// Order by this column ascending.
     pub fn asc(&self) -> Order<M> {
         Order::new(self.table, self.column, SortOrder::Asc)
     }
 
+    /// Order by this column descending.
     pub fn desc(&self) -> Order<M> {
         Order::new(self.table, self.column, SortOrder::Desc)
     }
 
+    /// Match NULL values.
     pub fn is_null(&self) -> Condition<M> {
         Condition::wrap(ConditionKind::Null {
             table: self.table,
@@ -168,6 +198,7 @@ impl<M> StringColumn<M> {
         })
     }
 
+    /// Match non-NULL values.
     pub fn is_not_null(&self) -> Condition<M> {
         Condition::wrap(ConditionKind::Null {
             table: self.table,
@@ -176,10 +207,12 @@ impl<M> StringColumn<M> {
         })
     }
 
+    /// Match strings equal to this value.
     pub fn eq(&self, value: impl Into<String>) -> Condition<M> {
         self.compare(" = ", value.into())
     }
 
+    /// Match strings different from this value.
     pub fn ne(&self, value: impl Into<String>) -> Condition<M> {
         self.compare(" <> ", value.into())
     }
@@ -193,26 +226,32 @@ impl<M> StringColumn<M> {
         })
     }
 
+    /// Match strings containing this value literally.
     pub fn contains(&self, value: impl Into<String>) -> Condition<M> {
         self.like(value, true, true, false)
     }
 
+    /// Match strings containing this value, ignoring case.
     pub fn contains_insensitive(&self, value: impl Into<String>) -> Condition<M> {
         self.like(value, true, true, true)
     }
 
+    /// Match strings starting with this value literally.
     pub fn starts_with(&self, value: impl Into<String>) -> Condition<M> {
         self.like(value, false, true, false)
     }
 
+    /// Match strings starting with this value, ignoring case.
     pub fn starts_with_insensitive(&self, value: impl Into<String>) -> Condition<M> {
         self.like(value, false, true, true)
     }
 
+    /// Match strings ending with this value literally.
     pub fn ends_with(&self, value: impl Into<String>) -> Condition<M> {
         self.like(value, true, false, false)
     }
 
+    /// Match strings ending with this value, ignoring case.
     pub fn ends_with_insensitive(&self, value: impl Into<String>) -> Condition<M> {
         self.like(value, true, false, true)
     }
@@ -233,6 +272,7 @@ impl<M> StringColumn<M> {
         })
     }
 
+    /// Match strings in this list.
     pub fn in_<I, V>(&self, values: I) -> Condition<M>
     where
         I: IntoIterator<Item = V>,
@@ -249,6 +289,7 @@ impl<M> StringColumn<M> {
         })
     }
 
+    /// Exclude strings in this list.
     pub fn not_in<I, V>(&self, values: I) -> Condition<M>
     where
         I: IntoIterator<Item = V>,
@@ -284,6 +325,7 @@ fn like_pattern(value: &str, prefix: bool, suffix: bool) -> String {
 }
 
 #[derive(Debug, Clone, Copy)]
+/// An ordering term for a model.
 pub struct Order<M> {
     table: &'static str,
     column: &'static str,
@@ -292,6 +334,7 @@ pub struct Order<M> {
 }
 
 impl<M> Order<M> {
+    /// Create an ordering term.
     pub fn new(table: &'static str, column: &'static str, direction: SortOrder) -> Self {
         Self {
             table,
@@ -301,14 +344,17 @@ impl<M> Order<M> {
         }
     }
 
+    /// Return the quoted table name.
     pub fn table(&self) -> &'static str {
         self.table
     }
 
+    /// Return the column name.
     pub fn column(&self) -> &'static str {
         self.column
     }
 
+    /// Return the sort direction.
     pub fn direction(&self) -> SortOrder {
         self.direction
     }
@@ -316,9 +362,13 @@ impl<M> Order<M> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+/// The kind of relation filter.
 pub enum RelationKind {
+    /// At least one related row matches.
     Some,
+    /// Every related row matches.
     Every,
+    /// No related row matches.
     None,
 }
 
@@ -331,12 +381,14 @@ struct RelationData {
 }
 
 #[derive(Debug, Clone, Copy)]
+/// A relation filter handle between parent model `P` and target model `T`.
 pub struct Relation<P, T> {
     data: RelationData,
     _marker: PhantomData<fn() -> (P, T)>,
 }
 
 impl<P, T> Relation<P, T> {
+    /// Create a relation handle from the target and parent key columns.
     pub fn new(
         target_table: &'static str,
         target_columns: &'static [&'static str],
@@ -354,14 +406,17 @@ impl<P, T> Relation<P, T> {
         }
     }
 
+    /// Require at least one related row to match.
     pub fn some(self, condition: Condition<T>) -> Condition<P> {
         self.related(RelationKind::Some, condition)
     }
 
+    /// Require every related row to match.
     pub fn every(self, condition: Condition<T>) -> Condition<P> {
         self.related(RelationKind::Every, condition)
     }
 
+    /// Require no related row to match.
     pub fn none(self, condition: Condition<T>) -> Condition<P> {
         self.related(RelationKind::None, condition)
     }
@@ -426,18 +481,22 @@ impl<M> Condition<M> {
         }
     }
 
+    /// Combine this condition with another using AND.
     pub fn and(self, other: Condition<M>) -> Self {
         Self::wrap(ConditionKind::And(vec![self.kind, other.kind]))
     }
 
+    /// Combine this condition with another using OR.
     pub fn or(self, other: Condition<M>) -> Self {
         Self::wrap(ConditionKind::Or(vec![self.kind, other.kind]))
     }
 
+    /// Negate this condition.
     pub fn negate(self) -> Self {
         Self::wrap(ConditionKind::Not(Box::new(self.kind)))
     }
 
+    /// Append the condition SQL and parameters.
     pub fn push(self, builder: &mut SqlBuilder) -> Result<bool, Error> {
         self.kind.push(builder)
     }
@@ -708,6 +767,7 @@ fn push_relation(
     Ok(result)
 }
 
+/// Combine conditions with AND. An empty list adds no condition.
 pub fn and<M, const N: usize>(conditions: [Condition<M>; N]) -> Condition<M> {
     Condition::wrap(ConditionKind::And(
         conditions
@@ -717,6 +777,7 @@ pub fn and<M, const N: usize>(conditions: [Condition<M>; N]) -> Condition<M> {
     ))
 }
 
+/// Combine conditions with OR. An empty list matches nothing.
 pub fn or<M, const N: usize>(conditions: [Condition<M>; N]) -> Condition<M> {
     Condition::wrap(ConditionKind::Or(
         conditions
@@ -726,6 +787,7 @@ pub fn or<M, const N: usize>(conditions: [Condition<M>; N]) -> Condition<M> {
     ))
 }
 
+/// Negate a condition.
 pub fn not<M>(condition: Condition<M>) -> Condition<M> {
     Condition::wrap(ConditionKind::Not(Box::new(condition.kind)))
 }

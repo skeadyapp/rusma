@@ -5,31 +5,46 @@ use std::fmt;
 /// Errors returned by Rusma.
 ///
 /// The enum is non-exhaustive so new categories can be added without a
-/// breaking release. The wrapped `sqlx::Error` pins sqlx 0.9 for the 1.x line;
+/// breaking release. The wrapped `sqlx::Error` is part of the public API;
 /// upgrading sqlx across a major version is treated as a breaking change.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// A database error not classified by a more specific variant.
     Database(sqlx::Error),
+    /// A required row was not found.
     NotFound,
+    /// A unique or primary-key constraint was violated.
     UniqueConstraint {
+        /// Name of the violated constraint, when the database reports one.
         constraint: Option<String>,
+        /// The original sqlx error.
         source: Option<Box<sqlx::Error>>,
     },
+    /// A foreign-key constraint was violated.
     ForeignKeyConstraint {
+        /// Name of the violated constraint, when the database reports one.
         constraint: Option<String>,
+        /// The original sqlx error.
         source: Option<Box<sqlx::Error>>,
     },
+    /// A `NOT NULL` constraint was violated.
     NotNullConstraint {
+        /// Name of the column, when the database reports one.
         column: Option<String>,
+        /// The original sqlx error.
         source: Option<Box<sqlx::Error>>,
     },
+    /// Invalid configuration or database URL.
     Config(String),
+    /// A migration could not be prepared or applied.
     Migration(String),
+    /// A query input is invalid before the database executes it.
     InvalidQuery(String),
 }
 
 impl Error {
+    /// Classify a sqlx error into a Rusma error.
     pub fn from_sqlx(error: sqlx::Error) -> Self {
         enum Kind {
             Unique(Option<String>),

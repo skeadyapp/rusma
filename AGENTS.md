@@ -373,11 +373,10 @@ Benchmarks live outside the workspace so the core dependency graph stays small:
 
 ## Open questions
 
-1. `select` and projection result types. Deferred.
-2. Nested writes. Deferred.
-3. Prisma-compatible `_prisma_migrations`. Not planned; use `_rusma_migrations`.
-4. Direct TypeScript Drizzle parsing. v0.1 uses SQL from `drizzle-kit`.
-5. Multi-file schemas. Deferred.
+1. Nested writes. Deferred.
+2. Prisma-compatible `_prisma_migrations`. Not planned; use `_rusma_migrations`.
+3. Direct TypeScript Drizzle parsing. v0.1 uses SQL from `drizzle-kit`.
+4. Multi-file schemas. Deferred.
 
 ## References
 

@@ -158,3 +158,29 @@ model Ticket {
   level Level  @default(LOW)
   prev  Level?
 }
+
+model Scalar {
+  id        Int      @id @default(autoincrement())
+  big       BigInt
+  float     Float
+  decimal   Decimal
+  flag      Boolean
+  text      String
+  bytes     Bytes
+  json      Json
+  uid       String   @db.Uuid
+  createdAt DateTime @default(now())
+  maybe     String?
+  maybeJson Json?
+  maybeUid  String?  @db.Uuid
+}
+
+model GeneratedId {
+  id     Int    @id @default(autoincrement())
+  uuidv4 String @unique @default(uuid())
+  uuidv7 String @unique @default(uuid(7))
+  cuid1  String @unique @default(cuid())
+  cuid2  String @unique @default(cuid(2))
+  nano   String @unique @default(nanoid())
+  nano12 String @unique @default(nanoid(12))
+}

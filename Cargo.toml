@@ -12,20 +12,20 @@ members = [
 exclude = ["benchmarks/compare", "benchmarks/js"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-rc.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.94"
-repository = "https://github.com/ksdev-jp/rusma"
-homepage = "https://github.com/ksdev-jp/rusma#readme"
+repository = "https://github.com/skeadyapp/rusma"
+homepage = "https://github.com/skeadyapp/rusma#readme"
 documentation = "https://docs.rs/rusma"
 
 [workspace.dependencies]
-rusma = { path = "crates/rusma", version = "0.1.0" }
-rusma-schema = { path = "crates/rusma-schema", version = "0.1.0" }
-rusma-sql = { path = "crates/rusma-sql", version = "0.1.0" }
-rusma-codegen = { path = "crates/rusma-codegen", version = "0.1.0" }
-rusma-macros = { path = "crates/rusma-macros", version = "0.1.0" }
+rusma = { path = "crates/rusma", version = "0.1.0-rc.1" }
+rusma-schema = { path = "crates/rusma-schema", version = "0.1.0-rc.1" }
+rusma-sql = { path = "crates/rusma-sql", version = "0.1.0-rc.1" }
+rusma-codegen = { path = "crates/rusma-codegen", version = "0.1.0-rc.1" }
+rusma-macros = { path = "crates/rusma-macros", version = "0.1.0-rc.1" }
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", default-features = false, features = [

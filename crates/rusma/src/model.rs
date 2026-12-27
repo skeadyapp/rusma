@@ -1,8 +1,8 @@
 //! Model traits and the query builders generated delegates return.
 //!
-//! Generated code committed to user repositories implements these traits. In
-//! the 1.x line new items are limited to methods with default implementations;
-//! required methods, associated types, and associated consts do not change.
+//! Generated code committed to user repositories implements these traits. New
+//! trait items get default implementations so existing generated modules keep
+//! compiling after a runtime upgrade.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -15,13 +15,17 @@ use crate::error::Error;
 use crate::query::Condition;
 use crate::row::Row;
 
+/// Filter input for a model, generated as `*WhereInput`.
 pub trait WhereInput: Default + Send + Sync {
     /// Push conditions. Returns true when at least one condition was added.
     fn push(&self, builder: &mut SqlBuilder) -> Result<bool, Error>;
 }
 
+/// Unique lookup input for a model, generated as `*WhereUniqueInput`.
 pub trait WhereUnique: Send + Sync {
+    /// Append the lookup SQL and parameters.
     fn push(&self, builder: &mut SqlBuilder) -> Result<(), Error>;
+    /// Return the database columns selected by this lookup.
     fn columns(&self) -> Result<Vec<&'static str>, Error>;
 
     /// Return the primary key value when the input contains exactly the
@@ -31,10 +35,13 @@ pub trait WhereUnique: Send + Sync {
     }
 }
 
+/// Ordering input for a model, generated as `*OrderByInput`.
 pub trait OrderBy: Send + Sync {
+    /// Append `ORDER BY` terms.
     fn push(&self, builder: &mut SqlBuilder) -> Result<(), Error>;
 }
 
+/// Insert data for a model, generated as `*CreateInput`.
 pub trait CreateInput: Send + Sync {
     /// Insertable columns in bind order.
     const COLUMNS: &'static [&'static str];
@@ -47,20 +54,27 @@ pub trait CreateInput: Send + Sync {
     fn push_values(self, out: &mut Vec<Param>);
 }
 
+/// Update data for a model, generated as `*UpdateInput`.
 pub trait UpdateInput: Send + Sync {
+    /// Return the set columns and bound values for this update.
     fn values(self) -> Result<Vec<(&'static str, Param)>, Error>;
 }
 
+/// Relation include selection for a model, generated as `*Include`.
 pub trait Include: Default + Send + Sync {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+/// Sort direction.
 pub enum SortOrder {
+    /// Ascending order.
     Asc,
+    /// Descending order.
     Desc,
 }
 
 impl SortOrder {
+    /// Return the SQL keyword including its leading space.
     pub fn as_sql(self) -> &'static str {
         match self {
             Self::Asc => " ASC",
@@ -69,25 +83,39 @@ impl SortOrder {
     }
 }
 
+/// A generated model struct that knows its table, columns, and SQL.
 pub trait Model: Sized + Send + Sync + 'static {
+    /// Quoted database table name.
     const TABLE: &'static str;
+    /// Column names in SELECT order.
     const COLUMNS: &'static [&'static str];
     /// Columns stored as PostgreSQL enum types. Reads cast them to `text`
     /// because the runtime decodes enums as strings.
     const TEXT_COLUMNS: &'static [&'static str] = &[];
+    /// SQL selecting every column for an unfiltered query.
     const SELECT_ALL_SQL: &'static str;
+    /// Prebuilt SQL for a primary-key lookup, when one is available.
     const FIND_UNIQUE_SQL: Option<&'static str>;
+    /// SQL counting rows in the table.
     const COUNT_SQL: &'static str;
 
+    /// Generated filter input type.
     type WhereInput: WhereInput;
+    /// Generated unique lookup input type.
     type WhereUniqueInput: WhereUnique;
+    /// Generated ordering input type.
     type OrderByInput: OrderBy;
+    /// Generated include selection type.
     type Include: Include;
+    /// Generated create input type.
     type CreateInput: CreateInput;
+    /// Generated update input type.
     type UpdateInput: UpdateInput;
 
+    /// Decode one row as this model.
     fn from_row(row: &Row) -> Result<Self, Error>;
 
+    /// Load included relations into the rows.
     fn load_includes<'a>(
         client: &'a Client,
         rows: &'a mut [Self],
@@ -154,6 +182,7 @@ fn push_select_column<M: Model>(builder: &mut SqlBuilder, column: &'static str) 
     }
 }
 
+/// Append the model select list, casting PostgreSQL enum columns to text.
 pub fn push_columns<M: Model>(builder: &mut SqlBuilder) {
     for (index, column) in M::COLUMNS.iter().enumerate() {
         if index > 0 {
@@ -183,6 +212,7 @@ fn push_filters<M, W: WhereInput>(
     Ok(any)
 }
 
+/// `find_many` query builder for model `M`.
 pub struct FindMany<'a, M: Model> {
     client: &'a Client,
     where_input: Option<M::WhereInput>,
@@ -194,6 +224,7 @@ pub struct FindMany<'a, M: Model> {
 }
 
 impl<'a, M: Model> FindMany<'a, M> {
+    /// Create a find-many builder for `client`.
     pub fn new(client: &'a Client) -> Self {
         Self {
             client,
@@ -207,6 +238,7 @@ impl<'a, M: Model> FindMany<'a, M> {
     }
 
     #[must_use]
+    /// Add a generated `WhereInput` filter.
     pub fn where_(mut self, input: M::WhereInput) -> Self {
         self.where_input = Some(input);
         self
@@ -220,29 +252,34 @@ impl<'a, M: Model> FindMany<'a, M> {
     }
 
     #[must_use]
+    /// Add ordering input.
     pub fn order_by<I: Into<M::OrderByInput>>(mut self, input: I) -> Self {
         self.order_by.push(input.into());
         self
     }
 
     #[must_use]
+    /// Limit the number of returned rows.
     pub fn take(mut self, value: i64) -> Self {
         self.take = Some(value);
         self
     }
 
     #[must_use]
+    /// Skip the first rows.
     pub fn skip(mut self, value: i64) -> Self {
         self.skip = Some(value);
         self
     }
 
     #[must_use]
+    /// Load a relation for the returned rows.
     pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
         self.include = Some(input.into());
         self
     }
 
+    /// Execute and return all matching rows.
     pub async fn exec(self) -> Result<Vec<M>, Error> {
         if self.take.is_some_and(|take| take < 0) {
             return Err(Error::InvalidQuery(
@@ -342,11 +379,13 @@ impl<'a, M: Model> FindMany<'a, M> {
     }
 }
 
+/// `find_first` query builder returning at most one row.
 pub struct FindFirst<'a, M: Model> {
     inner: FindMany<'a, M>,
 }
 
 impl<'a, M: Model> FindFirst<'a, M> {
+    /// Create a find-first builder for `client`.
     pub fn new(client: &'a Client) -> Self {
         Self {
             inner: FindMany::new(client),
@@ -354,41 +393,48 @@ impl<'a, M: Model> FindFirst<'a, M> {
     }
 
     #[must_use]
+    /// Add a generated `WhereInput` filter.
     pub fn where_(mut self, input: M::WhereInput) -> Self {
         self.inner.where_input = Some(input);
         self
     }
 
     #[must_use]
+    /// Add a column condition. Multiple filters are combined with AND.
     pub fn filter(mut self, condition: Condition<M>) -> Self {
         self.inner.conditions.push(condition);
         self
     }
 
     #[must_use]
+    /// Add ordering input.
     pub fn order_by<I: Into<M::OrderByInput>>(mut self, input: I) -> Self {
         self.inner.order_by.push(input.into());
         self
     }
 
     #[must_use]
+    /// Skip the first rows.
     pub fn skip(mut self, value: i64) -> Self {
         self.inner.skip = Some(value);
         self
     }
 
     #[must_use]
+    /// Load a relation for the returned rows.
     pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
         self.inner.include = Some(input.into());
         self
     }
 
+    /// Execute and return the first matching row.
     pub async fn exec(mut self) -> Result<Option<M>, Error> {
         self.inner.take = Some(1);
         let mut rows = self.inner.exec().await?;
         Ok(rows.pop())
     }
 
+    /// Execute and return selected columns as raw rows.
     pub async fn exec_rows(mut self, columns: &[&'static str]) -> Result<Option<Row>, Error> {
         self.inner.take = Some(1);
         let mut rows = self.inner.exec_rows(columns).await?;
@@ -396,6 +442,7 @@ impl<'a, M: Model> FindFirst<'a, M> {
     }
 }
 
+/// `find_unique` query builder using a unique criterion.
 pub struct FindUnique<'a, M: Model> {
     client: &'a Client,
     where_input: M::WhereUniqueInput,
@@ -403,6 +450,7 @@ pub struct FindUnique<'a, M: Model> {
 }
 
 impl<'a, M: Model> FindUnique<'a, M> {
+    /// Create a find-unique builder for `client`.
     pub fn new(client: &'a Client, input: M::WhereUniqueInput) -> Self {
         Self {
             client,
@@ -412,11 +460,13 @@ impl<'a, M: Model> FindUnique<'a, M> {
     }
 
     #[must_use]
+    /// Load a relation for the returned rows.
     pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
         self.include = Some(input.into());
         self
     }
 
+    /// Execute and return the matching row.
     pub async fn exec(self) -> Result<Option<M>, Error> {
         let mut row = if let (Some(sql), Some(param)) =
             (M::FIND_UNIQUE_SQL, self.where_input.primary_key())
@@ -442,6 +492,7 @@ impl<'a, M: Model> FindUnique<'a, M> {
         Ok(row)
     }
 
+    /// Execute and return selected columns as raw rows.
     pub async fn exec_rows(self, columns: &[&'static str]) -> Result<Option<Row>, Error> {
         if columns.is_empty() {
             return Err(Error::InvalidQuery(
@@ -467,6 +518,7 @@ impl<'a, M: Model> FindUnique<'a, M> {
     }
 }
 
+/// `create` builder for one row.
 pub struct Create<'a, M: Model> {
     client: &'a Client,
     data: M::CreateInput,
@@ -474,6 +526,7 @@ pub struct Create<'a, M: Model> {
 }
 
 impl<'a, M: Model> Create<'a, M> {
+    /// Create an insert builder for `client`.
     pub fn new(client: &'a Client, data: M::CreateInput) -> Self {
         Self {
             client,
@@ -483,11 +536,13 @@ impl<'a, M: Model> Create<'a, M> {
     }
 
     #[must_use]
+    /// Load a relation for the returned rows.
     pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
         self.include = Some(input.into());
         self
     }
 
+    /// Execute and return the created row.
     pub async fn exec(self) -> Result<M, Error> {
         let columns = columns_for::<M::CreateInput>(self.data.mask());
         if columns.is_empty() {
@@ -529,12 +584,14 @@ impl<'a, M: Model> Create<'a, M> {
     }
 }
 
+/// `create_many` builder for multiple rows.
 pub struct CreateMany<'a, M: Model> {
     client: &'a Client,
     data: Vec<M::CreateInput>,
 }
 
 impl<'a, M: Model> CreateMany<'a, M> {
+    /// Create a multi-row insert builder for `client`.
     pub fn new(client: &'a Client, data: Vec<M::CreateInput>) -> Self {
         Self { client, data }
     }
@@ -735,6 +792,7 @@ fn chunk_size(dialect: Dialect, columns: usize) -> usize {
     (max_params / columns.max(1)).clamp(1, 1_000)
 }
 
+/// `update` builder for one row selected by a unique criterion.
 pub struct Update<'a, M: Model> {
     client: &'a Client,
     where_input: M::WhereUniqueInput,
@@ -743,6 +801,7 @@ pub struct Update<'a, M: Model> {
 }
 
 impl<'a, M: Model> Update<'a, M> {
+    /// Create an update builder for `client`.
     pub fn new(client: &'a Client, where_input: M::WhereUniqueInput) -> Self {
         Self {
             client,
@@ -753,17 +812,20 @@ impl<'a, M: Model> Update<'a, M> {
     }
 
     #[must_use]
+    /// Set update fields.
     pub fn data(mut self, data: M::UpdateInput) -> Self {
         self.data = Some(data);
         self
     }
 
     #[must_use]
+    /// Load a relation for the returned rows.
     pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
         self.include = Some(input.into());
         self
     }
 
+    /// Execute and return the updated row.
     pub async fn exec(self) -> Result<M, Error> {
         let data = self
             .data
@@ -802,6 +864,7 @@ impl<'a, M: Model> Update<'a, M> {
     }
 }
 
+/// `update_many` builder for rows matching filters.
 pub struct UpdateMany<'a, M: Model> {
     client: &'a Client,
     where_input: Option<M::WhereInput>,
@@ -810,6 +873,7 @@ pub struct UpdateMany<'a, M: Model> {
 }
 
 impl<'a, M: Model> UpdateMany<'a, M> {
+    /// Create a filtered update builder for `client`.
     pub fn new(client: &'a Client) -> Self {
         Self {
             client,
@@ -820,23 +884,27 @@ impl<'a, M: Model> UpdateMany<'a, M> {
     }
 
     #[must_use]
+    /// Add a generated `WhereInput` filter.
     pub fn where_(mut self, input: M::WhereInput) -> Self {
         self.where_input = Some(input);
         self
     }
 
     #[must_use]
+    /// Add a column condition. Multiple filters are combined with AND.
     pub fn filter(mut self, condition: Condition<M>) -> Self {
         self.conditions.push(condition);
         self
     }
 
     #[must_use]
+    /// Set update fields.
     pub fn data(mut self, data: M::UpdateInput) -> Self {
         self.data = Some(data);
         self
     }
 
+    /// Execute and return the number of updated rows.
     pub async fn exec(self) -> Result<u64, Error> {
         let data = self
             .data
@@ -862,6 +930,7 @@ impl<'a, M: Model> UpdateMany<'a, M> {
     }
 }
 
+/// `delete` builder for one row selected by a unique criterion.
 pub struct Delete<'a, M: Model> {
     client: &'a Client,
     where_input: M::WhereUniqueInput,
@@ -869,6 +938,7 @@ pub struct Delete<'a, M: Model> {
 }
 
 impl<'a, M: Model> Delete<'a, M> {
+    /// Create a delete builder for `client`.
     pub fn new(client: &'a Client, where_input: M::WhereUniqueInput) -> Self {
         Self {
             client,
@@ -878,11 +948,13 @@ impl<'a, M: Model> Delete<'a, M> {
     }
 
     #[must_use]
+    /// Load a relation for the returned rows.
     pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
         self.include = Some(input.into());
         self
     }
 
+    /// Execute and return the deleted row.
     pub async fn exec(self) -> Result<M, Error> {
         let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 96);
         builder.push("DELETE FROM ");
@@ -905,6 +977,7 @@ impl<'a, M: Model> Delete<'a, M> {
     }
 }
 
+/// `delete_many` builder for rows matching filters.
 pub struct DeleteMany<'a, M: Model> {
     client: &'a Client,
     where_input: Option<M::WhereInput>,
@@ -912,6 +985,7 @@ pub struct DeleteMany<'a, M: Model> {
 }
 
 impl<'a, M: Model> DeleteMany<'a, M> {
+    /// Create a filtered delete builder for `client`.
     pub fn new(client: &'a Client) -> Self {
         Self {
             client,
@@ -921,17 +995,20 @@ impl<'a, M: Model> DeleteMany<'a, M> {
     }
 
     #[must_use]
+    /// Add a generated `WhereInput` filter.
     pub fn where_(mut self, input: M::WhereInput) -> Self {
         self.where_input = Some(input);
         self
     }
 
     #[must_use]
+    /// Add a column condition. Multiple filters are combined with AND.
     pub fn filter(mut self, condition: Condition<M>) -> Self {
         self.conditions.push(condition);
         self
     }
 
+    /// Execute and return the number of deleted rows.
     pub async fn exec(self) -> Result<u64, Error> {
         let mut builder = SqlBuilder::with_capacity(self.client.dialect(), 64);
         builder.push("DELETE FROM ");
@@ -941,6 +1018,7 @@ impl<'a, M: Model> DeleteMany<'a, M> {
     }
 }
 
+/// `count` builder.
 pub struct Count<'a, M: Model> {
     client: &'a Client,
     where_input: Option<M::WhereInput>,
@@ -950,6 +1028,7 @@ pub struct Count<'a, M: Model> {
 }
 
 impl<'a, M: Model> Count<'a, M> {
+    /// Create a count builder for `client`.
     pub fn new(client: &'a Client) -> Self {
         Self {
             client,
@@ -961,29 +1040,34 @@ impl<'a, M: Model> Count<'a, M> {
     }
 
     #[must_use]
+    /// Add a generated `WhereInput` filter.
     pub fn where_(mut self, input: M::WhereInput) -> Self {
         self.where_input = Some(input);
         self
     }
 
     #[must_use]
+    /// Add a column condition. Multiple filters are combined with AND.
     pub fn filter(mut self, condition: Condition<M>) -> Self {
         self.conditions.push(condition);
         self
     }
 
     #[must_use]
+    /// Limit the number of returned rows.
     pub fn take(mut self, value: i64) -> Self {
         self.take = Some(value);
         self
     }
 
     #[must_use]
+    /// Skip the first rows.
     pub fn skip(mut self, value: i64) -> Self {
         self.skip = Some(value);
         self
     }
 
+    /// Execute and return the number of matching rows after slicing.
     pub async fn exec(self) -> Result<i64, Error> {
         if self.take.is_some_and(|take| take < 0) {
             return Err(Error::InvalidQuery(
@@ -1028,6 +1112,7 @@ impl<'a, M: Model> Count<'a, M> {
     }
 }
 
+/// `upsert` builder that creates when the unique lookup misses.
 pub struct Upsert<'a, M: Model> {
     client: &'a Client,
     where_input: M::WhereUniqueInput,
@@ -1037,6 +1122,7 @@ pub struct Upsert<'a, M: Model> {
 }
 
 impl<'a, M: Model> Upsert<'a, M> {
+    /// Create an upsert builder from a unique lookup, create data, and update data.
     pub fn new(
         client: &'a Client,
         where_input: M::WhereUniqueInput,
@@ -1053,11 +1139,13 @@ impl<'a, M: Model> Upsert<'a, M> {
     }
 
     #[must_use]
+    /// Load a relation for the returned rows.
     pub fn include<I: Into<M::Include>>(mut self, input: I) -> Self {
         self.include = Some(input.into());
         self
     }
 
+    /// Execute the upsert and return the stored row.
     pub async fn exec(self) -> Result<M, Error> {
         let create_columns = columns_for::<M::CreateInput>(self.create.mask());
         if create_columns.is_empty() {

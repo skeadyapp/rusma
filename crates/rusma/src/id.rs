@@ -12,10 +12,12 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 const BASE36: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 const NANOID_ALPHABET: &[u8] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
+/// Generate a random UUID v4 string.
 pub fn uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// Generate a time-ordered UUID v7 string.
 pub fn uuid_v7() -> String {
     uuid::Uuid::now_v7().to_string()
 }
@@ -41,6 +43,7 @@ pub fn cuid2() -> String {
     cuid2_with_length(24)
 }
 
+/// Generate a CUID2 with the given length. The first character is an ASCII letter.
 pub fn cuid2_with_length(length: usize) -> String {
     let length = length.clamp(2, 32);
     let mut random = [0_u8; 32];
@@ -76,6 +79,7 @@ pub fn nanoid() -> String {
     nanoid_with_length(21)
 }
 
+/// Generate a Nano ID with the given length using the standard alphabet.
 pub fn nanoid_with_length(length: usize) -> String {
     let length = length.clamp(1, 256);
     let mut bytes = vec![0_u8; length];

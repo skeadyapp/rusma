@@ -38,6 +38,7 @@ pub(crate) enum Conn {
 }
 
 #[derive(Clone)]
+/// Database client backed by a SQLite or PostgreSQL connection pool.
 pub struct Client {
     pub(crate) conn: Arc<Conn>,
 }
@@ -50,15 +51,22 @@ pub struct Client {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PgSslMode {
+    /// Disable TLS.
     Disable,
+    /// Try TLS and fall back to plaintext.
     Allow,
+    /// Prefer TLS and fall back to plaintext.
     Prefer,
+    /// Require TLS without verifying the certificate.
     Require,
+    /// Require TLS and verify the certificate authority.
     VerifyCa,
+    /// Require TLS and verify the certificate and host name.
     VerifyFull,
 }
 
 impl PgSslMode {
+    /// Return the libpq `sslmode` name.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Disable => "disable",
@@ -111,8 +119,11 @@ impl FromStr for PgSslMode {
 #[non_exhaustive]
 pub enum SqliteSynchronous {
     #[default]
+    /// Durable commits; the default.
     Full,
+    /// Faster WAL commits; a power loss can drop the last transactions.
     Normal,
+    /// Skip syncs; a crash or power loss can corrupt the database.
     Off,
 }
 
@@ -125,10 +136,15 @@ pub enum SqliteSynchronous {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ClientOptions {
+    /// Maximum connections in the pool. In-memory SQLite always uses one.
     pub max_connections: u32,
+    /// Maximum time to wait for a pooled connection.
     pub acquire_timeout: Duration,
+    /// Ping a connection on every checkout. Off by default.
     pub test_before_acquire: bool,
+    /// Ping a pooled connection only after it has been idle this long.
     pub idle_ping_after: Duration,
+    /// SQLite `PRAGMA synchronous` level for file databases.
     pub sqlite_synchronous: SqliteSynchronous,
     /// Open SQLite without write access or schema side effects.
     pub sqlite_read_only: bool,
@@ -154,45 +170,54 @@ impl Default for ClientOptions {
 }
 
 impl ClientOptions {
+    /// Create options with the default pool settings.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Set the maximum number of pooled connections.
     pub fn with_max_connections(mut self, value: u32) -> Self {
         self.max_connections = value;
         self
     }
 
+    /// Set the timeout for acquiring a pooled connection.
     pub fn with_acquire_timeout(mut self, value: Duration) -> Self {
         self.acquire_timeout = value;
         self
     }
 
+    /// Enable or disable connection health checks on every checkout.
     pub fn with_test_before_acquire(mut self, value: bool) -> Self {
         self.test_before_acquire = value;
         self
     }
 
+    /// Set how long an idle connection may sit before the next checkout pings it.
     pub fn with_idle_ping_after(mut self, value: Duration) -> Self {
         self.idle_ping_after = value;
         self
     }
 
+    /// Set the SQLite synchronous mode.
     pub fn with_sqlite_synchronous(mut self, value: SqliteSynchronous) -> Self {
         self.sqlite_synchronous = value;
         self
     }
 
+    /// Open SQLite databases without write access.
     pub fn with_sqlite_read_only(mut self, value: bool) -> Self {
         self.sqlite_read_only = value;
         self
     }
 
+    /// Override PostgreSQL `sslmode` from the connection URL.
     pub fn with_pg_ssl_mode(mut self, value: Option<PgSslMode>) -> Self {
         self.pg_ssl_mode = value;
         self
     }
 
+    /// Set the PEM root certificate used to verify PostgreSQL TLS.
     pub fn with_pg_ssl_root_cert(mut self, value: Option<PathBuf>) -> Self {
         self.pg_ssl_root_cert = value;
         self
@@ -208,10 +233,12 @@ impl std::fmt::Debug for Client {
 }
 
 impl Client {
+    /// Connect using the default pool options.
     pub async fn connect(url: &str) -> Result<Self, Error> {
         Self::connect_with(url, ClientOptions::default()).await
     }
 
+    /// Connect using the given pool options.
     pub async fn connect_with(url: &str, options: ClientOptions) -> Result<Self, Error> {
         let url = url.trim();
         if url.is_empty() {
@@ -295,6 +322,7 @@ impl Client {
         )))
     }
 
+    /// Return the SQL dialect of the connected database.
     pub fn dialect(&self) -> Dialect {
         match &*self.conn {
             Conn::Postgres(_) | Conn::PostgresTx(_) | Conn::PostgresHeld(_) => Dialect::Postgres,
@@ -326,14 +354,17 @@ impl Client {
         }
     }
 
+    /// Return whether this client is a transaction.
     pub fn is_transaction(&self) -> bool {
         matches!(&*self.conn, Conn::PostgresTx(_) | Conn::SqliteTx(_))
     }
 
+    /// Return whether this client owns a single checked-out connection.
     pub fn is_dedicated(&self) -> bool {
         matches!(&*self.conn, Conn::PostgresHeld(_) | Conn::SqliteHeld(_))
     }
 
+    /// Begin a transaction. Nested transactions are not supported.
     pub async fn begin(&self) -> Result<Transaction, Error> {
         let conn = match &*self.conn {
             Conn::Postgres(pool) => Conn::PostgresTx(Mutex::new(Some(
@@ -474,6 +505,7 @@ impl Client {
         }
     }
 
+    /// Execute a query builder and decode all rows as models.
     pub async fn fetch_models<M: Model>(&self, builder: SqlBuilder) -> Result<Vec<M>, Error> {
         let (sql, params) = builder.finish();
         let rows = self.fetch_rows(&sql, params).await?;
@@ -707,6 +739,7 @@ impl Client {
         }
     }
 
+    /// Execute a query builder and decode at most one row as a model.
     pub async fn fetch_one_model<M: Model>(&self, builder: SqlBuilder) -> Result<Option<M>, Error> {
         let (sql, params) = builder.finish();
         match self.fetch_row(&sql, params).await? {
@@ -715,17 +748,20 @@ impl Client {
         }
     }
 
+    /// Execute a query builder and return the first column of the first row as `i64`.
     pub async fn fetch_one_scalar_i64(&self, builder: SqlBuilder) -> Result<i64, Error> {
         let (sql, params) = builder.finish();
         let row = self.fetch_row(&sql, params).await?.ok_or(Error::NotFound)?;
         row.get_i64(0)
     }
 
+    /// Execute a statement builder and return the number of affected rows.
     pub async fn execute_builder(&self, builder: SqlBuilder) -> Result<u64, Error> {
         let (sql, params) = builder.finish();
         self.execute_sql(&sql, params).await
     }
 
+    /// Start a raw SQL query. Values must be passed with [`RawQuery::bind`].
     pub fn query_raw<'a>(&'a self, sql: &str) -> RawQuery<'a> {
         RawQuery {
             client: self,
@@ -740,19 +776,23 @@ impl Client {
     }
 }
 
+/// An open transaction. Derefs to [`Client`] for executing queries.
 pub struct Transaction {
     client: Client,
 }
 
 impl Transaction {
+    /// Return a cheap handle to the client inside this transaction.
     pub fn client(&self) -> Client {
         self.client.clone()
     }
 
+    /// Commit the transaction.
     pub async fn commit(self) -> Result<(), Error> {
         self.client.finish_transaction(true).await
     }
 
+    /// Roll back the transaction.
     pub async fn rollback(self) -> Result<(), Error> {
         self.client.finish_transaction(false).await
     }
@@ -796,6 +836,7 @@ impl Client {
     }
 }
 
+/// A raw SQL query with bound parameters.
 pub struct RawQuery<'a> {
     client: &'a Client,
     sql: String,
@@ -803,16 +844,19 @@ pub struct RawQuery<'a> {
 }
 
 impl<'a> RawQuery<'a> {
+    /// Bind one parameter. Placeholder syntax follows the database dialect.
     pub fn bind(mut self, value: impl IntoParam) -> Self {
         self.params.push(value.into_param());
         self
     }
 
+    /// Execute the query and decode all rows as `T`.
     pub async fn fetch_all<T: FromRusmaRow>(self) -> Result<Vec<T>, Error> {
         let rows = self.client.fetch_rows(&self.sql, self.params).await?;
         rows.iter().map(T::from_rusma_row).collect()
     }
 
+    /// Execute the query and decode at most one row as `T`.
     pub async fn fetch_one<T: FromRusmaRow>(self) -> Result<Option<T>, Error> {
         match self.client.fetch_row(&self.sql, self.params).await? {
             Some(row) => Ok(Some(T::from_rusma_row(&row)?)),
@@ -820,12 +864,15 @@ impl<'a> RawQuery<'a> {
         }
     }
 
+    /// Execute the statement and return the number of affected rows.
     pub async fn execute(self) -> Result<u64, Error> {
         self.client.execute_sql(&self.sql, self.params).await
     }
 }
 
+/// A value that can be bound as a query parameter.
 pub trait IntoParam {
+    /// Convert this value into a runtime parameter.
     fn into_param(self) -> Param;
 
     /// Null value carrying this type, used when binding `None`.

@@ -699,10 +699,11 @@ fn check_prisma_fails_when_prisma_is_missing() {
         "datasource db {\n  provider = \"sqlite\"\n}\n\nmodel User {\n  id Int @id\n}\n",
     )
     .unwrap();
+    let empty_path = temp_dir("prisma-missing-path");
     let output = Command::new(env!("CARGO_BIN_EXE_rusma"))
         .args(["check", "--prisma"])
         .current_dir(&dir)
-        .env("PATH", "")
+        .env("PATH", &empty_path)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
@@ -712,6 +713,7 @@ fn check_prisma_fails_when_prisma_is_missing() {
         stderr(&output)
     );
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&empty_path);
 }
 
 #[cfg(windows)]
