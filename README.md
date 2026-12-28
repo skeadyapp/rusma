@@ -1,5 +1,10 @@
 # Rusma
 
+[![crates.io](https://img.shields.io/crates/v/rusma.svg)](https://crates.io/crates/rusma)
+[![docs.rs](https://img.shields.io/docsrs/rusma)](https://docs.rs/rusma)
+[![CI](https://github.com/skeadyapp/rusma/actions/workflows/ci.yml/badge.svg)](https://github.com/skeadyapp/rusma/actions/workflows/ci.yml)
+[![license](https://img.shields.io/crates/l/rusma.svg)](https://github.com/skeadyapp/rusma#license)
+
 A schema-driven ORM for Rust. Keep `schema.prisma` as the source of truth, run `rusma generate`, and use typed Rust queries that run on sqlx.
 
 Rusma currently supports SQLite and PostgreSQL, with a Prisma-shaped `query!` macro and a lower-level column API.
