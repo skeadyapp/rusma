@@ -1293,3 +1293,120 @@ fn generate_cleans_temp_files_and_reports_partially_replaced_files() {
     assert!(dir.join("src/rusma/models.rs").is_file());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn migrate_deploy_rejects_a_newer_database() {
+    let dir = temp_dir("newer-database");
+    let output = run(&dir, &["init"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run(&dir, &["migrate", "dev", "--name", "init"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let migrations = dir.join("prisma/migrations");
+    let migration = fs::read_dir(&migrations)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let stored = dir.join("stored-migration");
+    fs::rename(&migration, &stored).unwrap();
+
+    let output = run(&dir, &["migrate", "deploy"]);
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let error = stderr(&output);
+    assert!(error.contains("database has applied migration"), "{error}");
+    assert!(error.contains("not embedded"), "{error}");
+
+    fs::rename(&stored, &migration).unwrap();
+    let output = run(&dir, &["migrate", "deploy"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("0 migration(s) applied"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn two_migrate_deploy_processes_apply_once() {
+    use std::process::Stdio;
+
+    let dir = temp_dir("two-deploy");
+    fs::write(
+        dir.join("rusma.toml"),
+        "[database]\nurl = \"sqlite:dev.db\"\n",
+    )
+    .unwrap();
+    let first_id = "20260101000000_a";
+    let second_id = "20260101000001_b";
+    for (id, table) in [(first_id, "table_a"), (second_id, "table_b")] {
+        let migration = dir.join("prisma/migrations").join(id);
+        fs::create_dir_all(&migration).unwrap();
+        fs::write(
+            migration.join("migration.sql"),
+            format!("CREATE TABLE \"{table}\" (\"id\" INTEGER PRIMARY KEY);\n"),
+        )
+        .unwrap();
+    }
+    let db_url = format!(
+        "sqlite:{}",
+        dir.join("dev.db").to_string_lossy().replace('\\', "/")
+    );
+    let db = rusma::Client::connect(&db_url).await.expect("connect");
+    let held = db.connection().await.expect("held connection");
+    held.execute("BEGIN IMMEDIATE").await.unwrap();
+
+    let first = Command::new(env!("CARGO_BIN_EXE_rusma"))
+        .args(["migrate", "deploy"])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let second = Command::new(env!("CARGO_BIN_EXE_rusma"))
+        .args(["migrate", "deploy"])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    held.execute("ROLLBACK").await.unwrap();
+    drop(held);
+    db.close().await;
+
+    let first = first.wait_with_output().unwrap();
+    let second = second.wait_with_output().unwrap();
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert!(second.status.success(), "{}", stderr(&second));
+    let mut applied = Vec::new();
+    for output in [&first, &second] {
+        for line in stdout(output).lines() {
+            if let Some(id) = line.strip_prefix("applied ") {
+                applied.push(id.to_string());
+            }
+        }
+    }
+    applied.sort();
+    assert_eq!(applied, [first_id, second_id], "{applied:?}");
+
+    let db = rusma::Client::connect(&db_url).await.expect("reconnect");
+    for table in ["table_a", "table_b"] {
+        let (count,): (i64,) = db
+            .query_raw("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?")
+            .bind(table.to_string())
+            .fetch_one()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count, 1, "{table}");
+    }
+    let (history_count,): (i64,) = db
+        .query_raw("SELECT COUNT(*) FROM \"_rusma_migrations\"")
+        .fetch_one()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(history_count, 2);
+    db.close().await;
+
+    let _ = fs::remove_dir_all(&dir);
+}

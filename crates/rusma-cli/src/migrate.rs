@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+use rusma::migrate::{Migration, apply};
 use rusma::{Client, Dialect};
 use rusma_schema::ddl::{
     Column, ColumnType, EnumType, ForeignKey, Index, IndexColumn, Table, quote,
@@ -181,7 +182,7 @@ fn table_from_model(model: &Model, schema: &Schema, provider: Provider) -> Resul
         if provider == Provider::Postgresql && name.len() > 63 {
             // PostgreSQL identifiers are limited to 63 bytes. Keep a readable
             // prefix and a stable hash so the name stays unique.
-            let hash = checksum(&name);
+            let hash = sha256_hex(&name);
             name = truncate_bytes(name, 54);
             name.push('_');
             name.push_str(&hash[..8]);
@@ -1153,17 +1154,6 @@ fn scan_trigger_depth(sql: &str, mut i: usize, depth: &mut usize) {
     }
 }
 
-pub async fn ensure_history(client: &Client) -> Result<(), String> {
-    client
-        .execute(
-            "CREATE TABLE IF NOT EXISTS \"_rusma_migrations\" (\
-             \"id\" TEXT PRIMARY KEY, \"checksum\" TEXT NOT NULL, \"applied_at\" TEXT NOT NULL)",
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
 async fn history_exists(client: &Client) -> Result<bool, String> {
     let query = match client.dialect() {
         Dialect::Postgres => {
@@ -1197,11 +1187,18 @@ pub async fn applied_migrations(client: &Client) -> Result<Vec<String>, String> 
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
-pub async fn migration_history(client: &Client) -> Result<Vec<(String, String)>, String> {
-    ensure_history(client).await?;
-    client
-        .query_raw("SELECT \"id\", \"checksum\" FROM \"_rusma_migrations\" ORDER BY \"id\"")
-        .fetch_all()
+pub async fn apply_loaded(client: &Client, root: &Path) -> Result<Vec<String>, String> {
+    let mut loaded = Vec::new();
+    for (id, directory) in migration_dirs(root) {
+        let sql = fs::read_to_string(directory.join("migration.sql"))
+            .map_err(|error| format!("cannot read {id}: {error}"))?;
+        loaded.push((id, sql));
+    }
+    let migrations = loaded
+        .iter()
+        .map(|(id, sql)| Migration::new(id.as_str(), sql.as_str()))
+        .collect::<Vec<_>>();
+    apply(client, &migrations)
         .await
         .map_err(|error| error.to_string())
 }
@@ -1216,39 +1213,6 @@ pub async fn apply_statements(client: &Client, statements: &[String]) -> Result<
             .await
             .map_err(|error| format!("failed to apply `{}`: {error}", short(statement)))?;
     }
-    Ok(())
-}
-
-pub async fn apply_migration(client: &Client, id: &str, sql: &str) -> Result<(), String> {
-    ensure_history(client).await?;
-    let transaction = client.begin().await.map_err(|error| error.to_string())?;
-    for statement in split_sql(sql) {
-        transaction
-            .execute(&statement)
-            .await
-            .map_err(|error| format!("failed to apply `{}`: {error}", short(&statement)))?;
-    }
-    let checksum = checksum(sql);
-    let applied_at = chrono::Utc::now().to_rfc3339();
-    let placeholders = match client.dialect() {
-        Dialect::Postgres => "$1, $2, $3",
-        Dialect::Sqlite => "?, ?, ?",
-        _ => return Err("unsupported database dialect".into()),
-    };
-    transaction
-        .query_raw(&format!(
-            "INSERT INTO \"_rusma_migrations\" (\"id\", \"checksum\", \"applied_at\") VALUES ({placeholders})"
-        ))
-        .bind(id)
-        .bind(checksum)
-        .bind(applied_at)
-        .execute()
-        .await
-        .map_err(|error| error.to_string())?;
-    transaction
-        .commit()
-        .await
-        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -1333,49 +1297,14 @@ pub fn remove_migration(root: &Path, id: &str) -> Result<(), String> {
     fs::remove_dir_all(root.join("prisma/migrations").join(id)).map_err(|error| error.to_string())
 }
 
-pub fn checksum(sql: &str) -> String {
-    // Trailing whitespace differs between an in-memory statement list and the
-    // file it was written to. Both sides hash the same trimmed text.
-    let digest = rusma::id::sha256(sql.trim_end().as_bytes());
+fn sha256_hex(value: &str) -> String {
+    let digest = rusma::id::sha256(value.as_bytes());
     let mut out = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write as _;
         let _ = write!(out, "{byte:02x}");
     }
     out
-}
-
-/// The pre-1.0 checksum format, kept so existing `_rusma_migrations` rows can
-/// be verified and upgraded instead of being reported as modified.
-pub fn legacy_checksum(sql: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in sql.trim_end().bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
-}
-
-pub fn legacy_checksum_matches(stored: &str, sql: &str) -> bool {
-    stored.len() == 16
-        && stored.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && stored.eq_ignore_ascii_case(&legacy_checksum(sql))
-}
-
-pub async fn update_checksum(client: &Client, id: &str, checksum: &str) -> Result<(), String> {
-    let statement = match client.dialect() {
-        Dialect::Postgres => "UPDATE \"_rusma_migrations\" SET \"checksum\" = $1 WHERE \"id\" = $2",
-        Dialect::Sqlite => "UPDATE \"_rusma_migrations\" SET \"checksum\" = ? WHERE \"id\" = ?",
-        _ => return Err("unsupported database dialect".into()),
-    };
-    client
-        .query_raw(statement)
-        .bind(checksum)
-        .bind(id)
-        .execute()
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(())
 }
 
 fn short(sql: &str) -> String {
@@ -1471,32 +1400,6 @@ mod tests {
             assert!(parts[0].ends_with("END"), "{prefix}: {parts:?}");
             assert_eq!(parts[1], "SELECT 1");
         }
-    }
-
-    #[test]
-    fn checksum_is_sha256_hex() {
-        let digest = checksum("SELECT 1;");
-        assert_eq!(digest.len(), 64);
-        assert!(digest.chars().all(|ch| ch.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn checksum_ignores_trailing_whitespace() {
-        assert_eq!(checksum("SELECT 1;"), checksum("SELECT 1;\n\n"));
-        assert_ne!(checksum("SELECT 1;"), checksum("SELECT 2;"));
-    }
-
-    #[test]
-    fn legacy_checksum_matches_fnv1a_and_only_accepts_matching_files() {
-        assert_eq!(legacy_checksum(""), "cbf29ce484222325");
-        assert_eq!(legacy_checksum("a"), "af63dc4c8601ec8c");
-        let legacy = legacy_checksum("SELECT 1;");
-        assert!(legacy_checksum_matches(&legacy, "SELECT 1;\n"));
-        assert!(!legacy_checksum_matches(&legacy, "SELECT 2;"));
-        assert!(!legacy_checksum_matches(
-            &checksum("SELECT 1;"),
-            "SELECT 1;"
-        ));
     }
 
     #[test]
@@ -1638,7 +1541,13 @@ mod tests {
             client.execute(statement).await.expect(statement);
         }
 
-        ensure_history(&client).await.expect("history");
+        client
+            .execute(
+                "CREATE TABLE IF NOT EXISTS \"_rusma_migrations\" (\
+                 \"id\" TEXT PRIMARY KEY, \"checksum\" TEXT NOT NULL, \"applied_at\" TEXT NOT NULL)",
+            )
+            .await
+            .expect("history");
         let tables = introspect(&client, Provider::Postgresql)
             .await
             .expect("introspect excludes migration history");

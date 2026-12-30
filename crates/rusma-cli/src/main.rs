@@ -1,7 +1,6 @@
 mod config;
 mod migrate;
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -559,14 +558,14 @@ async fn migrate_dev(config: &Config, schema_path: &Path, url: &str, args: &[Str
         return 0;
     }
     let statements = diff.statements;
-    let (id, sql) = match migrate::write_migration(&config.root, &name, &statements) {
+    let (id, _) = match migrate::write_migration(&config.root, &name, &statements) {
         Ok(migration) => migration,
         Err(error) => {
             eprintln!("cannot write migration: {error}");
             return 5;
         }
     };
-    if let Err(error) = migrate::apply_migration(&client, &id, &sql).await {
+    if let Err(error) = migrate::apply_loaded(&client, &config.root).await {
         eprintln!("migration failed: {error}");
         // The migration never reached history, so leave no file behind for a
         // later deploy to pick up.
@@ -591,53 +590,17 @@ async fn migrate_deploy(config: &Config, url: &str) -> i32 {
             return 4;
         }
     };
-    let history = match migrate::migration_history(&client).await {
-        Ok(history) => history,
+    let applied = match migrate::apply_loaded(&client, &config.root).await {
+        Ok(applied) => applied,
         Err(error) => {
-            eprintln!("cannot read migration history: {error}");
+            eprintln!("migration failed: {error}");
             return 5;
         }
     };
-    let stored: BTreeMap<&str, &str> = history
-        .iter()
-        .map(|(id, checksum)| (id.as_str(), checksum.as_str()))
-        .collect();
-    let mut pending = Vec::new();
-    for (id, directory) in migrate::migration_dirs(&config.root) {
-        let sql = match fs::read_to_string(directory.join("migration.sql")) {
-            Ok(sql) => sql,
-            Err(error) => {
-                eprintln!("cannot read {id}: {error}");
-                return 5;
-            }
-        };
-        if let Some(checksum) = stored.get(id.as_str()) {
-            let current = migrate::checksum(&sql);
-            if *checksum == current {
-                continue;
-            }
-            if migrate::legacy_checksum_matches(checksum, &sql) {
-                if let Err(error) = migrate::update_checksum(&client, &id, &current).await {
-                    eprintln!("cannot upgrade the checksum for {id}: {error}");
-                    return 5;
-                }
-                continue;
-            }
-            eprintln!("migration {id} was modified after it was applied");
-            return 5;
-        }
-        pending.push((id, sql));
-    }
-    let mut count = 0;
-    for (id, sql) in pending {
-        if let Err(error) = migrate::apply_migration(&client, &id, &sql).await {
-            eprintln!("failed to apply {id}: {error}");
-            return 5;
-        }
+    for id in &applied {
         println!("applied {id}");
-        count += 1;
     }
-    println!("{count} migration(s) applied.");
+    println!("{} migration(s) applied.", applied.len());
     0
 }
 
