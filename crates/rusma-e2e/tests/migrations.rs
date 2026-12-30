@@ -483,3 +483,96 @@ async fn concurrent_sqlite_clients_split_or_serialize_migrations() {
     drop(gate);
     cleanup(&path);
 }
+
+#[tokio::test]
+async fn postgres_concurrent_apply_serializes_and_tracks_history() {
+    let Ok(url) = std::env::var("RUSMA_TEST_PG_URL") else {
+        eprintln!("skipping: RUSMA_TEST_PG_URL is not set");
+        return;
+    };
+    let admin = Client::connect(&url).await.unwrap();
+    for statement in [
+        "DROP TABLE IF EXISTS \"migration_b\"",
+        "DROP TABLE IF EXISTS \"migration_a\"",
+        "DROP TABLE IF EXISTS \"_rusma_migrations\"",
+    ] {
+        admin.execute(statement).await.unwrap();
+    }
+
+    let first = Client::connect(&url).await.unwrap();
+    let second = Client::connect(&url).await.unwrap();
+    let migrations = [
+        Migration::new(
+            "001_a",
+            "SELECT pg_sleep(0.2);\nCREATE TABLE \"migration_a\" (\"id\" INTEGER PRIMARY KEY);\nINSERT INTO \"migration_a\" (\"id\") VALUES (1);",
+        ),
+        Migration::new(
+            "002_b",
+            "SELECT pg_sleep(0.2);\nCREATE TABLE \"migration_b\" (\"id\" INTEGER PRIMARY KEY);\nINSERT INTO \"migration_b\" (\"id\") VALUES (1);",
+        ),
+    ];
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let first_barrier = barrier.clone();
+    let first_task = tokio::spawn(async move {
+        first_barrier.wait().await;
+        apply(&first, &migrations).await
+    });
+    let second_task = tokio::spawn(async move {
+        barrier.wait().await;
+        apply(&second, &migrations).await
+    });
+
+    let first_applied = tokio::time::timeout(Duration::from_secs(10), first_task)
+        .await
+        .expect("first postgres apply timed out")
+        .expect("first postgres apply task")
+        .expect("first postgres apply result");
+    let second_applied = tokio::time::timeout(Duration::from_secs(10), second_task)
+        .await
+        .expect("second postgres apply timed out")
+        .expect("second postgres apply task")
+        .expect("second postgres apply result");
+    let mut union = first_applied
+        .iter()
+        .chain(second_applied.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    union.sort();
+    assert_eq!(union, ["001_a", "002_b"]);
+
+    for table in ["migration_a", "migration_b"] {
+        let rows: Vec<(i32,)> = admin
+            .query_raw(&format!("SELECT \"id\" FROM \"{table}\""))
+            .fetch_all()
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{table}: {rows:?}");
+        assert_eq!(rows[0].0, 1);
+    }
+    let history: Vec<(String, String)> = admin
+        .query_raw("SELECT \"id\", \"checksum\" FROM \"_rusma_migrations\" ORDER BY \"id\"")
+        .fetch_all()
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].0, "001_a");
+    assert_eq!(history[1].0, "002_b");
+    for (id, checksum) in &history {
+        assert_eq!(checksum.len(), 64, "{}: {checksum}", id);
+        assert!(
+            checksum
+                .chars()
+                .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch)),
+            "{id}: {checksum}"
+        );
+    }
+
+    for statement in [
+        "DROP TABLE IF EXISTS \"migration_b\"",
+        "DROP TABLE IF EXISTS \"migration_a\"",
+        "DROP TABLE IF EXISTS \"_rusma_migrations\"",
+    ] {
+        admin.execute(statement).await.unwrap();
+    }
+    drop(admin);
+}

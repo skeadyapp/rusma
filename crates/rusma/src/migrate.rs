@@ -67,6 +67,19 @@ where
             .begin_migration()
             .await
             .map_err(classify_begin_error)?;
+        if transaction.dialect() == Dialect::Postgres {
+            // The lock is transaction-scoped and released by commit or rollback.
+            // READ COMMITTED starts a new snapshot for the history query below,
+            // so it observes commits made by the previous lock holder.
+            transaction
+                .execute("SELECT pg_advisory_xact_lock(1381254477, 1296648018)")
+                .await
+                .map_err(|error| {
+                    Error::Migration(format!(
+                        "cannot acquire PostgreSQL migration advisory lock: {error}"
+                    ))
+                })?;
+        }
         let history = load_history(&transaction).await?;
         let next = match &history {
             Some(rows) => validate_history(&transaction, &ordered, rows).await?,
