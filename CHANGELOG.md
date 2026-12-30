@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.0-rc.2 - 2026-12-30
+
+### Added
+
+- `rusma::migrate::{Migration, apply}` for applying embedded migration SQL with `include_str!` at startup. `apply` works with the runtime `Client` and generated client wrappers, applies migrations in ascending ID order, and returns only the IDs applied by that call.
+- Serialized runtime migrations: SQLite takes the write lock with `BEGIN IMMEDIATE`, and PostgreSQL takes a transaction-scoped advisory lock before reading history. Concurrent clients wait for each other and skip migrations already applied.
+- `Error::MigrationLocked` for SQLite busy-family errors while starting a migration transaction, so callers can retry after another process finishes. SQL failures inside migrations remain `Error::Migration`.
+- `ClientOptions::with_sqlite_busy_timeout` (default five seconds) applied to every pooled SQLite connection through `SqliteConnectOptions`.
+- `Client::close` and generated client `close()` for explicit pool shutdown. Closing clears the shared pool for every clone and waits for running queries, transactions, and checked-out connections. The generated client also exposes `close()`.
+- Runtime history validation detects unknown applied IDs, non-contiguous history, and checksum mismatches, including when every embedded migration is already applied. Legacy 16-character FNV-1a checksums are upgraded inside the locked transaction.
+- CLI regressions cover `migrate deploy` rejecting a newer database and two `migrate deploy` processes applying migrations once.
+
+### Changed
+
+- `rusma migrate deploy` and `rusma migrate dev` now use the runtime migration engine, sharing SQL splitting, checksums, history validation, and transactions with `rusma::migrate::apply`. CLI migration failures exit with code 5.
+- `migrate dev` joins the full on-disk migration list before applying and removes only the directory written by that run when applying fails.
+- Runtime migration docs state that every migration runs inside a transaction: SQLite `VACUUM` and transaction-incompatible `PRAGMA`s, and PostgreSQL `CREATE INDEX CONCURRENTLY`, are unsupported in migration files.
+- SQLite connection options (`foreign_keys`, WAL for writable files, synchronous mode, and busy timeout) apply to every pooled connection, including connections created after startup.
+
 ## 0.1.0-rc.1 - 2026-12-27
 
 ### Added

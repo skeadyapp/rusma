@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "rusma"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "chrono",
  "rusma-macros",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "rusma-cli"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "chrono",
  "rusma",
@@ -989,14 +989,14 @@ dependencies = [
 
 [[package]]
 name = "rusma-codegen"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "rusma-schema",
 ]
 
 [[package]]
 name = "rusma-e2e"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "chrono",
  "rusma",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "rusma-macros"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "chrono",
  "proc-macro2",
@@ -1022,11 +1022,11 @@ dependencies = [
 
 [[package]]
 name = "rusma-schema"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 
 [[package]]
 name = "rusma-sql"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "chrono",
  "rust_decimal",

@@ -29,7 +29,7 @@ Requirements: Rust 1.94 or newer, and SQLite or PostgreSQL.
 Install the CLI:
 
 ```bash
-cargo install rusma-cli --version 0.1.0-rc.1
+cargo install rusma-cli --version 0.1.0-rc.2
 ```
 
 Create a project, generate Rust code, and apply the schema:
@@ -47,7 +47,7 @@ Add the runtime and an async runtime to `Cargo.toml`:
 
 ```toml
 [dependencies]
-rusma = "0.1.0-rc.1"
+rusma = "0.1.0-rc.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -84,6 +84,24 @@ async fn main() -> rusma::Result<()> {
 
 The generated module re-exports the runtime API, including `query!`, so `use rusma::*;` covers both generated types and runtime helpers. Rename the module in `rusma.toml` if your crate already uses the name `rusma` for something else.
 
+## Embedded migrations
+
+Embed migration SQL with `include_str!` and apply it at startup without the CLI:
+
+```rust
+const MIGRATIONS: &[rusma::migrate::Migration<'static>] = &[rusma::migrate::Migration::new(
+    "20261227120000_init",
+    include_str!("../prisma/migrations/20261227120000_init/migration.sql"),
+)];
+
+let applied = rusma::migrate::apply(&db, MIGRATIONS).await?;
+for id in applied {
+    println!("applied {id}");
+}
+```
+
+The runtime API and `rusma migrate` share history, checksums, and locks. SQLite migrations serialize with `BEGIN IMMEDIATE` and retry through `Error::MigrationLocked`; PostgreSQL uses an advisory lock. See [Migrations and introspection](docs/migrations.md) for transaction restrictions and concurrency details.
+
 More guides:
 
 - [Getting started](docs/getting-started.md)
@@ -102,7 +120,9 @@ More guides:
 - The column API (`user::email().contains(...)`, `and`, `or`, `not`, `include(user::posts())`) over the same query builders.
 - `find_many`, `find_first`, `find_unique`, `create`, `create_many`, `update`, `update_many`, `upsert`, `delete`, `delete_many`, and `count`.
 - One level of `include` for list and to-one relations, plus `select`/`omit` projections that return a generated local struct.
-- Interactive transactions, raw queries with bound parameters, and `ClientOptions` pool tuning.
+- Interactive transactions, raw queries with bound parameters, and `ClientOptions` pool tuning, including SQLite busy timeout and synchronous mode.
+- Embedded runtime migrations through `rusma::migrate::apply`, with the same history and locking as the CLI.
+- `Client::close` for explicit pool shutdown; closing any clone closes the shared pool and waits for checked-out connections.
 - SQLite and PostgreSQL runtime tests, including SQL injection and LIKE-pattern tests. PostgreSQL scalar arrays (`String[]`, `Int[]`, `Boolean[]`, and others) are supported.
 - Client-side `uuid()`, `uuid(7)`, `cuid()`, `cuid(2)`, `nanoid()`, and `nanoid(n)` defaults without extra dependencies.
 - Migration commands (`migrate dev`, `deploy`, `status`, `reset`), `db push`, `db pull`, and `import sql`.
@@ -190,7 +210,7 @@ for id in ids {
 
 ## API notes
 
-- `0.1.0-rc.1` is a release candidate. Pin the exact version until 1.0; the public API can still change between release candidates.
+- `0.1.0-rc.2` is a release candidate. Pin the exact version until 1.0; the public API can still change between release candidates.
 - Runtime enums (`Error`, `Param`, `NullType`, `SortOrder`, `QueryMode`, `PgSslMode`, `SqliteSynchronous`, `RelationKind`, `Dialect`, `Row`) are `#[non_exhaustive}`. Match them with a wildcard arm.
 - `ClientOptions` is `#[non_exhaustive]`; build it from `ClientOptions::new()` or `default()` with `with_*` methods. `rusma_codegen::Options` is also `#[non_exhaustive]`; use `Options::new()` and `single_file(bool)`.
 - Generated `*CreateInput` structs implement `Default` for struct-update syntax. Fields Prisma marks as required without a default receive placeholders (`String::new()`, zero numbers, `false`, `Utc::now()`, `Json::Null`, `Uuid::nil()`, `Vec::new()`). `query!` rejects omitted required fields at compile time; direct callers should set required fields explicitly.

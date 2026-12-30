@@ -8,7 +8,7 @@
 ## Install the CLI
 
 ```bash
-cargo install rusma-cli --version 0.1.0-rc.1
+cargo install rusma-cli --version 0.1.0-rc.2
 ```
 
 The package is `rusma-cli`; the installed binary is `rusma`.
@@ -61,20 +61,37 @@ For a library crate, use `pub mod rusma;` if downstream code needs the generated
 
 The generated root module re-exports the runtime API (`Client`, `Error`, filters, helper functions, and `query!`) alongside the generated types. That is why `use rusma::*;` works even though the module has the same name as the runtime crate.
 
+## Runtime migrations
+
+To apply migrations without the CLI, embed the SQL and call `rusma::migrate::apply` before using the database:
+
+```rust
+use rusma::migrate::Migration;
+
+const MIGRATIONS: &[Migration<'static>] = &[Migration::new(
+    "20261227120000_init",
+    include_str!("../prisma/migrations/20261227120000_init/migration.sql"),
+)];
+
+let applied = rusma::migrate::apply(&db, MIGRATIONS).await?;
+```
+
+The CLI and runtime API use the same `_rusma_migrations` history, checksums, and locks. Migrations run in ascending ID order, one transaction each, and `apply` returns only the IDs applied by that call. See [Migrations and introspection](migrations.md) for concurrency, retries, and transaction restrictions.
+
 ## Dependencies
 
 In the application crate:
 
 ```toml
 [dependencies]
-rusma = "0.1.0-rc.1"
+rusma = "0.1.0-rc.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
 `rusma` enables the `query!` macro and PostgreSQL TLS by default. If you only call generated builders, disable default features and turn on only what you need:
 
 ```toml
-rusma = { version = "0.1.0-rc.1", default-features = false }
+rusma = { version = "0.1.0-rc.2", default-features = false }
 ```
 
 Available features:
@@ -113,7 +130,7 @@ async fn main() -> rusma::Result<()> {
 }
 ```
 
-`Client::new` uses default pool settings. Use `Client::new_with_options` with a `ClientOptions` builder when you need different pool limits, idle ping interval, SQLite synchronous mode, or PostgreSQL TLS settings:
+`Client::new` uses default pool settings. Use `Client::new_with_options` with a `ClientOptions` builder when you need different pool limits, idle ping interval, SQLite synchronous mode, SQLite busy timeout, or PostgreSQL TLS settings:
 
 ```rust
 use std::time::Duration;
@@ -123,7 +140,8 @@ let options = ClientOptions::new()
     .with_max_connections(20)
     .with_acquire_timeout(Duration::from_secs(10))
     .with_idle_ping_after(Duration::from_secs(60))
-    .with_sqlite_synchronous(SqliteSynchronous::Normal);
+    .with_sqlite_synchronous(SqliteSynchronous::Normal)
+    .with_sqlite_busy_timeout(Duration::from_secs(5));
 
 let db = Client::new_with_options("sqlite:./dev.db", options).await?;
 ```
@@ -134,6 +152,8 @@ For sequential latency-sensitive work, hold one pooled connection:
 let conn = db.connection().await?;
 let user = conn.user().find_unique(UserWhereUniqueInput::id(1)).exec().await?;
 ```
+
+`Client` clones share one connection pool. Call `db.close().await` before switching workspaces or exiting: it closes the pool for every clone, and later queries through those clones fail. Closing waits for running queries, transactions, and connections checked out with `connection()` to finish or drop, so stop background work first and await `close` with a timeout. Dropping the last clone also closes the pool, but explicit close releases file locks promptly on Windows.
 
 ## Next steps
 

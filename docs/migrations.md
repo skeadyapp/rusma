@@ -14,6 +14,51 @@ History is stored in `_rusma_migrations(id, checksum, applied_at)`. `id` is the 
 
 Checksums protect applied migrations. If a file changes after it was applied, `migrate deploy` refuses to continue.
 
+## Runtime migrations
+
+Applications can apply the same migration files without the CLI. Embed the SQL with `include_str!` and call `rusma::migrate::apply` at startup:
+
+```rust
+use rusma::migrate::Migration;
+
+const MIGRATIONS: &[Migration<'static>] = &[
+    Migration::new(
+        "20261227120000_init",
+        include_str!("../prisma/migrations/20261227120000_init/migration.sql"),
+    ),
+    Migration::new(
+        "20261227120001_add_posts",
+        include_str!("../prisma/migrations/20261227120001_add_posts/migration.sql"),
+    ),
+];
+
+let applied = rusma::migrate::apply(&db, MIGRATIONS).await?;
+for id in applied {
+    println!("applied {id}");
+}
+```
+
+The CLI and the runtime API share `_rusma_migrations`, checksum rules, and locking, so both can run migrations against the same database. `apply` accepts the runtime `Client` or a generated client wrapper.
+
+Migrations run in ascending ID order. Empty or duplicate IDs fail before the database is touched. Each migration has its own transaction containing history lookup, validation, SQL execution, and the history insert. The return value lists only IDs applied by that call; IDs already applied, including by another process, are omitted. A failed migration rolls back only its own transaction, while earlier migrations stay applied, so a retry resumes where it stopped.
+
+Every call validates the full history before applying anything. An applied ID missing from the embedded list, a gap in the applied prefix, or a checksum mismatch returns `Error::Migration`. A 16-character FNV-1a checksum from an earlier release is accepted when it matches and rewritten as SHA-256 in the same transaction. Validation also runs when all embedded migrations are already applied. An empty migration list leaves the database untouched, and the history table is created only when the first pending migration is applied.
+
+SQLite runs each migration transaction with `BEGIN IMMEDIATE`, taking the write lock before reading history. A second client waits up to the SQLite busy timeout, then re-reads history and skips migrations applied by the first client. The default busy timeout is five seconds; change it with `ClientOptions::with_sqlite_busy_timeout`:
+
+```rust
+use std::time::Duration;
+
+let options = ClientOptions::new().with_sqlite_busy_timeout(Duration::from_millis(500));
+let db = Client::new_with_options("sqlite:./app.db", options).await?;
+```
+
+If the busy timeout expires while starting the transaction, `apply` returns `Error::MigrationLocked`; retry after the other process finishes. SQL failures inside a migration remain `Error::Migration`, including lock errors raised while running migration SQL.
+
+PostgreSQL takes a transaction-scoped advisory lock before reading history and releases it on commit or rollback. Waiting for that lock has no timeout.
+
+Every migration statement runs inside a transaction. SQLite `VACUUM` and `PRAGMA` statements that require autocommit, such as `PRAGMA foreign_keys`, cannot be used in migration files. PostgreSQL statements that cannot run inside a transaction, such as `CREATE INDEX CONCURRENTLY`, are also unsupported. Put SQLite pragmas in `ClientOptions` or the connection URL instead.
+
 ## Commands
 
 ### `migrate dev --name NAME`
@@ -21,14 +66,14 @@ Checksums protect applied migrations. If a file changes after it was applied, `m
 1. Introspects the live database.
 2. Builds the desired tables from the schema.
 3. Writes a new timestamped migration directory.
-4. Applies it inside a transaction.
-5. Records it in `_rusma_migrations`.
+4. Applies all embedded on-disk migrations through the runtime engine.
+5. Records applied migrations in `_rusma_migrations`.
 
 `NAME` defaults to `migration`. If there are no changes, nothing is written. If applying fails, the migration directory written by that run is removed so a later deploy does not pick up an unapplied migration.
 
 ### `migrate deploy`
 
-Applies migration directories that are not in `_rusma_migrations`, in timestamp order, each in a transaction. Does not create or alter the schema from the current `schema.prisma`, and does not write new migrations.
+Loads every directory under `prisma/migrations/` and applies it through the runtime engine. It validates the full history, so an applied migration that is no longer on disk, a gap, or a modified file fails with exit code 5 instead of being ignored. It does not create or alter the schema from the current `schema.prisma`, and does not write new migrations.
 
 ### `migrate status`
 

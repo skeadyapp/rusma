@@ -49,7 +49,7 @@
 //! [`RUSMA_VERSION`]. Regenerate committed modules after upgrading the `rusma`
 //! runtime or CLI.
 //!
-//! `0.1.0-rc.1` is a release candidate; pin the exact version until 1.0.
+//! `0.1.0-rc.2` is a release candidate; pin the exact version until 1.0.
 
 #![warn(missing_docs)]
 
