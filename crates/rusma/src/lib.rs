@@ -62,6 +62,7 @@ pub mod error;
 pub mod filters;
 pub mod id;
 pub mod join;
+pub mod migrate;
 pub mod model;
 pub mod query;
 pub mod row;

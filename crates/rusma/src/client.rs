@@ -43,6 +43,12 @@ pub struct Client {
     pub(crate) conn: Arc<Conn>,
 }
 
+impl AsRef<Client> for Client {
+    fn as_ref(&self) -> &Client {
+        self
+    }
+}
+
 /// PostgreSQL's `sslmode`, matching libpq.
 ///
 /// Verify the server certificate with [`PgSslMode::VerifyFull`] when the
@@ -373,6 +379,31 @@ impl Client {
             Conn::Sqlite(pool) => Conn::SqliteTx(Mutex::new(Some(
                 pool.begin().await.map_err(Error::from_sqlx)?,
             ))),
+            _ => {
+                return Err(Error::InvalidQuery(
+                    "nested transactions are not supported".into(),
+                ));
+            }
+        };
+        Ok(Transaction {
+            client: Self {
+                conn: Arc::new(conn),
+            },
+        })
+    }
+
+    pub(crate) async fn begin_migration(&self) -> Result<Transaction, Error> {
+        let conn = match &*self.conn {
+            Conn::Postgres(pool) => Conn::PostgresTx(Mutex::new(Some(
+                pool.begin().await.map_err(Error::from_sqlx)?,
+            ))),
+            Conn::Sqlite(pool) => {
+                let transaction = pool
+                    .begin_with(AssertSqlSafe("BEGIN IMMEDIATE".to_string()))
+                    .await
+                    .map_err(Error::from_sqlx)?;
+                Conn::SqliteTx(Mutex::new(Some(transaction)))
+            }
             _ => {
                 return Err(Error::InvalidQuery(
                     "nested transactions are not supported".into(),

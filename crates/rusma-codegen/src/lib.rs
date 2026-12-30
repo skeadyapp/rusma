@@ -2291,6 +2291,9 @@ fn gen_client(schema: &Schema, single_file: bool) -> Result<String, String> {
         out.push_str("pub mod models;\npub mod inputs;\npub mod sql;\n\npub use ::rusma::*;\npub use inputs::*;\npub use models::*;\n\n");
     }
     out.push_str("#[derive(Debug, Clone)]\npub struct Client {\n    inner: rusma::Client,\n}\n\n");
+    out.push_str(
+        "impl AsRef<rusma::Client> for Client {\n    fn as_ref(&self) -> &rusma::Client {\n        &self.inner\n    }\n}\n\n",
+    );
     out.push_str("impl Client {\n");
     let (dialect, name) = match schema.provider().unwrap_or(Provider::Sqlite) {
         Provider::Postgresql => ("Postgres", "postgresql"),
