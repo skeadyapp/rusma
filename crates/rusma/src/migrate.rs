@@ -54,10 +54,7 @@ impl<'a> Migration<'a> {
 /// configured `busy_timeout`. An expired wait returns
 /// [`Error::MigrationLocked`], which callers may retry. PostgreSQL takes a
 /// transaction-scoped advisory lock and waits until it is available.
-pub async fn apply<C>(
-    client: &C,
-    migrations: &[Migration<'_>],
-) -> Result<Vec<String>, Error>
+pub async fn apply<C>(client: &C, migrations: &[Migration<'_>]) -> Result<Vec<String>, Error>
 where
     C: AsRef<Client> + ?Sized,
 {
@@ -69,7 +66,7 @@ where
         let transaction = client
             .begin_migration()
             .await
-            .map_err(|error| Error::Migration(format!("could not start migration transaction: {error}")))?;
+            .map_err(classify_begin_error)?;
         let history = load_history(&transaction).await?;
         let next = match &history {
             Some(rows) => validate_history(&transaction, &ordered, rows).await?,
@@ -86,6 +83,24 @@ where
     }
 
     Ok(applied)
+}
+
+fn classify_begin_error(error: Error) -> Error {
+    if let Error::Database(sqlx_error) = &error
+        && let sqlx::Error::Database(database_error) = sqlx_error
+        && let Some(code) = database_error.code()
+        && let Ok(code) = code.parse::<i32>()
+        && sqlite_code_is_busy(code)
+    {
+        return Error::MigrationLocked(format!(
+            "SQLite is locked while starting the migration transaction; another rusma migrate process may be running. Retry after it finishes: {error}"
+        ));
+    }
+    Error::Migration(format!("could not start migration transaction: {error}"))
+}
+
+fn sqlite_code_is_busy(code: i32) -> bool {
+    code & 0xff == 5
 }
 
 fn ordered_migrations<'a, 'b>(
@@ -645,6 +660,16 @@ mod tests {
     fn checksum_ignores_trailing_whitespace() {
         assert_eq!(checksum("SELECT 1;"), checksum("SELECT 1;\n\n"));
         assert_ne!(checksum("SELECT 1;"), checksum("SELECT 2;"));
+    }
+
+    #[test]
+    fn sqlite_busy_codes_use_the_primary_result_code() {
+        for code in [5, 261, 517] {
+            assert!(sqlite_code_is_busy(code), "{code}");
+        }
+        for code in [6, 1, 20] {
+            assert!(!sqlite_code_is_busy(code), "{code}");
+        }
     }
 
     #[test]

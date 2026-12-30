@@ -518,6 +518,67 @@ async fn sqlite_synchronous_option_reaches_the_connection() {
 }
 
 #[tokio::test]
+async fn sqlite_connection_options_apply_to_every_pooled_connection() {
+    let path = std::env::temp_dir().join(format!(
+        "rusma-connection-options-{}-{}.db",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&path);
+    let file = path.to_string_lossy().replace('\\', "/");
+    let options = rusma::ClientOptions::default()
+        .with_max_connections(3)
+        .with_sqlite_synchronous(rusma::SqliteSynchronous::Normal)
+        .with_sqlite_busy_timeout(std::time::Duration::from_millis(1234));
+    let db = Client::new_with_options(&format!("sqlite:{file}"), options)
+        .await
+        .expect("connect");
+
+    let held = [
+        db.connection().await.expect("held connection 1"),
+        db.connection().await.expect("held connection 2"),
+        db.connection().await.expect("held connection 3"),
+    ];
+    for connection in &held {
+        let (foreign_keys,): (i64,) = connection
+            .query_raw("PRAGMA foreign_keys")
+            .fetch_one()
+            .await
+            .unwrap()
+            .expect("foreign_keys");
+        assert_eq!(foreign_keys, 1);
+        let (synchronous,): (i64,) = connection
+            .query_raw("PRAGMA synchronous")
+            .fetch_one()
+            .await
+            .unwrap()
+            .expect("synchronous");
+        // 0 = OFF, 1 = NORMAL, 2 = FULL.
+        assert_eq!(synchronous, 1);
+        let (busy_timeout,): (i64,) = connection
+            .query_raw("PRAGMA busy_timeout")
+            .fetch_one()
+            .await
+            .unwrap()
+            .expect("busy_timeout");
+        assert_eq!(busy_timeout, 1234);
+        let (journal_mode,): (String,) = connection
+            .query_raw("PRAGMA journal_mode")
+            .fetch_one()
+            .await
+            .unwrap()
+            .expect("journal_mode");
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+    }
+
+    drop(held);
+    db.close().await;
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[tokio::test]
 async fn read_only_sqlite_opens_without_touching_the_journal_mode() {
     let path = std::env::temp_dir().join(format!(
         "rusma-read-only-{}-{}.db",

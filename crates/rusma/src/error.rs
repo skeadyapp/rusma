@@ -39,6 +39,8 @@ pub enum Error {
     Config(String),
     /// A migration could not be prepared or applied.
     Migration(String),
+    /// A migration could not acquire the SQLite write lock before its timeout.
+    MigrationLocked(String),
     /// A query input is invalid before the database executes it.
     InvalidQuery(String),
 }
@@ -114,6 +116,7 @@ impl fmt::Display for Error {
             },
             Self::Config(message) => write!(f, "configuration error: {message}"),
             Self::Migration(message) => write!(f, "migration error: {message}"),
+            Self::MigrationLocked(message) => write!(f, "migration locked: {message}"),
             Self::InvalidQuery(message) => write!(f, "invalid query: {message}"),
         }
     }
@@ -143,5 +146,20 @@ impl std::error::Error for Error {
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
         Self::from_sqlx(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_locked_displays_and_has_no_source() {
+        let error = Error::MigrationLocked("another process holds the lock".into());
+        assert_eq!(
+            error.to_string(),
+            "migration locked: another process holds the lock"
+        );
+        assert!(std::error::Error::source(&error).is_none());
     }
 }

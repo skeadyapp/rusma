@@ -152,6 +152,8 @@ pub struct ClientOptions {
     pub idle_ping_after: Duration,
     /// SQLite `PRAGMA synchronous` level for file databases.
     pub sqlite_synchronous: SqliteSynchronous,
+    /// SQLite busy timeout applied to every pooled connection.
+    pub sqlite_busy_timeout: Duration,
     /// Open SQLite without write access or schema side effects.
     pub sqlite_read_only: bool,
     /// Override `sslmode` from the connection URL.
@@ -168,6 +170,7 @@ impl Default for ClientOptions {
             test_before_acquire: false,
             idle_ping_after: Duration::from_secs(60),
             sqlite_synchronous: SqliteSynchronous::Full,
+            sqlite_busy_timeout: Duration::from_secs(5),
             sqlite_read_only: false,
             pg_ssl_mode: None,
             pg_ssl_root_cert: None,
@@ -208,6 +211,13 @@ impl ClientOptions {
     /// Set the SQLite synchronous mode.
     pub fn with_sqlite_synchronous(mut self, value: SqliteSynchronous) -> Self {
         self.sqlite_synchronous = value;
+        self
+    }
+
+    /// Set how long SQLite waits for a locked database before returning an
+    /// error. The default is five seconds.
+    pub fn with_sqlite_busy_timeout(mut self, value: Duration) -> Self {
+        self.sqlite_busy_timeout = value;
         self
     }
 
@@ -298,7 +308,7 @@ impl Client {
                 .map_err(|error| Error::Config(format!("invalid SQLite URL: {error}")))?
                 .create_if_missing(!read_only)
                 .foreign_keys(true)
-                .busy_timeout(Duration::from_secs(5));
+                .busy_timeout(options.sqlite_busy_timeout);
             if !memory && !read_only {
                 connect_options = connect_options
                     .journal_mode(SqliteJournalMode::Wal)
@@ -326,6 +336,25 @@ impl Client {
         Err(Error::Config(format!(
             "unsupported database URL scheme `{scheme}`; expected postgres://, postgresql:// or sqlite:"
         )))
+    }
+
+    /// Close the underlying connection pool.
+    ///
+    /// Clones share one pool, so closing any clone makes every clone unusable
+    /// and later queries fail. This waits until running queries, transactions,
+    /// and connections checked out with [`Client::connection`] finish or are
+    /// dropped. Stop a workspace's background work first, then await this with
+    /// a timeout when switching workspaces. Dropping the last clone also closes
+    /// the pool, but an explicit close releases file locks promptly on Windows.
+    ///
+    /// Calling this on a transaction or dedicated-connection client does
+    /// nothing; finish or drop that client so the pool can close.
+    pub async fn close(&self) {
+        match &*self.conn {
+            Conn::Postgres(pool) => pool.close().await,
+            Conn::Sqlite(pool) => pool.close().await,
+            _ => {}
+        }
     }
 
     /// Return the SQL dialect of the connected database.

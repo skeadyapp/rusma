@@ -1,6 +1,7 @@
 //! Runtime migration tests.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusma::migrate::{Migration, apply};
 use rusma::{Client, Error};
@@ -26,9 +27,7 @@ fn cleanup(path: &Path) {
 
 async fn table_exists(db: &Client, name: &str) -> bool {
     let (count,): (i64,) = db
-        .query_raw(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
-        )
+        .query_raw("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?")
         .bind(name.to_string())
         .fetch_one()
         .await
@@ -67,7 +66,10 @@ fn legacy_checksum(sql: &str) -> String {
 async fn applies_in_id_order_once_and_returns_only_new_ids() {
     let (path, url) = temp_db("order");
     let db = Client::connect(&url).await.unwrap();
-    let first = Migration::new("001_a", "CREATE TABLE \"table_a\" (\"id\" INTEGER PRIMARY KEY);");
+    let first = Migration::new(
+        "001_a",
+        "CREATE TABLE \"table_a\" (\"id\" INTEGER PRIMARY KEY);",
+    );
     let second = Migration::new(
         "002_b",
         "CREATE TABLE \"table_b\" (\"id\" INTEGER PRIMARY KEY);",
@@ -112,7 +114,10 @@ async fn rejects_duplicate_and_empty_ids_before_sql() {
     assert!(error.contains("duplicate migration id"), "{error}");
     assert!(!table_exists(&db, "_rusma_migrations").await);
 
-    let empty = [Migration::new("", "CREATE TABLE \"table_a\" (\"id\" INTEGER);")];
+    let empty = [Migration::new(
+        "",
+        "CREATE TABLE \"table_a\" (\"id\" INTEGER);",
+    )];
     let error = migration_error(apply(&db, &empty).await.unwrap_err());
     assert!(error.contains("empty migration id"), "{error}");
     assert!(!table_exists(&db, "_rusma_migrations").await);
@@ -131,7 +136,10 @@ async fn rejects_unknown_gap_and_newer_history() {
 
     apply(&db, &[a, b, c]).await.unwrap();
     let error = migration_error(apply(&db, &[a, b]).await.unwrap_err());
-    assert!(error.contains("database has applied migration `003_c`"), "{error}");
+    assert!(
+        error.contains("database has applied migration `003_c`"),
+        "{error}"
+    );
     assert!(error.contains("not embedded"), "{error}");
     assert_eq!(history_ids(&db).await, ["001_a", "002_b", "003_c"]);
 
@@ -139,7 +147,10 @@ async fn rejects_unknown_gap_and_newer_history() {
     let gap_db = Client::connect(&gap_url).await.unwrap();
     apply(&gap_db, &[a, c]).await.unwrap();
     let error = migration_error(apply(&gap_db, &[a, b, c]).await.unwrap_err());
-    assert!(error.contains("not a contiguous prefix at `003_c`"), "{error}");
+    assert!(
+        error.contains("not a contiguous prefix at `003_c`"),
+        "{error}"
+    );
     assert!(!table_exists(&gap_db, "table_b").await);
     assert_eq!(history_ids(&gap_db).await, ["001_a", "003_c"]);
 
@@ -192,9 +203,11 @@ async fn rejects_modified_sql_and_upgrades_legacy_checksum() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.len(), 64, "{stored}");
-    assert!(stored
-        .chars()
-        .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch)));
+    assert!(
+        stored
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch))
+    );
 
     drop(db);
     drop(legacy_db);
@@ -243,13 +256,19 @@ async fn apply_rejects_transaction_and_dedicated_clients() {
     let transaction = db.begin().await.unwrap();
     let tx_client = transaction.client();
     let error = migration_error(apply(&tx_client, &migration).await.unwrap_err());
-    assert!(error.contains("nested transactions are not supported"), "{error}");
+    assert!(
+        error.contains("nested transactions are not supported"),
+        "{error}"
+    );
     drop(tx_client);
     transaction.rollback().await.unwrap();
 
     let held = db.connection().await.unwrap();
     let error = migration_error(apply(&held, &migration).await.unwrap_err());
-    assert!(error.contains("nested transactions are not supported"), "{error}");
+    assert!(
+        error.contains("nested transactions are not supported"),
+        "{error}"
+    );
     assert!(!table_exists(&db, "_rusma_migrations").await);
 
     drop(held);
@@ -273,5 +292,194 @@ async fn generated_client_accepts_the_runtime_migration_api() {
     assert!(table_exists(db.as_rusma(), "table_a").await);
 
     drop(db);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn close_invalidates_clones_and_waits_for_held_connections() {
+    let (path, url) = temp_db("close-held");
+    let db = Client::connect(&url).await.unwrap();
+    let held = db.connection().await.unwrap();
+    let closer = db.clone();
+    let close_task = tokio::spawn(async move {
+        closer.close().await;
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !close_task.is_finished(),
+        "close returned while a held connection was still open"
+    );
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), close_task)
+        .await
+        .expect("close timed out")
+        .expect("close task");
+    let result: Result<Option<(i64,)>, Error> = db.query_raw("SELECT 1").fetch_one().await;
+    assert!(result.is_err(), "a closed client must reject queries");
+
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn close_waits_for_open_transaction() {
+    let (path, url) = temp_db("close-transaction");
+    let db = Client::connect(&url).await.unwrap();
+    let transaction = db.begin().await.unwrap();
+    let closer = db.clone();
+    let close_task = tokio::spawn(async move {
+        closer.close().await;
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !close_task.is_finished(),
+        "close returned while a transaction was still open"
+    );
+    transaction.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), close_task)
+        .await
+        .expect("close timed out")
+        .expect("close task");
+
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn generated_client_exposes_close() {
+    let (path, url) = temp_db("generated-close");
+    let db = rusma_e2e::generated::Client::new(&url).await.unwrap();
+    let clone = db.clone();
+    db.close().await;
+    assert!(clone.execute_raw("SELECT 1").await.is_err());
+
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn waits_for_sqlite_writer_then_applies() {
+    let (path, url) = temp_db("waits-for-writer");
+    let db = Client::connect(&url).await.unwrap();
+    let writer = Client::connect(&url).await.unwrap();
+    let held = writer.connection().await.unwrap();
+    held.execute("BEGIN IMMEDIATE").await.unwrap();
+
+    let applying = db.clone();
+    let task = tokio::spawn(async move {
+        let migration = [Migration::new(
+            "001_a",
+            "CREATE TABLE \"table_a\" (\"id\" INTEGER);",
+        )];
+        apply(&applying, &migration).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !task.is_finished(),
+        "apply returned while another connection held the write lock"
+    );
+    held.execute("ROLLBACK").await.unwrap();
+    drop(held);
+
+    let applied = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("apply timed out")
+        .expect("apply task")
+        .unwrap();
+    assert_eq!(applied, ["001_a"]);
+    assert!(table_exists(&db, "table_a").await);
+
+    drop(writer);
+    drop(db);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn sqlite_busy_timeout_option_returns_migration_locked() {
+    let (path, url) = temp_db("busy-timeout");
+    let options = rusma::ClientOptions::new().with_sqlite_busy_timeout(Duration::from_millis(100));
+    let db = Client::connect_with(&url, options).await.unwrap();
+    let writer = Client::connect(&url).await.unwrap();
+    let held = writer.connection().await.unwrap();
+    held.execute("BEGIN IMMEDIATE").await.unwrap();
+    let migration = [Migration::new(
+        "001_a",
+        "CREATE TABLE \"table_a\" (\"id\" INTEGER);",
+    )];
+
+    let started = std::time::Instant::now();
+    let error = apply(&db, &migration).await.unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(matches!(error, Error::MigrationLocked(_)), "{error:?}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "busy timeout took {elapsed:?}"
+    );
+
+    held.execute("ROLLBACK").await.unwrap();
+    drop(held);
+    let applied = apply(&db, &migration).await.unwrap();
+    assert_eq!(applied, ["001_a"]);
+
+    drop(writer);
+    drop(db);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn sql_execution_error_is_migration_not_locked() {
+    let (path, url) = temp_db("sql-error");
+    let db = Client::connect(&url).await.unwrap();
+    let migration = [Migration::new("001_a", "NOT VALID SQL;")];
+
+    let error = apply(&db, &migration).await.unwrap_err();
+    assert!(
+        matches!(error, Error::Migration(_)),
+        "expected Migration, got {error:?}"
+    );
+
+    drop(db);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn concurrent_sqlite_clients_split_or_serialize_migrations() {
+    let (path, url) = temp_db("concurrent");
+    let first = Client::connect(&url).await.unwrap();
+    let second = Client::connect(&url).await.unwrap();
+    let gate = Client::connect(&url).await.unwrap();
+    let held = gate.connection().await.unwrap();
+    held.execute("BEGIN IMMEDIATE").await.unwrap();
+    let migrations = [
+        Migration::new("001_a", "CREATE TABLE \"table_a\" (\"id\" INTEGER);"),
+        Migration::new("002_b", "CREATE TABLE \"table_b\" (\"id\" INTEGER);"),
+    ];
+
+    let first_task = tokio::spawn(async move { apply(&first, &migrations).await });
+    let second_task = tokio::spawn(async move { apply(&second, &migrations).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    held.execute("ROLLBACK").await.unwrap();
+    drop(held);
+
+    let first_applied = tokio::time::timeout(Duration::from_secs(5), first_task)
+        .await
+        .expect("first apply timed out")
+        .expect("first apply task")
+        .expect("first apply result");
+    let second_applied = tokio::time::timeout(Duration::from_secs(5), second_task)
+        .await
+        .expect("second apply timed out")
+        .expect("second apply task")
+        .expect("second apply result");
+    let mut union = first_applied
+        .iter()
+        .chain(second_applied.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    union.sort();
+    assert_eq!(union, ["001_a", "002_b"]);
+
+    assert!(table_exists(&gate, "table_a").await);
+    assert!(table_exists(&gate, "table_b").await);
+    assert_eq!(history_ids(&gate).await, ["001_a", "002_b"]);
+
+    drop(gate);
     cleanup(&path);
 }
